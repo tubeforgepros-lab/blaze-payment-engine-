@@ -1,0 +1,160 @@
+"""Blaze background worker: Mercury sandbox internal transfers.
+
+One cycle: reconcile open jobs, then claim at most one QUEUED job,
+check the real Mercury sandbox balance and cap, call POST /transfer
+exactly once with the job's idempotency key, and record both legs.
+Ambiguous outcomes become UNKNOWN and are never retried automatically;
+only provider evidence (sync) or a human may resolve them.
+
+Run one cycle:   python mercury_worker.py --once
+Run forever:     python mercury_worker.py [--interval 30]
+
+A separate Render background worker has no free plan (smallest listed
+about $7/month, recheck before buying); until Gelgem approves that,
+POST /v1/mercury/worker/run-once runs the same cycle from Swagger.
+Sandbox only; MERCURY_TRANSFERS_ENABLED=false stops all transfers.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import time
+
+import mercury
+
+logger = logging.getLogger("blaze.mercury_worker")
+
+_BAD = {"failed": mercury.FAILED, "cancelled": mercury.FAILED,
+        "blocked": mercury.FAILED, "reversed": mercury.REVERSED}
+
+
+def _status_from_legs(statuses: list[str]) -> str | None:
+    for s in statuses:
+        if s in _BAD:
+            return _BAD[s]
+    if statuses and all(s == "sent" for s in statuses):
+        return mercury.SETTLED
+    if any(s == "pending" for s in statuses):
+        return mercury.SUBMITTED
+    return None  # unrecognised: never guess
+
+
+def sync_job(key: str) -> dict | None:
+    """Poll Mercury legs and reconcile. Never creates a transfer."""
+    job = mercury.get_job(key)
+    if job is None or job["status"] not in (mercury.SUBMITTED, mercury.SETTLED,
+                                            mercury.UNKNOWN):
+        return job
+    config = mercury.configured_accounts()
+    if not config or not (job.get("debit_transaction_id")
+                          and job.get("credit_transaction_id")):
+        return job  # no provider evidence to poll; manual review
+    try:
+        debit = mercury.get_transaction(config["source_account_id"],
+                                        job["debit_transaction_id"])
+        credit = mercury.get_transaction(config["destination_account_id"],
+                                         job["credit_transaction_id"])
+    except Exception:
+        logger.exception("Mercury sync failed for %s; leaving untouched", key)
+        return job
+    # Evidence must match this amount (sign convention is undocumented).
+    for leg in (debit, credit):
+        if abs(mercury.dollars_to_cents(leg.get("amount", 0))) != job["amount_cents"]:
+            logger.warning("Mercury amount mismatch for %s; untouched", key)
+            return job
+    target = _status_from_legs([debit.get("status"), credit.get("status")])
+    if target is None or target == job["status"]:
+        return job
+    if job["status"] == mercury.SETTLED and target != mercury.REVERSED:
+        return job  # never backwards; only a reversal may follow settled
+    return mercury.transition(
+        key, (job["status"],), target,
+        failure_reason=(debit.get("reasonForFailure")
+                        or credit.get("reasonForFailure")
+                        or (f"Mercury status {debit.get('status')}/"
+                            f"{credit.get('status')}"
+                            if target in (mercury.FAILED, mercury.REVERSED)
+                            else None)))
+
+
+def run_once() -> dict:
+    """One worker cycle. Returns a summary with no secrets."""
+    mercury.ensure_sandbox()
+    synced = [sync_job(j["idempotency_key"])["idempotency_key"]
+              for j in mercury.list_jobs((mercury.SUBMITTED, mercury.UNKNOWN))]
+    if not mercury.transfers_enabled():
+        return {"transfers_enabled": False, "synced": synced,
+                "processed": None, "detail": "Mercury transfers are disabled."}
+    config = mercury.configured_accounts()
+    if config is None:
+        raise mercury.MercuryConfigError(
+            "Mercury sandbox is not set up; run POST /v1/mercury/sandbox/setup.")
+    job = mercury.claim_next_queued()
+    if job is None:
+        return {"transfers_enabled": True, "synced": synced, "processed": None}
+    key = job["idempotency_key"]
+
+    def fail(reason):
+        return mercury.transition(key, (mercury.SUBMITTING,), mercury.FAILED,
+                                  failure_reason=reason)
+
+    if job["amount_cents"] > mercury.max_transfer_cents():
+        return {"transfers_enabled": True, "synced": synced,
+                "processed": fail("Amount exceeds MERCURY_MAX_TRANSFER_CENTS.")}
+    try:
+        accounts = {a["id"]: a for a in mercury.get_accounts()}
+    except mercury.MercuryRejected as exc:
+        return {"transfers_enabled": True, "synced": synced,
+                "processed": fail(str(exc))}
+    except Exception:
+        # No transfer was attempted yet, so failing is safe and definite.
+        return {"transfers_enabled": True, "synced": synced,
+                "processed": fail("Could not check Mercury balance; "
+                                  "no transfer attempted.")}
+    source = accounts.get(config["source_account_id"])
+    if source is None or config["destination_account_id"] not in accounts:
+        return {"transfers_enabled": True, "synced": synced,
+                "processed": fail("Configured Mercury account not found.")}
+    if mercury.dollars_to_cents(source.get("availableBalance", 0)) < job["amount_cents"]:
+        return {"transfers_enabled": True, "synced": synced,
+                "processed": fail("Insufficient Mercury sandbox balance.")}
+    try:
+        result = mercury.create_transfer(config["source_account_id"],
+                                         config["destination_account_id"],
+                                         job["amount_cents"], key)
+    except mercury.MercuryRejected as exc:
+        return {"transfers_enabled": True, "synced": synced,
+                "processed": fail(str(exc))}
+    except Exception:
+        logger.exception("Mercury transfer %s outcome unknown", key)
+        return {"transfers_enabled": True, "synced": synced, "processed":
+                mercury.transition(key, (mercury.SUBMITTING,), mercury.UNKNOWN,
+                                   failure_reason="Provider outcome unknown; "
+                                                  "reconciliation required.")}
+    debit = result.get("debitTransaction") or {}
+    credit = result.get("creditTransaction") or {}
+    target = _status_from_legs([debit.get("status"), credit.get("status")]) \
+        or mercury.SUBMITTED
+    processed = mercury.transition(key, (mercury.SUBMITTING,), target,
+                                   debit_id=debit.get("id"),
+                                   credit_id=credit.get("id"))
+    return {"transfers_enabled": True, "synced": synced, "processed": processed}
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--once", action="store_true", help="one cycle, then exit")
+    parser.add_argument("--interval", type=int, default=30)
+    args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO)
+    while True:
+        print(json.dumps(run_once(), default=str))
+        if args.once:
+            return
+        time.sleep(max(args.interval, 5))
+
+
+if __name__ == "__main__":
+    main()

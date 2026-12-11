@@ -1,185 +1,426 @@
-import os, stripe
-from db import get_conn, q, init_db
-from fastapi import FastAPI, HTTPException, BackgroundTasks, Request
-from pydantic import BaseModel
-from tasks import dispatch_autonomous_payout
+"""Blaze payment engine API — sandbox tranche.
 
-app = FastAPI(title="Blaze Money Engine Ingestion Gateway")
-WEBHOOK_SECRET = os.getenv("STRIPE_WEBHOOK_SECRET")
-init_db()
+Plaid only, single configured destination account. Payouts are disabled
+unless ``PAYOUTS_ENABLED=true``; Plaid defaults to sandbox and production
+is refused in tasks.py. Every route except /health requires the operator
+API key (``X-API-Key``), and auth fails closed when no key is configured.
 
-class PlaidOnboardRequest(BaseModel):
-    agent_job_id: str
-    public_token: str
-    amount: float
+Removed in this tranche: duplicate handlers, all Stripe routes, the
+fabricated sandbox-token payout shortcut, and the Plaid Link/exchange/UI
+routes that returned access tokens to callers. A real, encrypted-token
+onboarding flow is a later tranche; the sandbox destination is configured
+by the operator through environment variables.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import logging
+import os
+import re
+
+from fastapi import Depends, FastAPI, Header, HTTPException
+from pydantic import BaseModel, Field
+
+import db
+import mercury
+import mercury_worker
+import reconciliation
+import tasks
+
+logger = logging.getLogger("blaze")
+app = FastAPI(title="Blaze Payment Engine")
+
+# Indirection so tests can substitute a mock; never a live provider.
+payout_executor = tasks.execute_plaid_payout
+payout_config_check = tasks.ensure_payout_config
+sandbox_setup_executor = tasks.create_sandbox_destination
+sandbox_simulate_executor = tasks.simulate_sandbox_settled
+
+_KEY_RE = re.compile(r"^[A-Za-z0-9._-]{8,128}$")
+DEFAULT_MAX_PAYOUT_CENTS = 10_000  # $100 sandbox cap unless configured
+MAX_SANDBOX_FUNDING_CENTS = 10_000  # $100 fake money per call, hard cap
+
+
+def require_operator(x_api_key: str | None = Header(default=None)) -> None:
+    configured = os.getenv("BLAZE_API_KEY")
+    if not configured:
+        raise HTTPException(status_code=503, detail="Operator auth is not configured.")
+    if not x_api_key or not hmac.compare_digest(x_api_key, configured):
+        raise HTTPException(status_code=401, detail="Invalid or missing API key.")
+
+
+def payouts_enabled() -> bool:
+    return (os.getenv("PAYOUTS_ENABLED") or "").strip().lower() == "true"
+
+
+def max_payout_cents() -> int:
+    raw = os.getenv("MAX_PAYOUT_CENTS")
+    if raw is None:
+        return DEFAULT_MAX_PAYOUT_CENTS
+    try:
+        value = int(raw)
+    except ValueError:
+        raise HTTPException(status_code=503, detail="MAX_PAYOUT_CENTS is not an integer.")
+    if value <= 0:
+        raise HTTPException(status_code=503, detail="MAX_PAYOUT_CENTS must be positive.")
+    return value
+
+
+class PayoutRequest(BaseModel):
+    idempotency_key: str = Field(min_length=8, max_length=128)
+    # Integer cents only: floats and decimal strings are rejected by type.
+    amount_cents: int = Field(gt=0, strict=True)
+
+
+class SandboxFundRequest(BaseModel):
+    reference: str = Field(min_length=8, max_length=128)
+    amount_cents: int = Field(gt=0, le=MAX_SANDBOX_FUNDING_CENTS, strict=True)
+
 
 @app.get("/health")
 async def health():
-    return {"status": "ok"}
+    return {"status": "ok", "payouts_enabled": payouts_enabled()}
 
-@app.get("/v1/ledger/balances")
+
+@app.get("/ready", dependencies=[Depends(require_operator)])
+async def ready():
+    db.init_db()
+    return {"status": "ready", "plaid_env": tasks.plaid_env()}
+
+
+@app.get("/v1/ledger/balances", dependencies=[Depends(require_operator)])
 async def get_ledger_balances():
-    conn = get_conn()
-    cursor = conn.cursor()
-    cursor.execute(q("SELECT account_id, account_type, balance, updated_at FROM native_ledger;"))
-    native = [{"account_id": r[0], "type": r[1], "balance": r[2], "updated_at": r[3]} for r in cursor.fetchall()]
-    cursor.execute(q("SELECT job_id, amount, status, logged_at FROM track_ledger ORDER BY logged_at DESC LIMIT 20;"))
-    track = [{"job_id": r[0], "amount": r[1], "status": r[2], "logged_at": r[3]} for r in cursor.fetchall()]
-    conn.close()
-    return {"native_ledger": native, "track_ledger": track}
+    return db.balances()
 
-@app.post("/v1/payments/onboard-and-payout")
-async def onboard_and_payout(payload: PlaidOnboardRequest, background_tasks: BackgroundTasks):
-    if payload.amount <= 0:
-        raise HTTPException(status_code=400, detail="Transaction amount must be greater than $0.00.")
-    permanent_access_token = f"access-sandbox-{payload.public_token.split('-')[-1]}"
-    if os.getenv("CELERY_BROKER_URL"):
-        task = dispatch_autonomous_payout.delay(
-            agent_job_id=payload.agent_job_id,
-            account_token=permanent_access_token,
-            routing_token="rtg_stripe_rail_222",
-            amount=payload.amount
+
+@app.get("/v1/payouts/{idempotency_key}", dependencies=[Depends(require_operator)])
+async def get_payout(idempotency_key: str):
+    db.init_db()
+    job = db.get_job(idempotency_key)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Payout not found.")
+    return job
+
+
+@app.post("/v1/payouts", dependencies=[Depends(require_operator)])
+async def create_payout(payload: PayoutRequest):
+    if not _KEY_RE.match(payload.idempotency_key):
+        raise HTTPException(status_code=422, detail="Invalid idempotency_key.")
+    if payload.amount_cents > max_payout_cents():
+        raise HTTPException(status_code=422, detail="Amount exceeds MAX_PAYOUT_CENTS.")
+    if not payouts_enabled():
+        raise HTTPException(status_code=403, detail="Payouts are disabled.")
+    try:
+        payout_config_check()
+    except tasks.PayoutConfigError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+
+    request_hash = hashlib.sha256(
+        json.dumps(
+            {"amount_cents": payload.amount_cents, "currency": db.CURRENCY},
+            sort_keys=True,
+        ).encode()
+    ).hexdigest()
+
+    try:
+        job, created = db.claim_payout(
+            payload.idempotency_key, payload.amount_cents, request_hash
         )
-        return {"status": "QUEUED", "mode": "celery", "background_task_id": task.id}
-    background_tasks.add_task(
-        dispatch_autonomous_payout,
-        agent_job_id=payload.agent_job_id,
-        account_token=permanent_access_token,
-        routing_token="rtg_stripe_rail_222",
-        amount=payload.amount
+    except db.IdempotencyConflict:
+        raise HTTPException(
+            status_code=409,
+            detail="Idempotency key was already used with a different request.",
+        )
+    except db.InsufficientFunds:
+        raise HTTPException(status_code=409, detail="Insufficient ledger balance.")
+
+    if not created:
+        # Original job, whatever state it is in. Never execute twice.
+        return job
+
+    job = db.transition_job(payload.idempotency_key, (db.RESERVED,), db.SUBMITTING)
+    try:
+        result = payout_executor(job)
+    except tasks.PayoutRejected as exc:
+        # Definite non-execution: release the reservation exactly once.
+        return db.transition_job(
+            payload.idempotency_key,
+            (db.SUBMITTING,),
+            db.FAILED,
+            failure_reason=str(exc),
+            release_reservation=True,
+        )
+    except Exception:
+        # A transfer may exist even if the response was lost. Keep the
+        # reservation and require reconciliation; do not retry or refund.
+        logger.exception("Payout %s outcome unknown", payload.idempotency_key)
+        return db.transition_job(
+            payload.idempotency_key,
+            (db.SUBMITTING,),
+            db.UNKNOWN,
+            failure_reason="Provider outcome unknown; reconciliation required.",
+        )
+
+    return db.transition_job(
+        payload.idempotency_key,
+        (db.SUBMITTING,),
+        db.SUBMITTED,
+        authorization_id=result.get("provider_authorization_id"),
+        transfer_id=result.get("provider_transfer_id"),
     )
-    return {"status": "QUEUED", "mode": "cloud_async", "agent_job_id": payload.agent_job_id}
 
-@app.post("/v1/webhooks/stripe")
-async def handle_stripe_webhook(request: Request):
-    raw_body = await request.body()
-    sig_header = request.headers.get("stripe-signature")
-    if WEBHOOK_SECRET:
-        if not sig_header:
-            raise HTTPException(status_code=400, detail="Missing Stripe-Signature header.")
-        try:
-            event = stripe.Webhook.construct_event(raw_body, sig_header, WEBHOOK_SECRET)
-        except Exception as err:
-            raise HTTPException(status_code=400, detail=f"Invalid signature: {err}")
-    else:
-        event = await request.json()
-    event_type = event.get("type")
-    obj = event.get("data", {}).get("object", {})
-    payout_id = obj.get("id", "")
-    amount_dollars = obj.get("amount", 0) / 100.0
-    failure_code = obj.get("failure_code", "UNKNOWN_ERROR")
-    conn = get_conn()
-    cursor = conn.cursor()
+
+@app.post("/v1/payouts/{idempotency_key}/sync", dependencies=[Depends(require_operator)])
+async def sync_payout(idempotency_key: str):
+    """Read provider status and reconcile one job. Never creates a transfer."""
+    db.init_db()
+    job = reconciliation.sync_job(idempotency_key)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Payout not found.")
+    return job
+
+
+@app.post("/v1/reconciliation/sync", dependencies=[Depends(require_operator)])
+async def sync_reconciliation():
+    return reconciliation.sync_open_jobs()
+
+
+@app.get("/v1/reconciliation", dependencies=[Depends(require_operator)])
+async def get_reconciliation():
+    return db.reconciliation_summary()
+
+
+@app.post("/v1/sandbox/setup", dependencies=[Depends(require_operator)])
+async def sandbox_setup():
+    """One-time sandbox test-item setup. Idempotent; never returns a token.
+
+    Refused outside PLAID_ENV=sandbox. If a destination is already
+    configured (environment or database), no provider call is made.
+    Payouts stay governed by PAYOUTS_ENABLED; this creates no transfer.
+    """
+    if tasks.plaid_env() != "sandbox":
+        raise HTTPException(status_code=403,
+                            detail="Sandbox setup is refused outside PLAID_ENV=sandbox.")
+    db.init_db()  # safe on an existing database: CREATE TABLE IF NOT EXISTS
     try:
-        if event_type == "payout.failed":
-            cursor.execute(q("BEGIN TRANSACTION;"))
-            cursor.execute(q("UPDATE native_ledger SET balance = balance + ?, updated_at = CURRENT_TIMESTAMP WHERE account_id = 'pool_01';"), (amount_dollars,))
-            cursor.execute(q("UPDATE track_ledger SET status = ? WHERE job_id LIKE ?;"), (f"FAILED_BOUNCED ({failure_code})", f"%{payout_id}%"))
-            conn.commit()
-            return {"status": "REVERSED", "payout_id": payout_id, "refunded_to_pool": amount_dollars}
-        elif event_type == "payout.paid":
-            cursor.execute(q("UPDATE track_ledger SET status = 'FINAL_SETTLED' WHERE job_id LIKE ?;"), (f"%{payout_id}%",))
-            conn.commit()
-            return {"status": "FINAL_SETTLED", "payout_id": payout_id}
-        return {"status": "IGNORED", "event_type": event_type}
-    except Exception as err:
-        conn.rollback()
-        raise HTTPException(status_code=500, detail=str(err))
-    finally:
-        conn.close()
+        destination = tasks.configured_destination()
+        if destination is None:
+            destination = {**sandbox_setup_executor(), "source": "database"}
+    except tasks.PayoutConfigError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+    except tasks.SandboxSetupError as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+    return {
+        "configured": True,
+        "source": destination.get("source"),
+        "institution_id": destination.get("institution_id"),
+        "account_mask": destination.get("account_mask"),
+        "account_type": destination.get("account_type"),
+        "account_subtype": destination.get("account_subtype"),
+        "payouts_enabled": payouts_enabled(),
+    }
 
-@app.post("/v1/payments/onboard-and-payout")
-async def onboard_and_payout(payload: PlaidOnboardRequest, background_tasks: BackgroundTasks):
-    if payload.amount <= 0:
-        raise HTTPException(status_code=400, detail="Transaction amount must be greater than $0.00.")
-    tok = f"access-sandbox-{payload.public_token.split('-')[-1]}"
-    if os.getenv("CELERY_BROKER_URL"):
-        t = dispatch_autonomous_payout.delay(agent_job_id=payload.agent_job_id, account_token=tok, routing_token="rtg_stripe_rail_222", amount=payload.amount)
-        return {"status": "QUEUED", "mode": "celery", "background_task_id": t.id}
-    background_tasks.add_task(dispatch_autonomous_payout, agent_job_id=payload.agent_job_id, account_token=tok, routing_token="rtg_stripe_rail_222", amount=payload.amount)
-    return {"status": "QUEUED", "mode": "cloud_async", "agent_job_id": payload.agent_job_id}
 
-@app.post("/v1/webhooks/stripe")
-async def handle_stripe_webhook(request: Request):
-    raw_body = await request.body()
-    sig = request.headers.get("stripe-signature")
-    event = stripe.Webhook.construct_event(raw_body, sig, WEBHOOK_SECRET) if WEBHOOK_SECRET else await request.json()
-    etype = event.get("type")
-    obj = event.get("data", {}).get("object", {})
-    pid, amt, code = obj.get("id", ""), obj.get("amount", 0) / 100.0, obj.get("failure_code", "UNKNOWN")
-    conn = get_conn()
-    c = conn.cursor()
+@app.post("/v1/sandbox/fund", dependencies=[Depends(require_operator)])
+async def sandbox_fund(payload: SandboxFundRequest):
+    """Fund the pool with fake sandbox money. Never touches Plaid.
+
+    Same audited, idempotent-by-reference ledger entry as
+    fund_sandbox.py, exposed for operators without host shell access.
+    Refused outside PLAID_ENV=sandbox; hard-capped per call; replaying
+    the same reference and amount changes nothing, and the same
+    reference with a different amount is a conflict. Payouts stay
+    governed by PAYOUTS_ENABLED.
+    """
+    if tasks.plaid_env() != "sandbox":
+        raise HTTPException(status_code=403,
+                            detail="Sandbox funding is refused outside PLAID_ENV=sandbox.")
+    if not _KEY_RE.match(payload.reference):
+        raise HTTPException(status_code=422, detail="Invalid reference.")
     try:
-        if etype == "payout.failed":
-            c.execute(q("BEGIN TRANSACTION;"))
-            c.execute(q("UPDATE native_ledger SET balance = balance + ?, updated_at = CURRENT_TIMESTAMP WHERE account_id = 'pool_01';"), (amt,))
-            c.execute(q("UPDATE track_ledger SET status = ? WHERE job_id LIKE ?;"), (f"FAILED_BOUNCED ({code})", f"%{pid}%"))
-            conn.commit()
-            return {"status": "REVERSED", "payout_id": pid, "refunded": amt}
-        elif etype == "payout.paid":
-            c.execute(q("UPDATE track_ledger SET status = 'FINAL_SETTLED' WHERE job_id LIKE ?;"), (f"%{pid}%",))
-            conn.commit()
-            return {"status": "FINAL_SETTLED", "payout_id": pid}
-        return {"status": "IGNORED", "event_type": etype}
-    finally:
-        conn.close()
+        created = db.fund_pool(payload.amount_cents, payload.reference)
+    except db.IdempotencyConflict:
+        raise HTTPException(
+            status_code=409,
+            detail="Reference was already used with a different amount.",
+        )
+    pool = next(a for a in db.balances()["accounts"]
+                if a["account_id"] == db.POOL_ACCOUNT_ID)
+    return {
+        "funded": created,
+        "already_recorded": not created,
+        "reference": payload.reference,
+        "amount_cents": payload.amount_cents,
+        "currency": db.CURRENCY,
+        "pool_balance_cents": pool["balance_cents"],
+        "payouts_enabled": payouts_enabled(),
+    }
 
-@app.get("/v1/plaid/accounts")
-async def get_plaid_accounts():
-    from tasks import plaid_client
-    from plaid.model.accounts_get_request import AccountsGetRequest
-    res = plaid_client.accounts_get(AccountsGetRequest(access_token=os.getenv("PLAID_ACCESS_TOKEN"))).to_dict()
-    return [{"name": a["name"], "mask": a["mask"], "subtype": str(a["subtype"]), "PLAID_ACCOUNT_ID": a["account_id"]} for a in res["accounts"]]
 
-@app.get("/v1/plaid/link")
-async def create_plaid_link():
+@app.post("/v1/sandbox/payouts/{idempotency_key}/simulate-settled",
+          dependencies=[Depends(require_operator)])
+async def sandbox_simulate_settled(idempotency_key: str):
+    """Simulate Plaid sandbox settlement for one existing payout.
+
+    Operator only, refused outside PLAID_ENV=sandbox, and deliberately
+    usable with payouts off: it creates no transfer and moves no money.
+    Syncs first (so a transfer Plaid already advanced is not simulated
+    backwards), calls Plaid's /sandbox/transfer/simulate for the events
+    still needed (pending -> posted -> settled), then syncs again so the
+    returned status is Plaid's actual status, reconciled. Repeating the
+    call on a settled payout simulates nothing. No secrets are returned.
+    """
+    if tasks.plaid_env() != "sandbox":
+        raise HTTPException(
+            status_code=403,
+            detail="Sandbox simulation is refused outside PLAID_ENV=sandbox.")
+    db.init_db()
+    if db.get_job(idempotency_key) is None:
+        raise HTTPException(status_code=404, detail="Payout not found.")
+    job = reconciliation.sync_job(idempotency_key)
+    if not job.get("provider_transfer_id"):
+        raise HTTPException(
+            status_code=409,
+            detail="Payout has no Plaid transfer ID to simulate; "
+                   "sync or manual review first.")
+    if job["status"] not in (db.SUBMITTED, db.POSTED, db.SETTLED):
+        raise HTTPException(
+            status_code=409,
+            detail=f"A {job['status']} payout cannot be simulated "
+                   "to settled.")
     try:
-        from tasks import plaid_client
-        from plaid.model.link_token_create_request import LinkTokenCreateRequest
-        from plaid.model.link_token_create_request_user import LinkTokenCreateRequestUser
-        from plaid.model.products import Products
-        from plaid.model.country_code import CountryCode
-        res = plaid_client.link_token_create(LinkTokenCreateRequest(
-            user=LinkTokenCreateRequestUser(client_user_id="blazepay_admin"),
-            client_name="Blaze Payment Engine",
-            products=[Products("auth")],
-            country_codes=[CountryCode("US")],
-            language="en"
-        )).to_dict()
-        return {"link_token": res["link_token"]}
-    except Exception as e:
-        return {"error": getattr(e, "body", None) or str(e)}
+        simulated = sandbox_simulate_executor(job)
+    except tasks.PayoutConfigError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+    except tasks.SandboxSimulationError as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+    job = reconciliation.sync_job(idempotency_key)
+    return {**job, "simulated_events": simulated,
+            "payouts_enabled": payouts_enabled()}
 
-@app.post("/v1/plaid/exchange")
-async def exchange_plaid_token(payload: dict):
+
+# --- Mercury sandbox (own-money internal transfers) ----------------------
+# Sandbox only, production refused in mercury.py; transfers off unless
+# MERCURY_TRANSFERS_ENABLED=true. Creating a job moves nothing: the
+# background worker (or run-once) checks the balance and transfers once.
+
+def _mercury_guard():
     try:
-        from tasks import plaid_client
-        from plaid.model.item_public_token_exchange_request import ItemPublicTokenExchangeRequest
-        from plaid.model.accounts_get_request import AccountsGetRequest
-        ex = plaid_client.item_public_token_exchange(ItemPublicTokenExchangeRequest(public_token=payload["public_token"])).to_dict()
-        at = ex["access_token"]
-        accts = plaid_client.accounts_get(AccountsGetRequest(access_token=at)).to_dict()["accounts"]
-        return {"PLAID_ACCESS_TOKEN": at, "accounts": [{"name": a["name"], "mask": a["mask"], "PLAID_ACCOUNT_ID": a["account_id"]} for a in accts]}
-    except Exception as e:
-        return {"error": getattr(e, "body", None) or str(e)}
+        mercury.ensure_sandbox()
+    except mercury.MercuryConfigError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
 
-@app.get("/v1/plaid/connect")
-async def connect_plaid_ui():
-    from fastapi.responses import HTMLResponse
-    res = await create_plaid_link()
-    if "link_token" not in res:
-        return HTMLResponse(f"<pre>{res}</pre>", status_code=400)
-    lt = res["link_token"]
-    return HTMLResponse(f"""<!doctype html><html><body style="font-family:sans-serif;padding:2rem">
-    <h3>Blaze Payment Engine — Connect Chase</h3><pre id="out">Opening Plaid Link...</pre>
-    <script src="https://plaid.com"></script>
-    <script>
-    Plaid.create({{
-      token: "{lt}",
-      onSuccess: async (pt) => {{
-        document.getElementById("out").textContent = "Exchanging token...";
-        const r = await fetch("/v1/plaid/exchange", {{method:"POST",headers:{{"Content-Type":"application/json"}},body:JSON.stringify({{public_token:pt}})}});
-        document.getElementById("out").textContent = JSON.stringify(await r.json(), null, 2);
-      }}
-    }}).open();
-    </script></body></html>""")
+
+@app.get("/v1/mercury/status", dependencies=[Depends(require_operator)])
+async def mercury_status():
+    """Setup check. No provider call, no secrets, account IDs masked."""
+    config = None
+    try:
+        config = mercury.configured_accounts()
+    except mercury.MercuryConfigError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+    return {"environment": mercury.mercury_env(),
+            "transfers_enabled": mercury.transfers_enabled(),
+            "token_configured": bool(os.getenv("MERCURY_SANDBOX_TOKEN")),
+            "accounts_configured": config is not None,
+            "source_account": mercury.mask(config["source_account_id"]) if config else None,
+            "destination_account": mercury.mask(config["destination_account_id"]) if config else None,
+            "max_transfer_cents": mercury.max_transfer_cents()}
+
+
+@app.get("/v1/mercury/diagnostic", dependencies=[Depends(require_operator)])
+async def mercury_diagnostic():
+    """Safe 403 check: token type only, then one read-only accounts call."""
+    _mercury_guard()
+    out = {"environment": mercury.mercury_env(),
+           "token_configured": bool(os.getenv("MERCURY_SANDBOX_TOKEN")),
+           "token_type": mercury.token_type(),
+           "transfers_enabled": mercury.transfers_enabled(),
+           "accounts_ok": False, "accounts_count": None, "detail": None}
+    if not out["token_configured"]:
+        out["detail"] = "MERCURY_SANDBOX_TOKEN is not configured."
+        return out
+    try:
+        accounts = mercury.get_accounts()
+        out.update(accounts_ok=True, accounts_count=len(accounts))
+    except Exception as exc:
+        out["detail"] = str(exc)[:350]
+    return out
+
+
+@app.post("/v1/mercury/sandbox/setup", dependencies=[Depends(require_operator)])
+async def mercury_sandbox_setup():
+    """Sandbox setup: same-bank dummy pair, transfers off. No transfer."""
+    _mercury_guard()
+    try:
+        return mercury.setup_sandbox()
+    except mercury.MercuryConfigError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+    except (mercury.MercuryRejected, mercury.MercuryUnknown) as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+
+
+@app.get("/v1/mercury/accounts", dependencies=[Depends(require_operator)])
+async def mercury_accounts():
+    """Masked sandbox accounts and balances. Never account/routing numbers."""
+    _mercury_guard()
+    try:
+        return {"accounts": [mercury.public_account(a)
+                             for a in mercury.get_accounts()]}
+    except mercury.MercuryConfigError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+    except (mercury.MercuryRejected, mercury.MercuryUnknown) as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+
+
+@app.post("/v1/mercury/transfers", dependencies=[Depends(require_operator)])
+async def mercury_create_transfer(payload: PayoutRequest):
+    """Queue one sandbox transfer job. Moves nothing by itself."""
+    _mercury_guard()
+    if not _KEY_RE.match(payload.idempotency_key):
+        raise HTTPException(status_code=422, detail="Invalid idempotency_key.")
+    if payload.amount_cents > mercury.max_transfer_cents():
+        raise HTTPException(status_code=422,
+                            detail="Amount exceeds MERCURY_MAX_TRANSFER_CENTS.")
+    if not mercury.transfers_enabled():
+        raise HTTPException(status_code=403, detail="Mercury transfers are disabled.")
+    try:
+        job, _created = mercury.create_job(payload.idempotency_key,
+                                           payload.amount_cents)
+    except db.IdempotencyConflict:
+        raise HTTPException(status_code=409, detail=(
+            "Idempotency key was already used with a different request."))
+    return job
+
+
+@app.get("/v1/mercury/transfers/{idempotency_key}",
+         dependencies=[Depends(require_operator)])
+async def mercury_get_transfer(idempotency_key: str):
+    job = mercury.get_job(idempotency_key)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Mercury transfer not found.")
+    return job
+
+
+@app.post("/v1/mercury/transfers/{idempotency_key}/sync",
+          dependencies=[Depends(require_operator)])
+async def mercury_sync_transfer(idempotency_key: str):
+    """Poll Mercury and reconcile one job. Never creates a transfer."""
+    _mercury_guard()
+    job = mercury_worker.sync_job(idempotency_key)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Mercury transfer not found.")
+    return job
+
+
+@app.post("/v1/mercury/worker/run-once", dependencies=[Depends(require_operator)])
+async def mercury_worker_run_once():
+    """Run one background-worker cycle now (no paid worker service needed)."""
+    _mercury_guard()
+    try:
+        return mercury_worker.run_once()
+    except mercury.MercuryConfigError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
