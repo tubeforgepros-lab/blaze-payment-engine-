@@ -21,12 +21,19 @@ POOL_ACCOUNT_ID = "pool_01"
 CURRENCY = "USD"
 
 # Finite payout states. SUBMITTED means Plaid accepted a transfer; it is
-# NOT proof of final ACH settlement. Reconciliation is a later tranche.
+# NOT proof of final ACH settlement (see reconciliation.py).
 RESERVED = "RESERVED"
 SUBMITTING = "SUBMITTING"
-SUBMITTED = "SUBMITTED"
-FAILED = "FAILED"
+SUBMITTED = "SUBMITTED"  # Plaid: pending
+POSTED = "POSTED"        # Plaid: posted to the ACH network
+SETTLED = "SETTLED"      # Plaid: settled (a credit can still be returned)
+RETURNED = "RETURNED"    # Plaid: returned; reservation released exactly once
+FAILED = "FAILED"        # definite rejection / Plaid failed or cancelled
 UNKNOWN = "UNKNOWN"
+
+# Jobs reconciliation may still move. SETTLED is included only so a later
+# ACH return is caught; it can never move backwards.
+RECONCILABLE = (SUBMITTED, POSTED, SETTLED, UNKNOWN)
 
 
 class InsufficientFunds(Exception):
@@ -326,5 +333,64 @@ def balances() -> dict:
         ]
         cur.execute(f"SELECT {_JOB_COLS} FROM payout_jobs ORDER BY created_at DESC LIMIT 20")
         return {"accounts": accounts, "recent_payouts": [_job_dict(r) for r in cur.fetchall()]}
+    finally:
+        conn.close()
+
+
+def record_provider_ids(key: str, *, authorization_id=None, transfer_id=None):
+    """Persist provider IDs as soon as known, without changing status.
+
+    Recording the authorization ID before transfer creation is what makes an
+    UNKNOWN outcome resolvable later via Plaid /transfer/get.
+    """
+    conn = get_conn()
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            q("UPDATE payout_jobs SET provider_authorization_id = "
+              "COALESCE(?, provider_authorization_id), provider_transfer_id = "
+              "COALESCE(?, provider_transfer_id), updated_at = ? "
+              "WHERE idempotency_key = ?"),
+            (authorization_id, transfer_id, _now(), key),
+        )
+        conn.commit()
+        return _job_dict(_fetch_job(cur, key))
+    finally:
+        conn.close()
+
+
+def list_jobs(statuses: tuple[str, ...], limit: int = 200) -> list[dict]:
+    init_db()
+    conn = get_conn()
+    try:
+        cur = conn.cursor()
+        placeholders = ",".join("?" for _ in statuses)
+        cur.execute(
+            q(f"SELECT {_JOB_COLS} FROM payout_jobs WHERE status IN ({placeholders}) "
+              f"ORDER BY created_at LIMIT ?"),
+            (*statuses, int(limit)),
+        )
+        return [_job_dict(row) for row in cur.fetchall()]
+    finally:
+        conn.close()
+
+
+def reconciliation_summary() -> dict:
+    init_db()
+    conn = get_conn()
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT status, COUNT(*), COALESCE(SUM(amount_cents),0) "
+                    "FROM payout_jobs GROUP BY status")
+        by_status = {r[0]: {"jobs": r[1], "amount_cents": int(r[2])}
+                     for r in cur.fetchall()}
+        cur.execute("SELECT balance_cents FROM ledger_accounts WHERE account_id = ?"
+                    if not database_url() else
+                    "SELECT balance_cents FROM ledger_accounts WHERE account_id = %s",
+                    (POOL_ACCOUNT_ID,))
+        row = cur.fetchone()
+        return {"pool_balance_cents": row[0] if row else 0,
+                "by_status": by_status,
+                "needs_attention": [j["idempotency_key"] for j in list_jobs((UNKNOWN,))]}
     finally:
         conn.close()

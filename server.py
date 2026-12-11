@@ -25,6 +25,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
 import db
+import reconciliation
 import tasks
 
 logger = logging.getLogger("blaze")
@@ -160,3 +161,23 @@ async def create_payout(payload: PayoutRequest):
         authorization_id=result.get("provider_authorization_id"),
         transfer_id=result.get("provider_transfer_id"),
     )
+
+
+@app.post("/v1/payouts/{idempotency_key}/sync", dependencies=[Depends(require_operator)])
+async def sync_payout(idempotency_key: str):
+    """Read provider status and reconcile one job. Never creates a transfer."""
+    db.init_db()
+    job = reconciliation.sync_job(idempotency_key)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Payout not found.")
+    return job
+
+
+@app.post("/v1/reconciliation/sync", dependencies=[Depends(require_operator)])
+async def sync_reconciliation():
+    return reconciliation.sync_open_jobs()
+
+
+@app.get("/v1/reconciliation", dependencies=[Depends(require_operator)])
+async def get_reconciliation():
+    return db.reconciliation_summary()

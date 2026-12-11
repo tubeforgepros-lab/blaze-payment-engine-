@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import os
 
+import db
+
 REQUIRED_ENV = (
     "PLAID_CLIENT_ID",
     "PLAID_SECRET",
@@ -114,6 +116,10 @@ def execute_plaid_payout(job: dict) -> dict:
             f"Plaid authorization {auth.get('decision', 'not approved')}"
         )
 
+    # Persist before creating the transfer: if the create response is lost,
+    # reconciliation can still find the transfer by authorization ID.
+    db.record_provider_ids(job["idempotency_key"], authorization_id=auth["id"])
+
     transfer = client.transfer_create(
         TransferCreateRequest(
             access_token=access_token,
@@ -127,3 +133,30 @@ def execute_plaid_payout(job: dict) -> dict:
         "provider_authorization_id": auth["id"],
         "provider_transfer_id": transfer["id"],
     }
+
+
+def ensure_status_config() -> None:
+    """Status reads need only client credentials, and still sandbox only."""
+    if plaid_env() != "sandbox":
+        raise PayoutConfigError("Only PLAID_ENV=sandbox is supported in this tranche.")
+    missing = [n for n in ("PLAID_CLIENT_ID", "PLAID_SECRET") if not os.getenv(n)]
+    if missing:
+        raise PayoutConfigError("Missing required Plaid configuration: " + ", ".join(missing))
+
+
+def fetch_plaid_transfer(job: dict) -> dict | None:
+    """Read one transfer by transfer ID, else by authorization ID.
+
+    Returns None when the job has no provider ID to look up. Provider errors
+    propagate: the caller must leave the job untouched, never guess.
+    """
+    ensure_status_config()
+    transfer_id = job.get("provider_transfer_id")
+    authorization_id = job.get("provider_authorization_id")
+    if not transfer_id and not authorization_id:
+        return None
+    from plaid.model.transfer_get_request import TransferGetRequest
+
+    request = (TransferGetRequest(transfer_id=transfer_id) if transfer_id
+               else TransferGetRequest(authorization_id=authorization_id))
+    return _plaid_client().transfer_get(request).to_dict()["transfer"]

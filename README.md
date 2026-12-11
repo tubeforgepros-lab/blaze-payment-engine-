@@ -43,11 +43,46 @@ python -m pytest tests/
 
 Tests use mocks only and make no provider calls.
 
+## Reconciliation (tranche 2)
+
+The authorization ID is persisted before transfer creation, so an
+`UNKNOWN` outcome can be resolved by provider evidence. Status sync maps
+Plaid `pending/posted/settled/failed/cancelled/returned` onto finite local
+states, never moves backwards, releases a reservation exactly once on
+failure/return (including a return after settlement), and leaves a job
+untouched on provider errors, missing evidence, or amount/ID mismatches.
+Sync never creates a transfer.
+
+- `POST /v1/payouts/{idempotency_key}/sync` — operator only, one job.
+- `POST /v1/reconciliation/sync` — operator only, sweep open jobs.
+- `GET /v1/reconciliation` — operator only, balances by status + UNKNOWN list.
+
+CI is not yet enabled in this branch: the GitHub App push including
+`.github/workflows/tests.yml` was refused (403), so add that workflow
+with workflows permission to run the mock-only suite on push/PR.
+
+## Sandbox deployment test checklist (not yet performed)
+
+No host has been deployed to. An actual sandbox deploy needs the operator
+to provide, through the host's secret store (never in chat or Git):
+
+1. A host account (e.g. Render) and managed Postgres (`DATABASE_URL`).
+2. Plaid **sandbox** credentials and a sandbox destination:
+   `PLAID_CLIENT_ID`, `PLAID_SECRET`, `PLAID_ACCESS_TOKEN`,
+   `PLAID_ACCOUNT_ID`, `PLAID_LEGAL_NAME`, with `PLAID_ENV=sandbox`.
+3. `BLAZE_API_KEY`, `MAX_PAYOUT_CENTS` (low), `PAYOUTS_ENABLED=false` first.
+
+Then: deploy, run `init_ledgers.py`, verify `/health` and authenticated
+`/ready`, explicitly fund fake sandbox liquidity (`fund_sandbox.py`),
+enable payouts, submit one $1 sandbox payout, repeat it with the same
+idempotency key (must return the same job), sync status to Plaid's sandbox
+outcome, check `GET /v1/reconciliation` balances, test the kill switch,
+and run the failure drills in the fix plan.
+
 ## Still required before a sandbox deployment is trustworthy
 
-Plaid status sync / ACH return handling and reconciliation, a durable
-worker if execution leaves the request path, rate limits and audit
-logging, encrypted-token onboarding, managed Postgres with backups,
-dependency locking/CI, and the sandbox acceptance and failure drills in
-the fix plan. Real fiat additionally requires the plan's hard gate,
+A durable worker if execution leaves the request path, rate limits and
+audit logging, encrypted-token onboarding, managed Postgres with backups,
+dependency locking, and the deployed sandbox acceptance and failure drills
+above. Real fiat additionally requires the plan's hard gate,
 including confirmed Plaid production Transfer access and explicit approval.

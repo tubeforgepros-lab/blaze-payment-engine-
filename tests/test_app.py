@@ -174,8 +174,11 @@ def test_parallel_claims_cannot_overdraw_or_double_claim():
     assert sum(results) == 3
     assert balance_cents() == 0
 
+    winner = results.index(True)  # whichever job actually claimed funds
     with ThreadPoolExecutor(max_workers=8) as pool:
-        same = list(pool.map(lambda _: db.claim_payout("job-0000", 100, "hash-0")[1], range(8)))
+        same = list(pool.map(
+            lambda _: db.claim_payout(f"job-{winner:04d}", 100, f"hash-{winner}")[1],
+            range(8)))
     assert sum(same) == 0  # already claimed; nobody re-reserves
 
 
