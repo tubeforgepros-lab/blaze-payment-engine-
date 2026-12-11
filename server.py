@@ -1,185 +1,162 @@
-import os, stripe
-from db import get_conn, q, init_db
-from fastapi import FastAPI, HTTPException, BackgroundTasks, Request
-from pydantic import BaseModel
-from tasks import dispatch_autonomous_payout
+"""Blaze payment engine API — sandbox tranche.
 
-app = FastAPI(title="Blaze Money Engine Ingestion Gateway")
-WEBHOOK_SECRET = os.getenv("STRIPE_WEBHOOK_SECRET")
-init_db()
+Plaid only, single configured destination account. Payouts are disabled
+unless ``PAYOUTS_ENABLED=true``; Plaid defaults to sandbox and production
+is refused in tasks.py. Every route except /health requires the operator
+API key (``X-API-Key``), and auth fails closed when no key is configured.
 
-class PlaidOnboardRequest(BaseModel):
-    agent_job_id: str
-    public_token: str
-    amount: float
+Removed in this tranche: duplicate handlers, all Stripe routes, the
+fabricated sandbox-token payout shortcut, and the Plaid Link/exchange/UI
+routes that returned access tokens to callers. A real, encrypted-token
+onboarding flow is a later tranche; the sandbox destination is configured
+by the operator through environment variables.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import logging
+import os
+import re
+
+from fastapi import Depends, FastAPI, Header, HTTPException
+from pydantic import BaseModel, Field
+
+import db
+import tasks
+
+logger = logging.getLogger("blaze")
+app = FastAPI(title="Blaze Payment Engine")
+
+# Indirection so tests can substitute a mock; never a live provider.
+payout_executor = tasks.execute_plaid_payout
+payout_config_check = tasks.ensure_payout_config
+
+_KEY_RE = re.compile(r"^[A-Za-z0-9._-]{8,128}$")
+DEFAULT_MAX_PAYOUT_CENTS = 10_000  # $100 sandbox cap unless configured
+
+
+def require_operator(x_api_key: str | None = Header(default=None)) -> None:
+    configured = os.getenv("BLAZE_API_KEY")
+    if not configured:
+        raise HTTPException(status_code=503, detail="Operator auth is not configured.")
+    if not x_api_key or not hmac.compare_digest(x_api_key, configured):
+        raise HTTPException(status_code=401, detail="Invalid or missing API key.")
+
+
+def payouts_enabled() -> bool:
+    return (os.getenv("PAYOUTS_ENABLED") or "").strip().lower() == "true"
+
+
+def max_payout_cents() -> int:
+    raw = os.getenv("MAX_PAYOUT_CENTS")
+    if raw is None:
+        return DEFAULT_MAX_PAYOUT_CENTS
+    try:
+        value = int(raw)
+    except ValueError:
+        raise HTTPException(status_code=503, detail="MAX_PAYOUT_CENTS is not an integer.")
+    if value <= 0:
+        raise HTTPException(status_code=503, detail="MAX_PAYOUT_CENTS must be positive.")
+    return value
+
+
+class PayoutRequest(BaseModel):
+    idempotency_key: str = Field(min_length=8, max_length=128)
+    # Integer cents only: floats and decimal strings are rejected by type.
+    amount_cents: int = Field(gt=0, strict=True)
+
 
 @app.get("/health")
 async def health():
-    return {"status": "ok"}
+    return {"status": "ok", "payouts_enabled": payouts_enabled()}
 
-@app.get("/v1/ledger/balances")
+
+@app.get("/ready", dependencies=[Depends(require_operator)])
+async def ready():
+    db.init_db()
+    return {"status": "ready", "plaid_env": tasks.plaid_env()}
+
+
+@app.get("/v1/ledger/balances", dependencies=[Depends(require_operator)])
 async def get_ledger_balances():
-    conn = get_conn()
-    cursor = conn.cursor()
-    cursor.execute(q("SELECT account_id, account_type, balance, updated_at FROM native_ledger;"))
-    native = [{"account_id": r[0], "type": r[1], "balance": r[2], "updated_at": r[3]} for r in cursor.fetchall()]
-    cursor.execute(q("SELECT job_id, amount, status, logged_at FROM track_ledger ORDER BY logged_at DESC LIMIT 20;"))
-    track = [{"job_id": r[0], "amount": r[1], "status": r[2], "logged_at": r[3]} for r in cursor.fetchall()]
-    conn.close()
-    return {"native_ledger": native, "track_ledger": track}
+    return db.balances()
 
-@app.post("/v1/payments/onboard-and-payout")
-async def onboard_and_payout(payload: PlaidOnboardRequest, background_tasks: BackgroundTasks):
-    if payload.amount <= 0:
-        raise HTTPException(status_code=400, detail="Transaction amount must be greater than $0.00.")
-    permanent_access_token = f"access-sandbox-{payload.public_token.split('-')[-1]}"
-    if os.getenv("CELERY_BROKER_URL"):
-        task = dispatch_autonomous_payout.delay(
-            agent_job_id=payload.agent_job_id,
-            account_token=permanent_access_token,
-            routing_token="rtg_stripe_rail_222",
-            amount=payload.amount
+
+@app.get("/v1/payouts/{idempotency_key}", dependencies=[Depends(require_operator)])
+async def get_payout(idempotency_key: str):
+    db.init_db()
+    job = db.get_job(idempotency_key)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Payout not found.")
+    return job
+
+
+@app.post("/v1/payouts", dependencies=[Depends(require_operator)])
+async def create_payout(payload: PayoutRequest):
+    if not _KEY_RE.match(payload.idempotency_key):
+        raise HTTPException(status_code=422, detail="Invalid idempotency_key.")
+    if payload.amount_cents > max_payout_cents():
+        raise HTTPException(status_code=422, detail="Amount exceeds MAX_PAYOUT_CENTS.")
+    if not payouts_enabled():
+        raise HTTPException(status_code=403, detail="Payouts are disabled.")
+    try:
+        payout_config_check()
+    except tasks.PayoutConfigError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+
+    request_hash = hashlib.sha256(
+        json.dumps(
+            {"amount_cents": payload.amount_cents, "currency": db.CURRENCY},
+            sort_keys=True,
+        ).encode()
+    ).hexdigest()
+
+    try:
+        job, created = db.claim_payout(
+            payload.idempotency_key, payload.amount_cents, request_hash
         )
-        return {"status": "QUEUED", "mode": "celery", "background_task_id": task.id}
-    background_tasks.add_task(
-        dispatch_autonomous_payout,
-        agent_job_id=payload.agent_job_id,
-        account_token=permanent_access_token,
-        routing_token="rtg_stripe_rail_222",
-        amount=payload.amount
+    except db.IdempotencyConflict:
+        raise HTTPException(
+            status_code=409,
+            detail="Idempotency key was already used with a different request.",
+        )
+    except db.InsufficientFunds:
+        raise HTTPException(status_code=409, detail="Insufficient ledger balance.")
+
+    if not created:
+        # Original job, whatever state it is in. Never execute twice.
+        return job
+
+    job = db.transition_job(payload.idempotency_key, (db.RESERVED,), db.SUBMITTING)
+    try:
+        result = payout_executor(job)
+    except tasks.PayoutRejected as exc:
+        # Definite non-execution: release the reservation exactly once.
+        return db.transition_job(
+            payload.idempotency_key,
+            (db.SUBMITTING,),
+            db.FAILED,
+            failure_reason=str(exc),
+            release_reservation=True,
+        )
+    except Exception:
+        # A transfer may exist even if the response was lost. Keep the
+        # reservation and require reconciliation; do not retry or refund.
+        logger.exception("Payout %s outcome unknown", payload.idempotency_key)
+        return db.transition_job(
+            payload.idempotency_key,
+            (db.SUBMITTING,),
+            db.UNKNOWN,
+            failure_reason="Provider outcome unknown; reconciliation required.",
+        )
+
+    return db.transition_job(
+        payload.idempotency_key,
+        (db.SUBMITTING,),
+        db.SUBMITTED,
+        authorization_id=result.get("provider_authorization_id"),
+        transfer_id=result.get("provider_transfer_id"),
     )
-    return {"status": "QUEUED", "mode": "cloud_async", "agent_job_id": payload.agent_job_id}
-
-@app.post("/v1/webhooks/stripe")
-async def handle_stripe_webhook(request: Request):
-    raw_body = await request.body()
-    sig_header = request.headers.get("stripe-signature")
-    if WEBHOOK_SECRET:
-        if not sig_header:
-            raise HTTPException(status_code=400, detail="Missing Stripe-Signature header.")
-        try:
-            event = stripe.Webhook.construct_event(raw_body, sig_header, WEBHOOK_SECRET)
-        except Exception as err:
-            raise HTTPException(status_code=400, detail=f"Invalid signature: {err}")
-    else:
-        event = await request.json()
-    event_type = event.get("type")
-    obj = event.get("data", {}).get("object", {})
-    payout_id = obj.get("id", "")
-    amount_dollars = obj.get("amount", 0) / 100.0
-    failure_code = obj.get("failure_code", "UNKNOWN_ERROR")
-    conn = get_conn()
-    cursor = conn.cursor()
-    try:
-        if event_type == "payout.failed":
-            cursor.execute(q("BEGIN TRANSACTION;"))
-            cursor.execute(q("UPDATE native_ledger SET balance = balance + ?, updated_at = CURRENT_TIMESTAMP WHERE account_id = 'pool_01';"), (amount_dollars,))
-            cursor.execute(q("UPDATE track_ledger SET status = ? WHERE job_id LIKE ?;"), (f"FAILED_BOUNCED ({failure_code})", f"%{payout_id}%"))
-            conn.commit()
-            return {"status": "REVERSED", "payout_id": payout_id, "refunded_to_pool": amount_dollars}
-        elif event_type == "payout.paid":
-            cursor.execute(q("UPDATE track_ledger SET status = 'FINAL_SETTLED' WHERE job_id LIKE ?;"), (f"%{payout_id}%",))
-            conn.commit()
-            return {"status": "FINAL_SETTLED", "payout_id": payout_id}
-        return {"status": "IGNORED", "event_type": event_type}
-    except Exception as err:
-        conn.rollback()
-        raise HTTPException(status_code=500, detail=str(err))
-    finally:
-        conn.close()
-
-@app.post("/v1/payments/onboard-and-payout")
-async def onboard_and_payout(payload: PlaidOnboardRequest, background_tasks: BackgroundTasks):
-    if payload.amount <= 0:
-        raise HTTPException(status_code=400, detail="Transaction amount must be greater than $0.00.")
-    tok = f"access-sandbox-{payload.public_token.split('-')[-1]}"
-    if os.getenv("CELERY_BROKER_URL"):
-        t = dispatch_autonomous_payout.delay(agent_job_id=payload.agent_job_id, account_token=tok, routing_token="rtg_stripe_rail_222", amount=payload.amount)
-        return {"status": "QUEUED", "mode": "celery", "background_task_id": t.id}
-    background_tasks.add_task(dispatch_autonomous_payout, agent_job_id=payload.agent_job_id, account_token=tok, routing_token="rtg_stripe_rail_222", amount=payload.amount)
-    return {"status": "QUEUED", "mode": "cloud_async", "agent_job_id": payload.agent_job_id}
-
-@app.post("/v1/webhooks/stripe")
-async def handle_stripe_webhook(request: Request):
-    raw_body = await request.body()
-    sig = request.headers.get("stripe-signature")
-    event = stripe.Webhook.construct_event(raw_body, sig, WEBHOOK_SECRET) if WEBHOOK_SECRET else await request.json()
-    etype = event.get("type")
-    obj = event.get("data", {}).get("object", {})
-    pid, amt, code = obj.get("id", ""), obj.get("amount", 0) / 100.0, obj.get("failure_code", "UNKNOWN")
-    conn = get_conn()
-    c = conn.cursor()
-    try:
-        if etype == "payout.failed":
-            c.execute(q("BEGIN TRANSACTION;"))
-            c.execute(q("UPDATE native_ledger SET balance = balance + ?, updated_at = CURRENT_TIMESTAMP WHERE account_id = 'pool_01';"), (amt,))
-            c.execute(q("UPDATE track_ledger SET status = ? WHERE job_id LIKE ?;"), (f"FAILED_BOUNCED ({code})", f"%{pid}%"))
-            conn.commit()
-            return {"status": "REVERSED", "payout_id": pid, "refunded": amt}
-        elif etype == "payout.paid":
-            c.execute(q("UPDATE track_ledger SET status = 'FINAL_SETTLED' WHERE job_id LIKE ?;"), (f"%{pid}%",))
-            conn.commit()
-            return {"status": "FINAL_SETTLED", "payout_id": pid}
-        return {"status": "IGNORED", "event_type": etype}
-    finally:
-        conn.close()
-
-@app.get("/v1/plaid/accounts")
-async def get_plaid_accounts():
-    from tasks import plaid_client
-    from plaid.model.accounts_get_request import AccountsGetRequest
-    res = plaid_client.accounts_get(AccountsGetRequest(access_token=os.getenv("PLAID_ACCESS_TOKEN"))).to_dict()
-    return [{"name": a["name"], "mask": a["mask"], "subtype": str(a["subtype"]), "PLAID_ACCOUNT_ID": a["account_id"]} for a in res["accounts"]]
-
-@app.get("/v1/plaid/link")
-async def create_plaid_link():
-    try:
-        from tasks import plaid_client
-        from plaid.model.link_token_create_request import LinkTokenCreateRequest
-        from plaid.model.link_token_create_request_user import LinkTokenCreateRequestUser
-        from plaid.model.products import Products
-        from plaid.model.country_code import CountryCode
-        res = plaid_client.link_token_create(LinkTokenCreateRequest(
-            user=LinkTokenCreateRequestUser(client_user_id="blazepay_admin"),
-            client_name="Blaze Payment Engine",
-            products=[Products("auth")],
-            country_codes=[CountryCode("US")],
-            language="en"
-        )).to_dict()
-        return {"link_token": res["link_token"]}
-    except Exception as e:
-        return {"error": getattr(e, "body", None) or str(e)}
-
-@app.post("/v1/plaid/exchange")
-async def exchange_plaid_token(payload: dict):
-    try:
-        from tasks import plaid_client
-        from plaid.model.item_public_token_exchange_request import ItemPublicTokenExchangeRequest
-        from plaid.model.accounts_get_request import AccountsGetRequest
-        ex = plaid_client.item_public_token_exchange(ItemPublicTokenExchangeRequest(public_token=payload["public_token"])).to_dict()
-        at = ex["access_token"]
-        accts = plaid_client.accounts_get(AccountsGetRequest(access_token=at)).to_dict()["accounts"]
-        return {"PLAID_ACCESS_TOKEN": at, "accounts": [{"name": a["name"], "mask": a["mask"], "PLAID_ACCOUNT_ID": a["account_id"]} for a in accts]}
-    except Exception as e:
-        return {"error": getattr(e, "body", None) or str(e)}
-
-@app.get("/v1/plaid/connect")
-async def connect_plaid_ui():
-    from fastapi.responses import HTMLResponse
-    res = await create_plaid_link()
-    if "link_token" not in res:
-        return HTMLResponse(f"<pre>{res}</pre>", status_code=400)
-    lt = res["link_token"]
-    return HTMLResponse(f"""<!doctype html><html><body style="font-family:sans-serif;padding:2rem">
-    <h3>Blaze Payment Engine — Connect Chase</h3><pre id="out">Opening Plaid Link...</pre>
-    <script src="https://plaid.com"></script>
-    <script>
-    Plaid.create({{
-      token: "{lt}",
-      onSuccess: async (pt) => {{
-        document.getElementById("out").textContent = "Exchanging token...";
-        const r = await fetch("/v1/plaid/exchange", {{method:"POST",headers:{{"Content-Type":"application/json"}},body:JSON.stringify({{public_token:pt}})}});
-        document.getElementById("out").textContent = JSON.stringify(await r.json(), null, 2);
-      }}
-    }}).open();
-    </script></body></html>""")

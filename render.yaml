@@ -1,6 +1,30 @@
 services:
   - type: web
-    name: backend
+    name: blaze-payment-engine
     env: python
-    buildCommand: pip install -r backend/requirements.txt
-    startCommand: uvicorn backend.main:app --host 0.0.0.0 --port $PORT
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn server:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: PAYOUTS_ENABLED
+        value: "false"
+      - key: PLAID_ENV
+        value: sandbox
+      - key: MAX_PAYOUT_CENTS
+        value: "10000"
+      # Set in the host secret store. A managed Postgres DATABASE_URL is
+      # required for any shared deployment; SQLite is local-dev only.
+      - key: DATABASE_URL
+        sync: false
+      - key: BLAZE_API_KEY
+        sync: false
+      - key: PLAID_CLIENT_ID
+        sync: false
+      - key: PLAID_SECRET
+        sync: false
+      - key: PLAID_ACCESS_TOKEN
+        sync: false
+      - key: PLAID_ACCOUNT_ID
+        sync: false
+      - key: PLAID_LEGAL_NAME
+        sync: false
