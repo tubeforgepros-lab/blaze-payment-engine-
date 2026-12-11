@@ -92,6 +92,12 @@ Sandbox transfers also stay `pending` until simulated (Dashboard or
 `/sandbox/transfer/simulate`), and Plaid credits the default sandbox
 Ledger with $100.
 
+The canonical secret name is `PLAID_SECRET`. In sandbox only, the code
+also accepts `PLAID_SANDBOX_SECRET`, then the known typo
+`PLAID_SANBOX_SECRET` (missing "D"), in that order, so a service is not
+blocked on renaming a secret. It never reads `PLAID_PRODUCTION_SECRET`;
+a production secret should be removed from the sandbox service entirely.
+
 Next steps after redeploy: verify `/health`, call sandbox setup above,
 check authenticated `/ready`, and only then consider funding fake liquidity
 and a $1 sandbox payout drill. Keep `PAYOUTS_ENABLED=false` until then.

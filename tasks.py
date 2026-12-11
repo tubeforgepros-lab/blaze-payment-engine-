@@ -63,6 +63,36 @@ def _require_env(names) -> None:
         )
 
 
+# Canonical name first. The last name is a known operator typo
+# (missing "D") accepted as an alias so a sandbox service is not
+# blocked on renaming a secret in the host store. A production
+# secret variable is deliberately never read here.
+_PLAID_SECRET_ENV_NAMES = (
+    "PLAID_SECRET",
+    "PLAID_SANDBOX_SECRET",
+    "PLAID_SANBOX_SECRET",
+)
+
+
+def _plaid_secret() -> str | None:
+    """Resolve the sandbox secret; refused outside PLAID_ENV=sandbox."""
+    _require_sandbox()
+    for name in _PLAID_SECRET_ENV_NAMES:
+        value = os.getenv(name)
+        if value:
+            return value
+    return None
+
+
+def _require_plaid_secret() -> str:
+    secret = _plaid_secret()
+    if not secret:
+        raise PayoutConfigError(
+            "Missing required Plaid configuration: PLAID_SECRET"
+        )
+    return secret
+
+
 def configured_destination() -> dict | None:
     """Env destination (both vars) wins; else the stored sandbox item.
 
@@ -83,7 +113,8 @@ def configured_destination() -> dict | None:
 
 def ensure_payout_config() -> None:
     _require_sandbox()
-    _require_env(("PLAID_CLIENT_ID", "PLAID_SECRET", "PLAID_LEGAL_NAME"))
+    _require_env(("PLAID_CLIENT_ID", "PLAID_LEGAL_NAME"))
+    _require_plaid_secret()
     if configured_destination() is None:
         raise PayoutConfigError(
             "No destination configured: run POST /v1/sandbox/setup, or set "
@@ -98,7 +129,8 @@ def ensure_status_config() -> None:
     does not need the destination token at all.
     """
     _require_sandbox()
-    _require_env(("PLAID_CLIENT_ID", "PLAID_SECRET"))
+    _require_env(("PLAID_CLIENT_ID",))
+    _require_plaid_secret()
 
 
 def cents_to_amount(amount_cents: int) -> str:
@@ -108,13 +140,15 @@ def cents_to_amount(amount_cents: int) -> str:
 
 
 def _plaid_client():
+    secret = _require_plaid_secret()  # refuses non-sandbox first
+    _require_env(("PLAID_CLIENT_ID",))
     from plaid import Plaid
     from plaid.environment import PlaidEnvironment
 
     return Plaid(
         environment=PlaidEnvironment.SANDBOX,
         client_id=os.environ["PLAID_CLIENT_ID"],
-        secret=os.environ["PLAID_SECRET"],
+        secret=secret,
     )
 
 

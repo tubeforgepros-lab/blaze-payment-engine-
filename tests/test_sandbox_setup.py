@@ -26,7 +26,9 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setenv("PLAID_SECRET", "test-secret")
     monkeypatch.setenv("PLAID_LEGAL_NAME", "Test User")
     for name in ("PAYOUTS_ENABLED", "PLAID_ENV",
-                 "PLAID_ACCESS_TOKEN", "PLAID_ACCOUNT_ID"):
+                 "PLAID_ACCESS_TOKEN", "PLAID_ACCOUNT_ID",
+                 "PLAID_SANDBOX_SECRET", "PLAID_SANBOX_SECRET",
+                 "PLAID_PRODUCTION_SECRET"):
         monkeypatch.delenv(name, raising=False)
     db.init_db()
 
@@ -152,3 +154,49 @@ def test_payout_uses_stored_destination_with_pinned_sdk_shape(monkeypatch):
     job, _ = db.claim_payout("job-0001", 100, "hash-1")
     assert tasks.execute_plaid_payout(job)["provider_transfer_id"] == "t1"
     assert seen["access_token"] == FAKE_TOKEN and seen["amount"] == "1.00"
+
+
+def test_plaid_secret_precedence_and_aliases(monkeypatch):
+    monkeypatch.setenv("PLAID_SANBOX_SECRET", "typo-alias")
+    monkeypatch.setenv("PLAID_SANDBOX_SECRET", "sandbox-name")
+    # Canonical PLAID_SECRET (set by fixture) wins over both aliases.
+    assert tasks._plaid_secret() == "test-secret"
+    monkeypatch.delenv("PLAID_SECRET")
+    assert tasks._plaid_secret() == "sandbox-name"
+    monkeypatch.delenv("PLAID_SANDBOX_SECRET")
+    assert tasks._plaid_secret() == "typo-alias"
+    tasks.ensure_status_config()  # typo alias alone unblocks sandbox
+
+
+def test_production_secret_is_never_used(monkeypatch):
+    monkeypatch.delenv("PLAID_SECRET")
+    monkeypatch.setenv("PLAID_PRODUCTION_SECRET", "must-not-be-used")
+    assert tasks._plaid_secret() is None
+    with pytest.raises(tasks.PayoutConfigError, match="PLAID_SECRET"):
+        tasks.ensure_status_config()
+    with pytest.raises(tasks.PayoutConfigError, match="PLAID_SECRET"):
+        tasks._plaid_client()
+
+
+def test_secret_aliases_still_refused_outside_sandbox(monkeypatch):
+    monkeypatch.delenv("PLAID_SECRET")
+    monkeypatch.setenv("PLAID_SANBOX_SECRET", "typo-alias")
+    monkeypatch.setenv("PLAID_ENV", "production")
+    with pytest.raises(tasks.PayoutConfigError, match="sandbox"):
+        tasks._plaid_secret()
+    with pytest.raises(tasks.PayoutConfigError, match="sandbox"):
+        tasks.ensure_status_config()
+
+
+def test_plaid_client_receives_alias_secret(monkeypatch):
+    monkeypatch.delenv("PLAID_SECRET")
+    monkeypatch.setenv("PLAID_SANBOX_SECRET", "typo-alias")
+    monkeypatch.setenv("PLAID_PRODUCTION_SECRET", "must-not-be-used")
+    seen = {}
+    fake_env = SimpleNamespace(PlaidEnvironment=SimpleNamespace(SANDBOX="sandbox"))
+    fake_plaid = SimpleNamespace(Plaid=lambda **kw: seen.update(kw) or "client")
+    monkeypatch.setitem(sys.modules, "plaid", fake_plaid)
+    monkeypatch.setitem(sys.modules, "plaid.environment", fake_env)
+    assert tasks._plaid_client() == "client"
+    assert seen == {"environment": "sandbox",
+                    "client_id": "test-client", "secret": "typo-alias"}
