@@ -35,6 +35,7 @@ app = FastAPI(title="Blaze Payment Engine")
 payout_executor = tasks.execute_plaid_payout
 payout_config_check = tasks.ensure_payout_config
 sandbox_setup_executor = tasks.create_sandbox_destination
+sandbox_simulate_executor = tasks.simulate_sandbox_settled
 
 _KEY_RE = re.compile(r"^[A-Za-z0-9._-]{8,128}$")
 DEFAULT_MAX_PAYOUT_CENTS = 10_000  # $100 sandbox cap unless configured
@@ -255,3 +256,45 @@ async def sandbox_fund(payload: SandboxFundRequest):
         "pool_balance_cents": pool["balance_cents"],
         "payouts_enabled": payouts_enabled(),
     }
+
+
+@app.post("/v1/sandbox/payouts/{idempotency_key}/simulate-settled",
+          dependencies=[Depends(require_operator)])
+async def sandbox_simulate_settled(idempotency_key: str):
+    """Simulate Plaid sandbox settlement for one existing payout.
+
+    Operator only, refused outside PLAID_ENV=sandbox, and deliberately
+    usable with payouts off: it creates no transfer and moves no money.
+    Syncs first (so a transfer Plaid already advanced is not simulated
+    backwards), calls Plaid's /sandbox/transfer/simulate for the events
+    still needed (pending -> posted -> settled), then syncs again so the
+    returned status is Plaid's actual status, reconciled. Repeating the
+    call on a settled payout simulates nothing. No secrets are returned.
+    """
+    if tasks.plaid_env() != "sandbox":
+        raise HTTPException(
+            status_code=403,
+            detail="Sandbox simulation is refused outside PLAID_ENV=sandbox.")
+    db.init_db()
+    if db.get_job(idempotency_key) is None:
+        raise HTTPException(status_code=404, detail="Payout not found.")
+    job = reconciliation.sync_job(idempotency_key)
+    if not job.get("provider_transfer_id"):
+        raise HTTPException(
+            status_code=409,
+            detail="Payout has no Plaid transfer ID to simulate; "
+                   "sync or manual review first.")
+    if job["status"] not in (db.SUBMITTED, db.POSTED, db.SETTLED):
+        raise HTTPException(
+            status_code=409,
+            detail=f"A {job['status']} payout cannot be simulated "
+                   "to settled.")
+    try:
+        simulated = sandbox_simulate_executor(job)
+    except tasks.PayoutConfigError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+    except tasks.SandboxSimulationError as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+    job = reconciliation.sync_job(idempotency_key)
+    return {**job, "simulated_events": simulated,
+            "payouts_enabled": payouts_enabled()}

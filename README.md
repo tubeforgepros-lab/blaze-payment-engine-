@@ -194,3 +194,49 @@ Known risks: some older Plaid teams need Transfer manually enabled
 payout creation is refused before reserving funds; Plaid's default
 sandbox Ledger holds $100, so a $1 credit fits; and `SUBMITTED` is
 acceptance, never final settlement.
+
+## Simulate sandbox settlement (step 7, payouts stay off)
+
+Plaid sandbox transfers never advance on their own: a credit stays
+`pending` until an event is simulated, one compatible event at a time
+(`pending -> posted -> settled`; `funds_available` is only for ACH
+debits, so a payout credit stops at `settled`). This endpoint does
+that sequence for one existing payout and then reconciles, so the
+full lifecycle can be proven without the Plaid Dashboard:
+
+`POST /v1/sandbox/payouts/{idempotency_key}/simulate-settled`
+
+Operator only, refused outside `PLAID_ENV=sandbox`, and deliberately
+usable with `PAYOUTS_ENABLED=false`: it creates no transfer and moves
+no money (Plaid: a simulated event takes no transaction, even in
+Sandbox). It syncs first, so a transfer Plaid already advanced is
+never simulated backwards, calls Plaid's `/sandbox/transfer/simulate`
+only for the events still needed, then syncs again and returns the
+job plus `simulated_events`. A payout with no Plaid transfer ID, or in
+a terminal/`UNKNOWN` state, is a clear `409`; repeating the call on a
+settled payout simulates nothing.
+
+Exact steps, after the $1 test above and a redeploy of this code:
+
+1. Leave `PAYOUTS_ENABLED=false`. Do not turn payouts on for this.
+2. Open `https://<your-service>/docs`, expand
+   `POST /v1/sandbox/payouts/{idempotency_key}/simulate-settled`,
+   click **Try it out**.
+3. Type `sandbox-test-1` in the `idempotency_key` box, paste the
+   `BLAZE_API_KEY` value into the `x-api-key` box, click **Execute**.
+4. Expect `200` with `"status": "SETTLED"`,
+   `"simulated_events": ["posted", "settled"]`, and
+   `"payouts_enabled": false`. The pool balance does not change:
+   settled money stays out of the pool. Share only the Response body
+   -- never the Curl box or the API-key field.
+5. Optional proof: Execute the identical call again. It must return
+   `SETTLED` with `"simulated_events": []`. Then
+   `GET /v1/reconciliation` shows the $1 under `SETTLED`.
+
+Caveats: this proves Blaze's lifecycle and reconciliation against
+Plaid's simulated events, not real ACH timing, returns, or bank
+behaviour; a settled credit can still be returned in production
+(`SETTLED -> RETURNED` is handled in reconciliation, but no return
+simulation button is exposed here). If Plaid reports a provider
+error, the endpoint returns `502` with Plaid's error code and local
+state is left to the next sync -- never guessed.

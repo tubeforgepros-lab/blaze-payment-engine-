@@ -43,6 +43,10 @@ class SandboxSetupError(Exception):
     """Sandbox setup could not complete; nothing was stored."""
 
 
+class SandboxSimulationError(Exception):
+    """Sandbox event simulation failed; local state was not guessed."""
+
+
 def plaid_env() -> str:
     return (os.getenv("PLAID_ENV") or "sandbox").strip().lower()
 
@@ -269,3 +273,56 @@ def fetch_plaid_transfer(job: dict) -> dict | None:
     kwargs = ({"transfer_id": transfer_id} if transfer_id
               else {"authorization_id": authorization_id})
     return _as_dict(_as_dict(_plaid_client().transfer.get(**kwargs))["transfer"])
+
+
+# Plaid sandbox transfers never advance on their own: a credit stays
+# pending until /sandbox/transfer/simulate is called, one compatible
+# event at a time (pending -> posted -> settled). funds_available is
+# only applicable to ACH debits, so a payout credit stops at settled.
+_SIMULATE_TO_SETTLED = {
+    db.SUBMITTED: ("posted", "settled"),  # Plaid: pending
+    db.POSTED: ("settled",),
+    db.SETTLED: (),
+}
+
+
+def simulate_sandbox_settled(job: dict, client=None) -> list:
+    """Simulate the sandbox events that settle one existing transfer.
+
+    Sandbox only, and only the transfer already stored on the job --
+    this never creates a transfer and moves no money, fake or real
+    (Plaid: a simulated event takes no transaction, even in Sandbox).
+    The caller syncs first, so the job status says which events remain.
+    An invalid-transition error means Plaid is already past that event
+    (e.g. advanced in the Dashboard); it is skipped, never forced, and
+    the caller's follow-up sync records Plaid's actual status. Any
+    other provider error raises, with the error code/message only.
+
+    Returns the event types Plaid accepted, in order.
+    """
+    ensure_status_config()  # refuses non-sandbox before any call
+    transfer_id = job.get("provider_transfer_id")
+    if not transfer_id:
+        raise SandboxSimulationError("Payout has no Plaid transfer ID.")
+    events = _SIMULATE_TO_SETTLED.get(job["status"])
+    if events is None:
+        raise SandboxSimulationError(
+            f"A {job['status']} payout cannot be simulated to settled."
+        )
+    if not events:
+        return []
+    client = client or _plaid_client()
+    simulated = []
+    for event_type in events:
+        try:
+            client.sandbox.simulate_transfer(
+                transfer_id=transfer_id, event_type=event_type
+            )
+        except Exception as exc:
+            body = getattr(exc, "body", None)
+            code = body.get("error_code") if isinstance(body, dict) else None
+            if code == "SANDBOX_TRANSFER_EVENT_TRANSITION_INVALID":
+                continue  # already advanced; sync will show the truth
+            raise SandboxSimulationError(_provider_error(exc)) from None
+        simulated.append(event_type)
+    return simulated
