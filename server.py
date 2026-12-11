@@ -331,6 +331,26 @@ async def mercury_status():
             "max_transfer_cents": mercury.max_transfer_cents()}
 
 
+@app.get("/v1/mercury/diagnostic", dependencies=[Depends(require_operator)])
+async def mercury_diagnostic():
+    """Safe 403 check: token type only, then one read-only accounts call."""
+    _mercury_guard()
+    out = {"environment": mercury.mercury_env(),
+           "token_configured": bool(os.getenv("MERCURY_SANDBOX_TOKEN")),
+           "token_type": mercury.token_type(),
+           "transfers_enabled": mercury.transfers_enabled(),
+           "accounts_ok": False, "accounts_count": None, "detail": None}
+    if not out["token_configured"]:
+        out["detail"] = "MERCURY_SANDBOX_TOKEN is not configured."
+        return out
+    try:
+        accounts = mercury.get_accounts()
+        out.update(accounts_ok=True, accounts_count=len(accounts))
+    except Exception as exc:
+        out["detail"] = str(exc)[:350]
+    return out
+
+
 @app.post("/v1/mercury/sandbox/setup", dependencies=[Depends(require_operator)])
 async def mercury_sandbox_setup():
     """One-time sandbox setup: pick two dummy accounts. No transfer."""

@@ -173,3 +173,33 @@ def test_failed_legs_and_disabled_worker(client, fake, monkeypatch):
     monkeypatch.setenv("MERCURY_TRANSFERS_ENABLED", "true")
     fake.status = "failed"
     assert mercury_worker.run_once()["processed"]["status"] == "FAILED"
+
+
+def test_error_detail_shapes_and_redaction():
+    import json
+    for raw, want in [
+        ({"message": "IP not whitelisted"}, "IP not whitelisted"),
+        ({"errors": [{"code": "forbidden", "message": "missing scope"}]}, "missing scope"),
+        ({"detail": "denied", "title": "Forbidden"}, "denied"),
+        ({"error": {"code": "ip_not_allowed"}}, "ip_not_allowed"),
+    ]:
+        assert want in mercury._error_detail(json.dumps(raw))
+    out = mercury._error_detail(json.dumps({"message":
+        "bad secret-token:abc123 acct 999888777 id 11111111-1111-1111-1111-111111111111 IP 74.220.48.9"}))
+    assert "abc123" not in out and "999888777" not in out and "11111111" not in out
+    assert "74.220.48.9" in out
+    assert mercury._error_detail("Forbidden: scope") == "Forbidden: scope"
+
+
+def test_diagnostic_token_type_and_403(client, fake, monkeypatch):
+    monkeypatch.setenv("MERCURY_SANDBOX_TOKEN", "secret-token:mercury_sandbox_XYZ")
+    r = client.get("/v1/mercury/diagnostic", headers=KEY)
+    assert r.json()["token_type"] == "sandbox" and r.json()["accounts_ok"] is True
+    assert "XYZ" not in r.text
+    monkeypatch.setattr(mercury, "get_accounts", lambda: (_ for _ in ()).throw(
+        mercury.MercuryRejected("Mercury HTTP 403: IP not whitelisted")))
+    r = client.get("/v1/mercury/diagnostic", headers=KEY)
+    assert r.status_code == 200 and "IP not whitelisted" in r.json()["detail"]
+    monkeypatch.setenv("MERCURY_SANDBOX_TOKEN", "secret-token:mercury_production_XYZ")
+    assert mercury.token_type() == "production"
+    assert client.get("/v1/mercury/diagnostic").status_code == 401

@@ -36,6 +36,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import urllib.error
 import urllib.request
 import uuid
@@ -117,6 +118,52 @@ def dollars_to_cents(value) -> int:
     return int(round(float(value) * 100))
 
 
+def _redact(text: str) -> str:
+    text = re.sub(r"secret-token:\S+", "[redacted]", text, flags=re.I)
+    text = re.sub(r"(?i)\b(?:bearer)\s+\S+", "Bearer [redacted]", text)
+    text = re.sub(r"\b[0-9a-f]{8}-[0-9a-f-]{27,}\b", "[id]", text, flags=re.I)
+    text = re.sub(r"\b\d{8,}\b", "[number]", text)  # account/routing-like
+    text = re.sub(r"\b[A-Za-z0-9_\-]{32,}\b", "[redacted]", text)
+    return " ".join(text.split())[:300]
+
+
+def _error_detail(raw: str) -> str:
+    """Mercury error JSON is not universally documented; read common shapes."""
+    try:
+        data = json.loads(raw or "{}")
+    except Exception:
+        return _redact(raw) if raw and "<html" not in raw.lower() else ""
+    parts = []
+    def add(v):
+        if isinstance(v, (str, int)) and str(v).strip():
+            parts.append(str(v).strip())
+        elif isinstance(v, dict):
+            for k in ("code", "message", "detail", "title", "error", "reason"):
+                add(v.get(k))
+        elif isinstance(v, list):
+            for item in v[:3]:
+                add(item)
+    if isinstance(data, dict):
+        for k in ("code", "message", "detail", "title", "error", "errors", "reason"):
+            add(data.get(k))
+    else:
+        add(data)
+    seen = []
+    for x in parts:
+        if x not in seen:
+            seen.append(x)
+    return _redact("; ".join(seen))
+
+
+def token_type() -> str:
+    t = (os.getenv("MERCURY_SANDBOX_TOKEN") or "").lower()
+    if "mercury_sandbox_" in t:
+        return "sandbox"
+    if "mercury_production_" in t:
+        return "production"
+    return "unknown" if t else "missing"
+
+
 def _request(method: str, path: str, body: dict | None = None) -> dict:
     """One HTTPS call. Token only from env; never logged or returned."""
     req = urllib.request.Request(
@@ -129,19 +176,15 @@ def _request(method: str, path: str, body: dict | None = None) -> dict:
         with urllib.request.urlopen(req, timeout=20) as resp:
             return json.loads(resp.read().decode() or "{}")
     except urllib.error.HTTPError as exc:
-        detail = ""
         try:
-            parsed = json.loads(exc.read().decode() or "{}")
-            # Error shape is undocumented; keep only short message-ish text.
-            if isinstance(parsed, dict):
-                detail = str(parsed.get("message") or parsed.get("error") or "")[:200]
+            detail = _error_detail(exc.read().decode(errors="replace"))
         except Exception:
-            pass
+            detail = ""
         message = f"Mercury HTTP {exc.code}" + (f": {detail}" if detail else "")
         if exc.code in (400, 401, 403, 404, 422):
             raise MercuryRejected(message)
-        raise MercuryUnknown(message)  # 409/429/5xx: may have executed
-    except Exception as exc:  # network / timeout / bad JSON
+        raise MercuryUnknown(message)
+    except Exception as exc:
         raise MercuryUnknown(f"Mercury request outcome unknown: {type(exc).__name__}")
 
 
