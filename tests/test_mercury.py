@@ -203,3 +203,59 @@ def test_diagnostic_token_type_and_403(client, fake, monkeypatch):
     monkeypatch.setenv("MERCURY_SANDBOX_TOKEN", "secret-token:mercury_production_XYZ")
     assert mercury.token_type() == "production"
     assert client.get("/v1/mercury/diagnostic").status_code == 401
+
+
+def _acct(id_, name, routing, kind="checking", balance=100.0, **kw):
+    return {"id": id_, "name": name, "status": "active", "type": "mercury",
+            "kind": kind, "routingNumber": routing,
+            "accountNumber": "555444333", "availableBalance": balance,
+            "currentBalance": balance, **kw}
+
+
+def test_setup_mixed_banks_picks_same_bank(client, fake, monkeypatch):
+    # Live failure shape: richest checking is cross-bank to richest savings.
+    accounts = [
+        _acct("a"*8+"-evolve-check", "Evolve Checking", "091311229", balance=9999),
+        _acct("b"*8+"-test-save", "Test Savings", "021000021", "savings", 8888),
+        _acct("c"*8+"-test-check", "Test Checking", "021000021", balance=500),
+        _acct("d"*8+"-ext", "External", "091311229", balance=7777, type="external"),
+        _acct("e"*8+"-closed", "Closed", "091311229", balance=6666, status="archived"),
+    ]
+    monkeypatch.setattr(mercury, "get_accounts", lambda: accounts)
+    r = client.post("/v1/mercury/sandbox/setup", headers=KEY)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert (body["source"]["name"], body["destination"]["name"]) == (
+        "Test Checking", "Test Savings")
+    assert body["same_underlying_bank"] is True
+    assert body["routing_last4"] == "...0021"
+    for secret in ("091311229", "021000021", "555444333", "TESTONLY"):
+        assert secret not in r.text
+    assert mercury._compatible_pair(list(reversed(accounts)))[0]["name"] == "Test Checking"
+
+
+def test_setup_no_compatible_pair_errors_clearly(client, fake, monkeypatch):
+    monkeypatch.setattr(mercury, "get_accounts", lambda: [
+        _acct("a"*12, "Bank A", "091311229"),
+        _acct("b"*12, "Bank B", "021000021", "savings")])
+    r = client.post("/v1/mercury/sandbox/setup", headers=KEY)
+    assert r.status_code == 503
+    assert "same underlying bank" in r.json()["detail"]
+    assert "091311229" not in r.text and "021000021" not in r.text
+    assert mercury.configured_accounts() is None
+
+
+def test_resetup_replaces_when_off_blocked_when_on(client, fake, monkeypatch):
+    assert client.post("/v1/mercury/sandbox/setup", headers=KEY).status_code == 200
+    mercury.create_job("mercury-sandbox-1", 100)  # history must survive
+    monkeypatch.setattr(mercury, "get_accounts", lambda: [
+        _acct("f"*12, "New Checking", "091311229", balance=900),
+        _acct("g"*12, "New Savings", "091311229", "savings", 10)])
+    body = client.post("/v1/mercury/sandbox/setup", headers=KEY).json()
+    assert body["source"]["name"] == "New Checking"
+    assert mercury.configured_accounts()["source_account_id"] == "f"*12
+    assert mercury.get_job("mercury-sandbox-1") is not None
+    monkeypatch.setenv("MERCURY_TRANSFERS_ENABLED", "true")
+    r = client.post("/v1/mercury/sandbox/setup", headers=KEY)
+    assert r.status_code == 503 and "disable" in r.json()["detail"]
+    assert mercury.configured_accounts()["source_account_id"] == "f"*12

@@ -283,9 +283,13 @@ outcomes become `UNKNOWN` and are never retried automatically.
    `MERCURY_SOURCE_ACCOUNT_ID` + `MERCURY_DESTINATION_ACCOUNT_ID`
    (both, only if you do not want automatic setup).
 4. In `/docs`: `POST /v1/mercury/sandbox/setup` with your
-   `x-api-key`. It picks two active dummy accounts (largest balance =
-   source), stores IDs internally, returns masked names/balances only,
-   and moves nothing. `GET /v1/mercury/status` and
+   `x-api-key`. It picks two active Mercury dummy accounts at the
+   same underlying bank (documented `routingNumber`, used internally
+   only; Mercury rejected a cross-bank internal transfer), preferring
+   a funded checking source, stores IDs internally, returns masked
+   names/balances plus routing last four, and moves nothing. It may
+   be re-run to replace the stored pair only while transfers are
+   disabled; job history is preserved. `GET /v1/mercury/status` and
    `GET /v1/mercury/accounts` are safe checks (never account/routing
    numbers, never the token).
 

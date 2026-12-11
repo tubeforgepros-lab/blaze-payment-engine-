@@ -12,8 +12,12 @@ Verified against official Mercury docs 2026-12-11:
 - Bearer token; read-write / SendMoney scope requires an IP whitelist
   (sandbox guide is silent on whether sandbox waives it -- test it)
   https://docs.mercury.com/docs/getting-started.md
-- GET /accounts: id, name, status, kind, availableBalance (dollars),
-  plus full account/routing numbers, which we NEVER return or log
+- GET /accounts: id, name, status, kind, type, availableBalance
+  (dollars), plus required accountNumber/routingNumber. There is no
+  partner-bank name/ID field, so routingNumber is the documented
+  same-underlying-bank key; use it internally only and NEVER return
+  or log it in full (setup may show its last four). Re-checked
+  2026-12-11 after Mercury rejected a cross-bank internal transfer
   https://docs.mercury.com/reference/getaccounts.md
 - POST /transfer {sourceAccountId, destinationAccountId, amount
   (dollars, number, >=0.01), idempotencyKey (body), note?} -> 200
@@ -295,47 +299,81 @@ def configured_accounts() -> dict | None:
         conn.close()
 
 
-def setup_sandbox() -> dict:
-    """Idempotent: pick two active dummy accounts, store IDs internally.
+def _compatible_pair(accounts: list[dict]) -> tuple[dict, dict]:
+    """Deterministic same-bank pair from active Mercury accounts.
 
-    Source = active account with the largest available balance;
-    destination = another active account. Creates no transfer.
+    Mercury documents no partner-bank identifier on GET /accounts;
+    required routingNumber identifies the underlying bank. Full
+    routing/account numbers stay inside this function. Prefer a
+    funded checking source (largest balance), then a savings
+    destination; account IDs break every remaining tie.
+    """
+    eligible = []
+    for a in accounts:
+        routing = "".join(ch for ch in str(a.get("routingNumber") or "")
+                          if ch.isdigit())
+        if (a.get("status") == "active" and a.get("id") and routing
+                and a.get("type") in (None, "mercury")):
+            eligible.append({**a, "_routing": routing})
+    pairs = [(src, dst) for src in eligible for dst in eligible
+             if src["id"] != dst["id"]
+             and src["_routing"] == dst["_routing"]
+             and dst.get("canReceiveTransactions") is not False]
+    if not pairs:
+        raise MercuryConfigError(
+            "No compatible Mercury sandbox account pair: need two "
+            "active Mercury accounts at the same underlying bank "
+            "(same routing number).")
+    def rank(pair):
+        src, dst = pair
+        balance = dollars_to_cents(src.get("availableBalance", 0))
+        return (balance < 100, src.get("kind") != "checking", -balance,
+                dst.get("kind") != "savings", src["id"], dst["id"])
+    return min(pairs, key=rank)
+
+
+def setup_sandbox() -> dict:
+    """(Re)pick a same-bank dummy pair; store IDs internally.
+
+    Replaces the database config only while transfers are disabled,
+    so a bad cross-bank pick can be fixed; transfer job history is
+    untouched. Creates no transfer.
     """
     ensure_sandbox()
-    existing = configured_accounts()
-    accounts = [a for a in get_accounts() if a.get("status") == "active"]
-    if existing is None:
-        if len(accounts) < 2:
-            raise MercuryConfigError(
-                "Mercury sandbox needs at least two active accounts.")
-        ranked = sorted(accounts,
-                        key=lambda a: dollars_to_cents(a.get("availableBalance", 0)),
-                        reverse=True)
-        init_mercury_db()
-        conn = db.get_conn()
-        try:
-            cur = conn.cursor()
-            cur.execute(
-                db.q("INSERT INTO mercury_sandbox_config (config_id, "
-                     "source_account_id, destination_account_id, created_at) "
-                     "VALUES (?, ?, ?, ?) ON CONFLICT (config_id) DO NOTHING"),
-                ("default", ranked[0]["id"], ranked[1]["id"], db._now()))
-            conn.commit()
-        finally:
-            conn.close()
-        existing = configured_accounts()
-    by_id = {a["id"]: a for a in accounts}
+    if transfers_enabled():
+        raise MercuryConfigError(
+            "Mercury transfers are enabled; disable "
+            "MERCURY_TRANSFERS_ENABLED before re-running sandbox setup.")
+    if os.getenv("MERCURY_SOURCE_ACCOUNT_ID") or os.getenv(
+            "MERCURY_DESTINATION_ACCOUNT_ID"):
+        raise MercuryConfigError(
+            "Mercury account IDs are set in the environment; remove "
+            "them before automatic sandbox setup.")
+    source, destination = _compatible_pair(get_accounts())
+    init_mercury_db()
+    conn = db.get_conn()
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            db.q("INSERT INTO mercury_sandbox_config (config_id, "
+                 "source_account_id, destination_account_id, created_at) "
+                 "VALUES (?, ?, ?, ?) ON CONFLICT (config_id) DO UPDATE SET "
+                 "source_account_id = excluded.source_account_id, "
+                 "destination_account_id = excluded.destination_account_id, "
+                 "created_at = excluded.created_at"),
+            ("default", source["id"], destination["id"], db._now()))
+        conn.commit()
+    finally:
+        conn.close()
     return {
         "configured": True, "environment": "sandbox",
-        "config_source": existing["source"],
-        "source": public_account(by_id.get(existing["source_account_id"],
-                                           {"id": existing["source_account_id"]})),
-        "destination": public_account(by_id.get(
-            existing["destination_account_id"],
-            {"id": existing["destination_account_id"]})),
+        "config_source": "database",
+        "same_underlying_bank": True,
+        "routing_last4": mask(source["_routing"]),
+        "source": public_account(source),
+        "destination": public_account(destination),
         "transfers_enabled": transfers_enabled(),
     }
-
 
 def create_job(key: str, amount_cents: int) -> tuple[dict, bool]:
     """Queue one job durably. This alone moves nothing; the worker does."""

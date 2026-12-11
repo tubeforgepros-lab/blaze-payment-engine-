@@ -353,7 +353,7 @@ async def mercury_diagnostic():
 
 @app.post("/v1/mercury/sandbox/setup", dependencies=[Depends(require_operator)])
 async def mercury_sandbox_setup():
-    """One-time sandbox setup: pick two dummy accounts. No transfer."""
+    """Sandbox setup: same-bank dummy pair, transfers off. No transfer."""
     _mercury_guard()
     try:
         return mercury.setup_sandbox()
