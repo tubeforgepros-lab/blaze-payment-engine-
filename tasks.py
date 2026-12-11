@@ -2,12 +2,18 @@
 
 Sandbox only in this tranche: ``PLAID_ENV`` defaults to sandbox and any
 other value is refused, so no configuration of this code can move real
-money. Enabling production requires a later, separately reviewed change
-plus the reconciliation work described in the fix plan.
+money. Enabling production requires a later, separately reviewed change.
 
-The Plaid SDK is imported lazily so the API boots and tests run without
-provider credentials. No access token is ever returned to a caller or
-logged here.
+The destination is, in order: both ``PLAID_ACCESS_TOKEN`` and
+``PLAID_ACCOUNT_ID`` from the environment, else the sandbox test item
+stored by the one-time ``POST /v1/sandbox/setup``. The stored sandbox
+token is plaintext in the database -- acceptable only because it is a
+fake test item; production requires encrypted token storage first.
+
+Written against the pinned plaid-python SDK in requirements.txt (the
+Fern-style ``plaid.Plaid`` client). The SDK is imported lazily so the API
+boots and tests run without provider credentials. No access token is
+ever returned to a caller or logged here.
 """
 
 from __future__ import annotations
@@ -16,13 +22,8 @@ import os
 
 import db
 
-REQUIRED_ENV = (
-    "PLAID_CLIENT_ID",
-    "PLAID_SECRET",
-    "PLAID_ACCESS_TOKEN",
-    "PLAID_ACCOUNT_ID",
-    "PLAID_LEGAL_NAME",
-)
+# First Platypus Bank: Plaid's non-OAuth sandbox test institution.
+SANDBOX_INSTITUTION_ID = "ins_109508"
 
 
 class PayoutConfigError(Exception):
@@ -38,21 +39,66 @@ class PayoutRejected(Exception):
     """
 
 
+class SandboxSetupError(Exception):
+    """Sandbox setup could not complete; nothing was stored."""
+
+
 def plaid_env() -> str:
     return (os.getenv("PLAID_ENV") or "sandbox").strip().lower()
 
 
-def ensure_payout_config() -> None:
+def _require_sandbox() -> None:
     if plaid_env() != "sandbox":
         raise PayoutConfigError(
             "Only PLAID_ENV=sandbox is supported in this tranche; "
             "production enablement needs a separate reviewed change."
         )
-    missing = [name for name in REQUIRED_ENV if not os.getenv(name)]
+
+
+def _require_env(names) -> None:
+    missing = [n for n in names if not os.getenv(n)]
     if missing:
         raise PayoutConfigError(
             "Missing required Plaid configuration: " + ", ".join(missing)
         )
+
+
+def configured_destination() -> dict | None:
+    """Env destination (both vars) wins; else the stored sandbox item.
+
+    Internal only -- the result contains an access token. Setting exactly
+    one of the two env vars is a configuration error, never a guess.
+    """
+    token, account = os.getenv("PLAID_ACCESS_TOKEN"), os.getenv("PLAID_ACCOUNT_ID")
+    if bool(token) != bool(account):
+        raise PayoutConfigError(
+            "PLAID_ACCESS_TOKEN and PLAID_ACCOUNT_ID must be set together "
+            "or both left unset (to use sandbox setup)."
+        )
+    if token:
+        return {"access_token": token, "account_id": account, "source": "environment"}
+    stored = db.get_sandbox_destination()
+    return {**stored, "source": "database"} if stored else None
+
+
+def ensure_payout_config() -> None:
+    _require_sandbox()
+    _require_env(("PLAID_CLIENT_ID", "PLAID_SECRET", "PLAID_LEGAL_NAME"))
+    if configured_destination() is None:
+        raise PayoutConfigError(
+            "No destination configured: run POST /v1/sandbox/setup, or set "
+            "PLAID_ACCESS_TOKEN and PLAID_ACCOUNT_ID."
+        )
+
+
+def ensure_status_config() -> None:
+    """Status reads need only client credentials, and still sandbox only.
+
+    /transfer/get looks up by transfer/authorization ID, so reconciliation
+    does not need the destination token at all.
+    """
+    _require_sandbox()
+    _require_env(("PLAID_CLIENT_ID", "PLAID_SECRET"))
 
 
 def cents_to_amount(amount_cents: int) -> str:
@@ -62,17 +108,69 @@ def cents_to_amount(amount_cents: int) -> str:
 
 
 def _plaid_client():
-    import plaid
-    from plaid.api import plaid_api
+    from plaid import Plaid
+    from plaid.environment import PlaidEnvironment
 
-    config = plaid.Configuration(
-        host=plaid.Environment.Sandbox,
-        api_key={
-            "clientId": os.environ["PLAID_CLIENT_ID"],
-            "secret": os.environ["PLAID_SECRET"],
-        },
+    return Plaid(
+        environment=PlaidEnvironment.SANDBOX,
+        client_id=os.environ["PLAID_CLIENT_ID"],
+        secret=os.environ["PLAID_SECRET"],
     )
-    return plaid_api.PlaidApi(plaid.ApiClient(config))
+
+
+def _as_dict(value) -> dict:
+    if isinstance(value, dict):
+        return value
+    if hasattr(value, "model_dump"):
+        return value.model_dump()
+    return vars(value)
+
+
+def _provider_error(exc: Exception) -> str:
+    """Plaid error code/message only -- never credentials or tokens."""
+    body = getattr(exc, "body", None)
+    if isinstance(body, dict) and body.get("error_code"):
+        return f"Plaid {body['error_code']}: {body.get('error_message') or ''}".strip()
+    return f"Plaid request failed ({type(exc).__name__})."
+
+
+def create_sandbox_destination(client=None) -> dict:
+    """Create one sandbox test item and store it as the destination.
+
+    Uses Plaid's sandbox-only /sandbox/public_token/create (bypasses Link),
+    exchanges the public token, and selects a depository checking account.
+    Stores nothing unless every step succeeds. The caller checks for an
+    existing destination first, and the DB singleton makes a race safe:
+    the first stored item wins.
+    """
+    ensure_status_config()
+    client = client or _plaid_client()
+    try:
+        public = _as_dict(client.sandbox.create_public_token(
+            institution_id=SANDBOX_INSTITUTION_ID,
+            initial_products=["transfer"],
+        ))["public_token"]
+        exchanged = _as_dict(client.item.exchange_public_token(public_token=public))
+        accounts = _as_dict(client.accounts.get(
+            access_token=exchanged["access_token"]))["accounts"]
+    except Exception as exc:
+        raise SandboxSetupError(_provider_error(exc)) from None
+
+    accounts = [_as_dict(a) for a in accounts]
+    depository = [a for a in accounts if a.get("type") == "depository"]
+    chosen = next((a for a in depository if a.get("subtype") == "checking"),
+                  depository[0] if depository else None)
+    if not chosen or not chosen.get("account_id"):
+        raise SandboxSetupError("Sandbox item has no depository account.")
+    return db.store_sandbox_destination({
+        "access_token": exchanged["access_token"],
+        "account_id": chosen["account_id"],
+        "item_id": exchanged.get("item_id"),
+        "institution_id": SANDBOX_INSTITUTION_ID,
+        "account_mask": chosen.get("mask"),
+        "account_type": chosen.get("type"),
+        "account_subtype": chosen.get("subtype"),
+    })
 
 
 def execute_plaid_payout(job: dict) -> dict:
@@ -82,34 +180,18 @@ def execute_plaid_payout(job: dict) -> dict:
     authorization decision proves no transfer was created.
     """
     ensure_payout_config()
-    from plaid.model.ach_class import ACHClass
-    from plaid.model.transfer_authorization_create_request import (
-        TransferAuthorizationCreateRequest,
-    )
-    from plaid.model.transfer_authorization_user_in_request import (
-        TransferAuthorizationUserInRequest,
-    )
-    from plaid.model.transfer_create_request import TransferCreateRequest
-    from plaid.model.transfer_network import TransferNetwork
-    from plaid.model.transfer_type import TransferType
-
+    destination = configured_destination()
     client = _plaid_client()
-    access_token = os.environ["PLAID_ACCESS_TOKEN"]
-    account_id = os.environ["PLAID_ACCOUNT_ID"]
-
-    auth = client.transfer_authorization_create(
-        TransferAuthorizationCreateRequest(
-            access_token=access_token,
-            account_id=account_id,
-            type=TransferType("credit"),
-            network=TransferNetwork("ach"),
-            amount=cents_to_amount(job["amount_cents"]),
-            ach_class=ACHClass("ppd"),
-            user=TransferAuthorizationUserInRequest(
-                legal_name=os.environ["PLAID_LEGAL_NAME"]
-            ),
-        )
-    ).to_dict()["authorization"]
+    auth = _as_dict(client.transfer.authorization.create(
+        access_token=destination["access_token"],
+        account_id=destination["account_id"],
+        type="credit",
+        network="ach",
+        amount=cents_to_amount(job["amount_cents"]),
+        ach_class="ppd",
+        user={"legal_name": os.environ["PLAID_LEGAL_NAME"]},
+    ))["authorization"]
+    auth = _as_dict(auth)
 
     if auth.get("decision") != "approved":
         raise PayoutRejected(
@@ -120,28 +202,17 @@ def execute_plaid_payout(job: dict) -> dict:
     # reconciliation can still find the transfer by authorization ID.
     db.record_provider_ids(job["idempotency_key"], authorization_id=auth["id"])
 
-    transfer = client.transfer_create(
-        TransferCreateRequest(
-            access_token=access_token,
-            account_id=account_id,
-            authorization_id=auth["id"],
-            description="BlazePay",
-        )
-    ).to_dict()["transfer"]
+    transfer = _as_dict(_as_dict(client.transfer.create(
+        access_token=destination["access_token"],
+        account_id=destination["account_id"],
+        authorization_id=auth["id"],
+        description="BlazePay",
+    ))["transfer"])
 
     return {
         "provider_authorization_id": auth["id"],
         "provider_transfer_id": transfer["id"],
     }
-
-
-def ensure_status_config() -> None:
-    """Status reads need only client credentials, and still sandbox only."""
-    if plaid_env() != "sandbox":
-        raise PayoutConfigError("Only PLAID_ENV=sandbox is supported in this tranche.")
-    missing = [n for n in ("PLAID_CLIENT_ID", "PLAID_SECRET") if not os.getenv(n)]
-    if missing:
-        raise PayoutConfigError("Missing required Plaid configuration: " + ", ".join(missing))
 
 
 def fetch_plaid_transfer(job: dict) -> dict | None:
@@ -155,8 +226,6 @@ def fetch_plaid_transfer(job: dict) -> dict | None:
     authorization_id = job.get("provider_authorization_id")
     if not transfer_id and not authorization_id:
         return None
-    from plaid.model.transfer_get_request import TransferGetRequest
-
-    request = (TransferGetRequest(transfer_id=transfer_id) if transfer_id
-               else TransferGetRequest(authorization_id=authorization_id))
-    return _plaid_client().transfer_get(request).to_dict()["transfer"]
+    kwargs = ({"transfer_id": transfer_id} if transfer_id
+              else {"authorization_id": authorization_id})
+    return _as_dict(_as_dict(_plaid_client().transfer.get(**kwargs))["transfer"])

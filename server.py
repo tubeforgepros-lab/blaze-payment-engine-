@@ -34,6 +34,7 @@ app = FastAPI(title="Blaze Payment Engine")
 # Indirection so tests can substitute a mock; never a live provider.
 payout_executor = tasks.execute_plaid_payout
 payout_config_check = tasks.ensure_payout_config
+sandbox_setup_executor = tasks.create_sandbox_destination
 
 _KEY_RE = re.compile(r"^[A-Za-z0-9._-]{8,128}$")
 DEFAULT_MAX_PAYOUT_CENTS = 10_000  # $100 sandbox cap unless configured
@@ -181,3 +182,34 @@ async def sync_reconciliation():
 @app.get("/v1/reconciliation", dependencies=[Depends(require_operator)])
 async def get_reconciliation():
     return db.reconciliation_summary()
+
+
+@app.post("/v1/sandbox/setup", dependencies=[Depends(require_operator)])
+async def sandbox_setup():
+    """One-time sandbox test-item setup. Idempotent; never returns a token.
+
+    Refused outside PLAID_ENV=sandbox. If a destination is already
+    configured (environment or database), no provider call is made.
+    Payouts stay governed by PAYOUTS_ENABLED; this creates no transfer.
+    """
+    if tasks.plaid_env() != "sandbox":
+        raise HTTPException(status_code=403,
+                            detail="Sandbox setup is refused outside PLAID_ENV=sandbox.")
+    db.init_db()  # safe on an existing database: CREATE TABLE IF NOT EXISTS
+    try:
+        destination = tasks.configured_destination()
+        if destination is None:
+            destination = {**sandbox_setup_executor(), "source": "database"}
+    except tasks.PayoutConfigError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+    except tasks.SandboxSetupError as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+    return {
+        "configured": True,
+        "source": destination.get("source"),
+        "institution_id": destination.get("institution_id"),
+        "account_mask": destination.get("account_mask"),
+        "account_type": destination.get("account_type"),
+        "account_subtype": destination.get("account_subtype"),
+        "payouts_enabled": payouts_enabled(),
+    }

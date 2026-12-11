@@ -122,6 +122,18 @@ def init_db() -> None:
                    created_at TEXT NOT NULL)"""
         )
         cur.execute(
+            """CREATE TABLE IF NOT EXISTS sandbox_destination (
+                   destination_id TEXT PRIMARY KEY,
+                   access_token TEXT NOT NULL,
+                   account_id TEXT NOT NULL,
+                   item_id TEXT,
+                   institution_id TEXT NOT NULL,
+                   account_mask TEXT,
+                   account_type TEXT,
+                   account_subtype TEXT,
+                   created_at TEXT NOT NULL)"""
+        )
+        cur.execute(
             q(
                 "INSERT INTO ledger_accounts (account_id, currency, balance_cents, updated_at) "
                 "VALUES (?, ?, 0, ?) ON CONFLICT (account_id) DO NOTHING"
@@ -394,3 +406,51 @@ def reconciliation_summary() -> dict:
                 "needs_attention": [j["idempotency_key"] for j in list_jobs((UNKNOWN,))]}
     finally:
         conn.close()
+
+
+def get_sandbox_destination() -> dict | None:
+    """Internal only: includes the sandbox access token. Never return/log it.
+
+    The token is stored in plaintext. That is an accepted SANDBOX-ONLY
+    limitation (fake test item, no real bank); production onboarding must
+    use encrypted token storage before any real token exists.
+    """
+    init_db()
+    conn = get_conn()
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT access_token, account_id, item_id, institution_id, "
+            "account_mask, account_type, account_subtype, created_at "
+            "FROM sandbox_destination WHERE destination_id = 'default'"
+        )
+        row = cur.fetchone()
+        if not row:
+            return None
+        keys = ("access_token", "account_id", "item_id", "institution_id",
+                "account_mask", "account_type", "account_subtype", "created_at")
+        return dict(zip(keys, row))
+    finally:
+        conn.close()
+
+
+def store_sandbox_destination(destination: dict) -> dict:
+    """Store the singleton sandbox destination if absent; return the winner."""
+    init_db()
+    conn = get_conn()
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            q("INSERT INTO sandbox_destination (destination_id, access_token, "
+              "account_id, item_id, institution_id, account_mask, account_type, "
+              "account_subtype, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
+              "ON CONFLICT (destination_id) DO NOTHING"),
+            ("default", destination["access_token"], destination["account_id"],
+             destination.get("item_id"), destination["institution_id"],
+             destination.get("account_mask"), destination.get("account_type"),
+             destination.get("account_subtype"), _now()),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return get_sandbox_destination()
