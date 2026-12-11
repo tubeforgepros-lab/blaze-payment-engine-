@@ -207,24 +207,30 @@ def create_sandbox_destination(client=None) -> dict:
     })
 
 
-def execute_plaid_payout(job: dict) -> dict:
+def execute_plaid_payout(job: dict, client=None) -> dict:
     """Create one sandbox ACH credit to the configured destination.
 
     Returns provider IDs on success. Raises PayoutRejected only when the
-    authorization decision proves no transfer was created.
+    authorization stage proves no transfer was created (a declined
+    decision, or any authorization error before transfer creation).
     """
     ensure_payout_config()
     destination = configured_destination()
-    client = _plaid_client()
-    auth = _as_dict(client.transfer.authorization.create(
-        access_token=destination["access_token"],
-        account_id=destination["account_id"],
-        type="credit",
-        network="ach",
-        amount=cents_to_amount(job["amount_cents"]),
-        ach_class="ppd",
-        user={"legal_name": os.environ["PLAID_LEGAL_NAME"]},
-    ))["authorization"]
+    client = client or _plaid_client()
+    try:
+        auth = _as_dict(client.transfer.authorization.create(
+            access_token=destination["access_token"],
+            account_id=destination["account_id"],
+            type="credit",
+            network="ach",
+            amount=cents_to_amount(job["amount_cents"]),
+            ach_class="ppd",
+            user={"legal_name": os.environ["PLAID_LEGAL_NAME"]},
+        ))["authorization"]
+    except Exception as exc:
+        # Transfer creation was never called, so no transfer can
+        # exist for this job: definite non-execution, not UNKNOWN.
+        raise PayoutRejected(_provider_error(exc)) from None
     auth = _as_dict(auth)
 
     if auth.get("decision") != "approved":

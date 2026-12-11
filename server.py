@@ -38,6 +38,7 @@ sandbox_setup_executor = tasks.create_sandbox_destination
 
 _KEY_RE = re.compile(r"^[A-Za-z0-9._-]{8,128}$")
 DEFAULT_MAX_PAYOUT_CENTS = 10_000  # $100 sandbox cap unless configured
+MAX_SANDBOX_FUNDING_CENTS = 10_000  # $100 fake money per call, hard cap
 
 
 def require_operator(x_api_key: str | None = Header(default=None)) -> None:
@@ -69,6 +70,11 @@ class PayoutRequest(BaseModel):
     idempotency_key: str = Field(min_length=8, max_length=128)
     # Integer cents only: floats and decimal strings are rejected by type.
     amount_cents: int = Field(gt=0, strict=True)
+
+
+class SandboxFundRequest(BaseModel):
+    reference: str = Field(min_length=8, max_length=128)
+    amount_cents: int = Field(gt=0, le=MAX_SANDBOX_FUNDING_CENTS, strict=True)
 
 
 @app.get("/health")
@@ -211,5 +217,41 @@ async def sandbox_setup():
         "account_mask": destination.get("account_mask"),
         "account_type": destination.get("account_type"),
         "account_subtype": destination.get("account_subtype"),
+        "payouts_enabled": payouts_enabled(),
+    }
+
+
+@app.post("/v1/sandbox/fund", dependencies=[Depends(require_operator)])
+async def sandbox_fund(payload: SandboxFundRequest):
+    """Fund the pool with fake sandbox money. Never touches Plaid.
+
+    Same audited, idempotent-by-reference ledger entry as
+    fund_sandbox.py, exposed for operators without host shell access.
+    Refused outside PLAID_ENV=sandbox; hard-capped per call; replaying
+    the same reference and amount changes nothing, and the same
+    reference with a different amount is a conflict. Payouts stay
+    governed by PAYOUTS_ENABLED.
+    """
+    if tasks.plaid_env() != "sandbox":
+        raise HTTPException(status_code=403,
+                            detail="Sandbox funding is refused outside PLAID_ENV=sandbox.")
+    if not _KEY_RE.match(payload.reference):
+        raise HTTPException(status_code=422, detail="Invalid reference.")
+    try:
+        created = db.fund_pool(payload.amount_cents, payload.reference)
+    except db.IdempotencyConflict:
+        raise HTTPException(
+            status_code=409,
+            detail="Reference was already used with a different amount.",
+        )
+    pool = next(a for a in db.balances()["accounts"]
+                if a["account_id"] == db.POOL_ACCOUNT_ID)
+    return {
+        "funded": created,
+        "already_recorded": not created,
+        "reference": payload.reference,
+        "amount_cents": payload.amount_cents,
+        "currency": db.CURRENCY,
+        "pool_balance_cents": pool["balance_cents"],
         "payouts_enabled": payouts_enabled(),
     }

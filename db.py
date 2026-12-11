@@ -307,9 +307,15 @@ def fund_pool(amount_cents: int, reference: str, kind: str = "SANDBOX_FUNDING") 
         cur = conn.cursor()
         _begin(conn)
         _lock_pool(cur)
-        cur.execute(q("SELECT entry_id FROM ledger_entries WHERE reference = ?"), (reference,))
-        if cur.fetchone() is not None:
+        cur.execute(
+            q("SELECT amount_cents, kind FROM ledger_entries WHERE reference = ?"),
+            (reference,),
+        )
+        existing = cur.fetchone()
+        if existing is not None:
             conn.commit()
+            if existing[0] != amount_cents or existing[1] != kind:
+                raise IdempotencyConflict(reference)
             return False
         cur.execute(
             q(

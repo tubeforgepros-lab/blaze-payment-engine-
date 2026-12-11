@@ -128,3 +128,69 @@ audit logging, encrypted-token onboarding, managed Postgres with backups,
 dependency locking, and the deployed sandbox acceptance and failure drills
 above. Real fiat additionally requires the plan's hard gate,
 including confirmed Plaid production Transfer access and explicit approval.
+
+## $1 sandbox test, step by step (Swagger, no shell needed)
+
+Fake money only: `PLAID_ENV=sandbox` is enforced in code, and a
+production secret is never read. Do every step on the same computer
+(e.g. a Chromebook) so the operator key can be copied from the host
+dashboard; never send the key in chat or Git. In Swagger each endpoint
+has its own `x-api-key` box -- paste the `BLAZE_API_KEY` value into it
+each time, then click **Try it out** / **Execute** as shown.
+
+1. **Fund fake liquidity once, payouts still off.** Open
+   `https://<your-service>/docs`, expand `POST /v1/sandbox/fund`,
+   Try it out, paste the key, and use exactly this body:
+
+   ```json
+   {"reference": "sandbox-funding-1", "amount_cents": 1000}
+   ```
+
+   That is $10.00 of fake ledger money (hard cap $100 per call,
+   sandbox only, Plaid is never touched). Expect `200`,
+   `"funded": true`, `"pool_balance_cents": 1000`,
+   `"payouts_enabled": false`. Repeating the identical call is safe:
+   `"already_recorded": true`, balance unchanged.
+
+2. **Explicitly open the test window.** In Render (service ->
+   Environment) change `PAYOUTS_ENABLED` to `true` and save. Wait for
+   the redeploy to go Live, then check `/health` shows
+   `"payouts_enabled": true`. Only the operator does this step.
+
+3. **Submit the $1 payout.** In `/docs`, expand `POST /v1/payouts`,
+   Try it out, paste the key, body exactly:
+
+   ```json
+   {"idempotency_key": "sandbox-test-1", "amount_cents": 100}
+   ```
+
+   Expect `200` with `"status": "SUBMITTED"` and provider
+   authorization/transfer IDs (pool now 900 cents). `FAILED` means
+   Plaid definitely created nothing (e.g. authorization declined or
+   Transfer not enabled for the team -- read `failure_reason`; the
+   reservation is already released). `UNKNOWN` means the transfer
+   create response was lost: do not retry with a new key, use sync.
+
+4. **Prove idempotency, while payouts are still on.** Execute the
+   identical `POST /v1/payouts` call again. It must return the same
+   job and same `provider_transfer_id`, and
+   `GET /v1/ledger/balances` must still show 900 cents -- no second
+   transfer, no second debit.
+
+5. **Close the window.** In Render set `PAYOUTS_ENABLED` back to
+   `false`, save, wait for Live, and confirm `/health` shows
+   `"payouts_enabled": false`.
+
+6. **Sync status (works with payouts off).** In `/docs`, expand
+   `POST /v1/payouts/{idempotency_key}/sync`, enter
+   `sandbox-test-1` and the key, Execute. A sandbox ACH credit
+   normally stays `SUBMITTED` (Plaid `pending`) until it is simulated
+   in the Plaid Dashboard or via `/sandbox/transfer/simulate`, so
+   `SUBMITTED` here is the expected result, not a failure.
+   `GET /v1/reconciliation` shows the totals by status.
+
+Known risks: some older Plaid teams need Transfer manually enabled
+(Plaid support, not a code fix); `PLAID_LEGAL_NAME` must be set or
+payout creation is refused before reserving funds; Plaid's default
+sandbox Ledger holds $100, so a $1 credit fits; and `SUBMITTED` is
+acceptance, never final settlement.
