@@ -1,0 +1,399 @@
+"""Mercury SANDBOX internal transfers (own-money structure).
+
+Sandbox only in this tranche: any MERCURY_ENV other than "sandbox" is
+refused before any network call, and the base URL is hard-coded to
+Mercury's sandbox, so no live money can move through this code.
+Transfers are additionally off unless MERCURY_TRANSFERS_ENABLED=true.
+
+Verified against official Mercury docs 2026-12-11:
+- Sandbox base https://api-sandbox.mercury.com/api/v1/ , sandbox tokens
+  only, pre-loaded dummy accounts
+  https://docs.mercury.com/docs/using-mercury-sandbox.md
+- Bearer token; read-write / SendMoney scope requires an IP whitelist
+  (sandbox guide is silent on whether sandbox waives it -- test it)
+  https://docs.mercury.com/docs/getting-started.md
+- GET /accounts: id, name, status, kind, availableBalance (dollars),
+  plus full account/routing numbers, which we NEVER return or log
+  https://docs.mercury.com/reference/getaccounts.md
+- POST /transfer {sourceAccountId, destinationAccountId, amount
+  (dollars, number, >=0.01), idempotencyKey (body), note?} -> 200
+  {creditTransaction, debitTransaction}; replay behaviour and error
+  JSON are undocumented, so 409/5xx/network = UNKNOWN, never retried
+  https://docs.mercury.com/reference/createinternaltransfer.md
+- GET /account/{accountId}/transaction/{transactionId}; statuses
+  pending, sent, cancelled, failed, reversed, blocked
+  https://docs.mercury.com/reference/gettransaction.md
+
+Separate tables from the Plaid pool on purpose: the Plaid pool is fake
+funded numbers, while Mercury's own sandbox balance is the real (dummy)
+balance checked before every transfer. Mixing them would corrupt both.
+Durable idempotency, finite states and no-retry-on-ambiguous mirror db.py.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import urllib.error
+import urllib.request
+import uuid
+
+import db
+
+logger = logging.getLogger("blaze.mercury")
+
+SANDBOX_BASE = "https://api-sandbox.mercury.com/api/v1"
+DEFAULT_MAX_CENTS = 1_000  # $10 sandbox cap unless configured
+
+QUEUED = "QUEUED"
+SUBMITTING = "SUBMITTING"
+SUBMITTED = "SUBMITTED"   # Mercury: pending
+SETTLED = "SETTLED"       # Mercury: both legs sent
+FAILED = "FAILED"         # definite rejection / failed|cancelled|blocked
+REVERSED = "REVERSED"
+UNKNOWN = "UNKNOWN"
+
+
+class MercuryConfigError(Exception):
+    pass
+
+
+class MercuryRejected(Exception):
+    """Definite non-execution (documented 400, auth/scope 401/403/404/422)."""
+
+
+class MercuryUnknown(Exception):
+    """A transfer may exist (network, 409, 429, 5xx). Never auto-retry."""
+
+
+def mercury_env() -> str:
+    return (os.getenv("MERCURY_ENV") or "sandbox").strip().lower()
+
+
+def transfers_enabled() -> bool:
+    return (os.getenv("MERCURY_TRANSFERS_ENABLED") or "").strip().lower() == "true"
+
+
+def max_transfer_cents() -> int:
+    raw = os.getenv("MERCURY_MAX_TRANSFER_CENTS")
+    if raw is None:
+        return DEFAULT_MAX_CENTS
+    try:
+        value = int(raw)
+    except ValueError:
+        raise MercuryConfigError("MERCURY_MAX_TRANSFER_CENTS is not an integer.")
+    if value <= 0:
+        raise MercuryConfigError("MERCURY_MAX_TRANSFER_CENTS must be positive.")
+    return value
+
+
+def ensure_sandbox() -> None:
+    if mercury_env() != "sandbox":
+        raise MercuryConfigError(
+            "Mercury production is refused in this tranche; "
+            "MERCURY_ENV must be sandbox.")
+
+
+def _token() -> str:
+    ensure_sandbox()
+    token = os.getenv("MERCURY_SANDBOX_TOKEN")
+    if not token:
+        raise MercuryConfigError("MERCURY_SANDBOX_TOKEN is not configured.")
+    return token
+
+
+def mask(value: str | None) -> str | None:
+    return f"...{value[-4:]}" if value else None
+
+
+def cents_to_dollars(cents: int) -> float:
+    # Mercury amount is a JSON number in dollars, cent precision.
+    return round(cents / 100, 2)
+
+
+def dollars_to_cents(value) -> int:
+    return int(round(float(value) * 100))
+
+
+def _request(method: str, path: str, body: dict | None = None) -> dict:
+    """One HTTPS call. Token only from env; never logged or returned."""
+    req = urllib.request.Request(
+        SANDBOX_BASE + path, method=method,
+        data=json.dumps(body).encode() if body is not None else None,
+        headers={"Authorization": f"Bearer {_token()}",
+                 "Content-Type": "application/json",
+                 "Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            return json.loads(resp.read().decode() or "{}")
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            parsed = json.loads(exc.read().decode() or "{}")
+            # Error shape is undocumented; keep only short message-ish text.
+            if isinstance(parsed, dict):
+                detail = str(parsed.get("message") or parsed.get("error") or "")[:200]
+        except Exception:
+            pass
+        message = f"Mercury HTTP {exc.code}" + (f": {detail}" if detail else "")
+        if exc.code in (400, 401, 403, 404, 422):
+            raise MercuryRejected(message)
+        raise MercuryUnknown(message)  # 409/429/5xx: may have executed
+    except Exception as exc:  # network / timeout / bad JSON
+        raise MercuryUnknown(f"Mercury request outcome unknown: {type(exc).__name__}")
+
+
+def get_accounts() -> list[dict]:
+    return _request("GET", "/accounts").get("accounts", [])
+
+
+def create_transfer(source_id, destination_id, amount_cents, key) -> dict:
+    return _request("POST", "/transfer", {
+        "sourceAccountId": source_id,
+        "destinationAccountId": destination_id,
+        "amount": cents_to_dollars(amount_cents),
+        "idempotencyKey": key,
+        "note": f"Blaze sandbox {key}"[:280],
+    })
+
+
+def get_transaction(account_id, transaction_id) -> dict:
+    return _request("GET", f"/account/{account_id}/transaction/{transaction_id}")
+
+
+def public_account(a: dict) -> dict:
+    """Masked account: no account/routing numbers, no full ID."""
+    return {"id": mask(a.get("id")), "name": a.get("name"),
+            "kind": a.get("kind"), "status": a.get("status"),
+            "available_balance_cents": dollars_to_cents(a.get("availableBalance", 0)),
+            "current_balance_cents": dollars_to_cents(a.get("currentBalance", 0))}
+
+
+# --- storage -------------------------------------------------------------
+
+def init_mercury_db() -> None:
+    db.init_db()
+    conn = db.get_conn()
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            """CREATE TABLE IF NOT EXISTS mercury_sandbox_config (
+                   config_id TEXT PRIMARY KEY,
+                   source_account_id TEXT NOT NULL,
+                   destination_account_id TEXT NOT NULL,
+                   created_at TEXT NOT NULL)""")
+        cur.execute(
+            """CREATE TABLE IF NOT EXISTS mercury_transfer_jobs (
+                   idempotency_key TEXT PRIMARY KEY,
+                   request_hash TEXT NOT NULL,
+                   amount_cents BIGINT NOT NULL CHECK (amount_cents > 0),
+                   currency TEXT NOT NULL,
+                   status TEXT NOT NULL,
+                   debit_transaction_id TEXT,
+                   credit_transaction_id TEXT,
+                   failure_reason TEXT,
+                   created_at TEXT NOT NULL,
+                   updated_at TEXT NOT NULL)""")
+        conn.commit()
+    finally:
+        conn.close()
+
+
+_COLS = ("idempotency_key, request_hash, amount_cents, currency, status, "
+         "debit_transaction_id, credit_transaction_id, failure_reason, "
+         "created_at, updated_at")
+
+
+def _job(row) -> dict:
+    job = dict(zip([c.strip() for c in _COLS.split(",")], row))
+    job.pop("request_hash", None)
+    return job
+
+
+def _fetch(cur, key):
+    cur.execute(db.q(f"SELECT {_COLS} FROM mercury_transfer_jobs "
+                     "WHERE idempotency_key = ?"), (key,))
+    return cur.fetchone()
+
+
+def get_job(key: str) -> dict | None:
+    init_mercury_db()
+    conn = db.get_conn()
+    try:
+        row = _fetch(conn.cursor(), key)
+        return _job(row) if row else None
+    finally:
+        conn.close()
+
+
+def configured_accounts() -> dict | None:
+    """Env IDs win (both required); else the sandbox setup singleton."""
+    source = os.getenv("MERCURY_SOURCE_ACCOUNT_ID")
+    destination = os.getenv("MERCURY_DESTINATION_ACCOUNT_ID")
+    if source or destination:
+        if not (source and destination) or source == destination:
+            raise MercuryConfigError(
+                "Set both MERCURY_SOURCE_ACCOUNT_ID and "
+                "MERCURY_DESTINATION_ACCOUNT_ID, and they must differ.")
+        return {"source_account_id": source,
+                "destination_account_id": destination, "source": "environment"}
+    init_mercury_db()
+    conn = db.get_conn()
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT source_account_id, destination_account_id "
+                    "FROM mercury_sandbox_config WHERE config_id = 'default'")
+        row = cur.fetchone()
+        return ({"source_account_id": row[0], "destination_account_id": row[1],
+                 "source": "database"} if row else None)
+    finally:
+        conn.close()
+
+
+def setup_sandbox() -> dict:
+    """Idempotent: pick two active dummy accounts, store IDs internally.
+
+    Source = active account with the largest available balance;
+    destination = another active account. Creates no transfer.
+    """
+    ensure_sandbox()
+    existing = configured_accounts()
+    accounts = [a for a in get_accounts() if a.get("status") == "active"]
+    if existing is None:
+        if len(accounts) < 2:
+            raise MercuryConfigError(
+                "Mercury sandbox needs at least two active accounts.")
+        ranked = sorted(accounts,
+                        key=lambda a: dollars_to_cents(a.get("availableBalance", 0)),
+                        reverse=True)
+        init_mercury_db()
+        conn = db.get_conn()
+        try:
+            cur = conn.cursor()
+            cur.execute(
+                db.q("INSERT INTO mercury_sandbox_config (config_id, "
+                     "source_account_id, destination_account_id, created_at) "
+                     "VALUES (?, ?, ?, ?) ON CONFLICT (config_id) DO NOTHING"),
+                ("default", ranked[0]["id"], ranked[1]["id"], db._now()))
+            conn.commit()
+        finally:
+            conn.close()
+        existing = configured_accounts()
+    by_id = {a["id"]: a for a in accounts}
+    return {
+        "configured": True, "environment": "sandbox",
+        "config_source": existing["source"],
+        "source": public_account(by_id.get(existing["source_account_id"],
+                                           {"id": existing["source_account_id"]})),
+        "destination": public_account(by_id.get(
+            existing["destination_account_id"],
+            {"id": existing["destination_account_id"]})),
+        "transfers_enabled": transfers_enabled(),
+    }
+
+
+def create_job(key: str, amount_cents: int) -> tuple[dict, bool]:
+    """Queue one job durably. This alone moves nothing; the worker does."""
+    request_hash = hashlib.sha256(json.dumps(
+        {"amount_cents": amount_cents, "currency": db.CURRENCY,
+         "provider": "mercury-sandbox"}, sort_keys=True).encode()).hexdigest()
+    init_mercury_db()
+    conn = db.get_conn()
+    try:
+        cur = conn.cursor()
+        db._begin(conn)
+        row = _fetch(cur, key)
+        if row is not None:
+            conn.commit()
+            if row[1] != request_hash:
+                raise db.IdempotencyConflict(key)
+            return _job(row), False
+        now = db._now()
+        cur.execute(
+            db.q("INSERT INTO mercury_transfer_jobs (idempotency_key, "
+                 "request_hash, amount_cents, currency, status, created_at, "
+                 "updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)"),
+            (key, request_hash, amount_cents, db.CURRENCY, QUEUED, now, now))
+        cur.execute(
+            db.q("INSERT INTO ledger_entries (entry_id, account_id, "
+                 "amount_cents, kind, reference, created_at) "
+                 "VALUES (?, ?, ?, 'MERCURY_SANDBOX_QUEUED', ?, ?)"),
+            (str(uuid.uuid4()), "mercury_sandbox", -amount_cents,
+             f"mercury:{key}", now))
+        row = _fetch(cur, key)
+        conn.commit()
+        return _job(row), True
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        conn.close()
+
+
+def transition(key, from_statuses, to_status, *, debit_id=None,
+               credit_id=None, failure_reason=None) -> dict | None:
+    conn = db.get_conn()
+    try:
+        cur = conn.cursor()
+        db._begin(conn)
+        placeholders = ",".join("?" for _ in from_statuses)
+        cur.execute(
+            db.q(f"UPDATE mercury_transfer_jobs SET status = ?, updated_at = ?, "
+                 f"debit_transaction_id = COALESCE(?, debit_transaction_id), "
+                 f"credit_transaction_id = COALESCE(?, credit_transaction_id), "
+                 f"failure_reason = COALESCE(?, failure_reason) "
+                 f"WHERE idempotency_key = ? AND status IN ({placeholders})"),
+            (to_status, db._now(), debit_id, credit_id,
+             (failure_reason or None) and failure_reason[:300],
+             key, *from_statuses))
+        row = _fetch(cur, key)
+        conn.commit()
+        return _job(row) if row else None
+    finally:
+        conn.close()
+
+
+def claim_next_queued() -> dict | None:
+    """Atomically claim the oldest QUEUED job (QUEUED -> SUBMITTING)."""
+    init_mercury_db()
+    conn = db.get_conn()
+    try:
+        cur = conn.cursor()
+        db._begin(conn)
+        lock = " FOR UPDATE SKIP LOCKED" if db.database_url() else ""
+        cur.execute(db.q(f"SELECT {_COLS} FROM mercury_transfer_jobs "
+                         f"WHERE status = ? ORDER BY created_at LIMIT 1{lock}"),
+                    (QUEUED,))
+        row = cur.fetchone()
+        if row is None:
+            conn.commit()
+            return None
+        cur.execute(db.q("UPDATE mercury_transfer_jobs SET status = ?, "
+                         "updated_at = ? WHERE idempotency_key = ? AND status = ?"),
+                    (SUBMITTING, db._now(), row[0], QUEUED))
+        won = cur.rowcount == 1
+        row = _fetch(cur, row[0])
+        conn.commit()
+        return _job(row) if won else None
+    finally:
+        conn.close()
+
+
+def list_jobs(statuses, limit=200) -> list[dict]:
+    init_mercury_db()
+    conn = db.get_conn()
+    try:
+        cur = conn.cursor()
+        placeholders = ",".join("?" for _ in statuses)
+        cur.execute(db.q(f"SELECT {_COLS} FROM mercury_transfer_jobs "
+                         f"WHERE status IN ({placeholders}) "
+                         f"ORDER BY created_at LIMIT ?"),
+                    (*statuses, int(limit)))
+        return [_job(r) for r in cur.fetchall()]
+    finally:
+        conn.close()

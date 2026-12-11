@@ -25,6 +25,8 @@ from fastapi import Depends, FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
 import db
+import mercury
+import mercury_worker
 import reconciliation
 import tasks
 
@@ -298,3 +300,107 @@ async def sandbox_simulate_settled(idempotency_key: str):
     job = reconciliation.sync_job(idempotency_key)
     return {**job, "simulated_events": simulated,
             "payouts_enabled": payouts_enabled()}
+
+
+# --- Mercury sandbox (own-money internal transfers) ----------------------
+# Sandbox only, production refused in mercury.py; transfers off unless
+# MERCURY_TRANSFERS_ENABLED=true. Creating a job moves nothing: the
+# background worker (or run-once) checks the balance and transfers once.
+
+def _mercury_guard():
+    try:
+        mercury.ensure_sandbox()
+    except mercury.MercuryConfigError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+
+
+@app.get("/v1/mercury/status", dependencies=[Depends(require_operator)])
+async def mercury_status():
+    """Setup check. No provider call, no secrets, account IDs masked."""
+    config = None
+    try:
+        config = mercury.configured_accounts()
+    except mercury.MercuryConfigError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+    return {"environment": mercury.mercury_env(),
+            "transfers_enabled": mercury.transfers_enabled(),
+            "token_configured": bool(os.getenv("MERCURY_SANDBOX_TOKEN")),
+            "accounts_configured": config is not None,
+            "source_account": mercury.mask(config["source_account_id"]) if config else None,
+            "destination_account": mercury.mask(config["destination_account_id"]) if config else None,
+            "max_transfer_cents": mercury.max_transfer_cents()}
+
+
+@app.post("/v1/mercury/sandbox/setup", dependencies=[Depends(require_operator)])
+async def mercury_sandbox_setup():
+    """One-time sandbox setup: pick two dummy accounts. No transfer."""
+    _mercury_guard()
+    try:
+        return mercury.setup_sandbox()
+    except mercury.MercuryConfigError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+    except (mercury.MercuryRejected, mercury.MercuryUnknown) as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+
+
+@app.get("/v1/mercury/accounts", dependencies=[Depends(require_operator)])
+async def mercury_accounts():
+    """Masked sandbox accounts and balances. Never account/routing numbers."""
+    _mercury_guard()
+    try:
+        return {"accounts": [mercury.public_account(a)
+                             for a in mercury.get_accounts()]}
+    except mercury.MercuryConfigError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+    except (mercury.MercuryRejected, mercury.MercuryUnknown) as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+
+
+@app.post("/v1/mercury/transfers", dependencies=[Depends(require_operator)])
+async def mercury_create_transfer(payload: PayoutRequest):
+    """Queue one sandbox transfer job. Moves nothing by itself."""
+    _mercury_guard()
+    if not _KEY_RE.match(payload.idempotency_key):
+        raise HTTPException(status_code=422, detail="Invalid idempotency_key.")
+    if payload.amount_cents > mercury.max_transfer_cents():
+        raise HTTPException(status_code=422,
+                            detail="Amount exceeds MERCURY_MAX_TRANSFER_CENTS.")
+    if not mercury.transfers_enabled():
+        raise HTTPException(status_code=403, detail="Mercury transfers are disabled.")
+    try:
+        job, _created = mercury.create_job(payload.idempotency_key,
+                                           payload.amount_cents)
+    except db.IdempotencyConflict:
+        raise HTTPException(status_code=409, detail=(
+            "Idempotency key was already used with a different request."))
+    return job
+
+
+@app.get("/v1/mercury/transfers/{idempotency_key}",
+         dependencies=[Depends(require_operator)])
+async def mercury_get_transfer(idempotency_key: str):
+    job = mercury.get_job(idempotency_key)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Mercury transfer not found.")
+    return job
+
+
+@app.post("/v1/mercury/transfers/{idempotency_key}/sync",
+          dependencies=[Depends(require_operator)])
+async def mercury_sync_transfer(idempotency_key: str):
+    """Poll Mercury and reconcile one job. Never creates a transfer."""
+    _mercury_guard()
+    job = mercury_worker.sync_job(idempotency_key)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Mercury transfer not found.")
+    return job
+
+
+@app.post("/v1/mercury/worker/run-once", dependencies=[Depends(require_operator)])
+async def mercury_worker_run_once():
+    """Run one background-worker cycle now (no paid worker service needed)."""
+    _mercury_guard()
+    try:
+        return mercury_worker.run_once()
+    except mercury.MercuryConfigError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))

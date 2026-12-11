@@ -240,3 +240,76 @@ behaviour; a settled credit can still be returned in production
 simulation button is exposed here). If Plaid reports a provider
 error, the endpoint returns `502` with Plaid's error code and local
 state is left to the next sync -- never guessed.
+
+## Mercury sandbox — own-money internal transfers
+
+Structure: Mercury operating account -> background worker checks the
+balance -> Blaze ledger job -> Mercury API internal transfer -> main
+Mercury business account. **Sandbox only in this tranche**: the base URL
+is hard-coded to `https://api-sandbox.mercury.com/api/v1`, any
+`MERCURY_ENV` other than `sandbox` is refused before any network call,
+and transfers are off unless `MERCURY_TRANSFERS_ENABLED=true`. No live
+money can move through this code. Plaid sandbox is unchanged; Mercury
+jobs use separate tables because the Plaid pool is fake funded numbers
+while Mercury's dummy balance is checked before every transfer.
+
+Official docs checked 2026-12-11: sandbox
+<https://docs.mercury.com/docs/using-mercury-sandbox.md>, tokens/IP
+whitelist <https://docs.mercury.com/docs/getting-started.md>, accounts
+<https://docs.mercury.com/reference/getaccounts.md>, internal transfer
+(`POST /transfer`, dollars as a JSON number, `idempotencyKey` in the
+body, paired debit/credit transactions)
+<https://docs.mercury.com/reference/createinternaltransfer.md>, polling
+(`pending/sent/cancelled/failed/reversed/blocked`)
+<https://docs.mercury.com/reference/gettransaction.md>. Mercury does not
+document `/transfer` replay or error JSON, so 409/429/5xx/network
+outcomes become `UNKNOWN` and are never retried automatically.
+
+### Setup (Gelgem, one time)
+
+1. Create a Mercury **sandbox** account at
+   https://sandbox.mercury.com/signup (dummy organisations, accounts
+   and balances; production tokens do not work there).
+2. In the sandbox dashboard: Settings -> **API Tokens** -> create a
+   token. `POST /transfer` needs the `SendMoney` write scope;
+   read-write tokens normally require an IP whitelist and the sandbox
+   guide does not say sandbox waives it — if it asks for an IP, that is
+   the IP test: note it, do not guess. Render's default outbound IPs
+   are shared ranges.
+3. In Render -> Environment add only `MERCURY_SANDBOX_TOKEN` (the token
+   exactly as issued, including its prefix). Never send it in chat.
+   Leave `MERCURY_TRANSFERS_ENABLED` unset/false for now. Optional:
+   `MERCURY_MAX_TRANSFER_CENTS` (default 1000 = $10),
+   `MERCURY_SOURCE_ACCOUNT_ID` + `MERCURY_DESTINATION_ACCOUNT_ID`
+   (both, only if you do not want automatic setup).
+4. In `/docs`: `POST /v1/mercury/sandbox/setup` with your
+   `x-api-key`. It picks two active dummy accounts (largest balance =
+   source), stores IDs internally, returns masked names/balances only,
+   and moves nothing. `GET /v1/mercury/status` and
+   `GET /v1/mercury/accounts` are safe checks (never account/routing
+   numbers, never the token).
+
+### $1 sandbox test (only when explicitly approved)
+
+1. Set `MERCURY_TRANSFERS_ENABLED=true` in Render, wait for redeploy.
+2. `POST /v1/mercury/transfers` with
+   `{"idempotency_key": "mercury-test-1", "amount_cents": 100}`.
+   This only queues a ledger job (`QUEUED`); it moves nothing.
+3. `POST /v1/mercury/worker/run-once` — one background-worker cycle:
+   claims the job atomically, checks cap and real sandbox balance,
+   calls Mercury once with the same idempotency key.
+4. `POST /v1/mercury/transfers/mercury-test-1/sync` until `SETTLED`.
+   Repeating steps 2-3 must not create a second transfer.
+5. Set `MERCURY_TRANSFERS_ENABLED=false` again.
+
+The same worker runs standalone: `python mercury_worker.py --once` or
+`python mercury_worker.py --interval 30`. A separate Render background
+worker has **no free plan** (smallest about $7/month when checked;
+recheck pricing) — it is not deployed here, and nothing should be
+bought without explicit approval. `run-once` exists so the sandbox
+proof needs no paid worker.
+
+Caveats: sandbox account count/balances, IP-whitelist enforcement,
+replay response, leg status timing and debit sign are all to be
+observed in the first sandbox run; the code defends against each
+(masked responses, absolute amount check, UNKNOWN on ambiguity).

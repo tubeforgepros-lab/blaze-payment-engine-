@@ -1,0 +1,175 @@
+"""Mock-only Mercury sandbox tests. No network, no real token."""
+
+import os
+import sys
+
+import pytest
+from fastapi.testclient import TestClient
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import db
+import mercury
+import mercury_worker
+import server
+
+KEY = {"X-API-Key": "test-operator-key"}
+SRC, DST = "11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222"
+
+
+class FakeMercury:
+    def __init__(self, balance=500.00, status="pending"):
+        self.balance, self.status, self.calls, self.legs = balance, status, [], {}
+
+    def accounts(self):
+        base = {"status": "active", "kind": "checking",
+                "accountNumber": "999888777", "routingNumber": "021000021"}
+        return [{**base, "id": SRC, "name": "Operating",
+                 "availableBalance": self.balance, "currentBalance": self.balance},
+                {**base, "id": DST, "name": "Main",
+                 "availableBalance": 10.00, "currentBalance": 10.00}]
+
+    def transfer(self, source, destination, cents, key):
+        self.calls.append((source, destination, cents, key))
+        debit = {"id": "debit-1", "accountId": source, "amount": -cents / 100,
+                 "status": self.status}
+        credit = {"id": "credit-1", "accountId": destination,
+                  "amount": cents / 100, "status": self.status}
+        self.legs = {"debit-1": debit, "credit-1": credit}
+        return {"debitTransaction": debit, "creditTransaction": credit}
+
+    def transaction(self, account_id, transaction_id):
+        return self.legs[transaction_id]
+
+
+@pytest.fixture(autouse=True)
+def env(tmp_path, monkeypatch):
+    monkeypatch.setenv("BLAZE_DB_PATH", str(tmp_path / "blaze.db"))
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.setenv("BLAZE_API_KEY", "test-operator-key")
+    monkeypatch.setenv("MERCURY_SANDBOX_TOKEN", "secret-token:TESTONLY")
+    for name in ("MERCURY_ENV", "MERCURY_TRANSFERS_ENABLED",
+                 "MERCURY_MAX_TRANSFER_CENTS", "MERCURY_SOURCE_ACCOUNT_ID",
+                 "MERCURY_DESTINATION_ACCOUNT_ID", "PAYOUTS_ENABLED"):
+        monkeypatch.delenv(name, raising=False)
+    db.init_db()
+
+
+@pytest.fixture
+def client():
+    return TestClient(server.app)
+
+
+@pytest.fixture
+def fake(monkeypatch):
+    f = FakeMercury()
+    monkeypatch.setattr(mercury, "get_accounts", f.accounts)
+    monkeypatch.setattr(mercury, "create_transfer", f.transfer)
+    monkeypatch.setattr(mercury, "get_transaction", f.transaction)
+    return f
+
+
+def enable(client, monkeypatch):
+    assert client.post("/v1/mercury/sandbox/setup", headers=KEY).status_code == 200
+    monkeypatch.setenv("MERCURY_TRANSFERS_ENABLED", "true")
+
+
+def queue(client, key="mercury-test-1", cents=100):
+    return client.post("/v1/mercury/transfers", headers=KEY,
+                       json={"idempotency_key": key, "amount_cents": cents})
+
+
+def test_auth_prod_refused_and_disabled(client, fake, monkeypatch):
+    assert client.get("/v1/mercury/status").status_code == 401
+    assert queue(client).status_code == 403  # transfers off by default
+    monkeypatch.setenv("MERCURY_ENV", "production")
+    monkeypatch.setenv("MERCURY_TRANSFERS_ENABLED", "true")
+    for call in (lambda: queue(client),
+                 lambda: client.post("/v1/mercury/sandbox/setup", headers=KEY),
+                 lambda: client.post("/v1/mercury/worker/run-once", headers=KEY),
+                 lambda: client.get("/v1/mercury/accounts", headers=KEY)):
+        assert call().status_code == 403
+    with pytest.raises(mercury.MercuryConfigError):
+        mercury_worker.run_once()
+    assert fake.calls == []
+
+
+def test_setup_masked_no_secrets(client, fake):
+    r = client.post("/v1/mercury/sandbox/setup", headers=KEY)
+    assert r.status_code == 200
+    body = r.json()
+    assert body["source"]["name"] == "Operating"
+    assert body["source"]["available_balance_cents"] == 50_000
+    assert body["transfers_enabled"] is False
+    for text in (r.text, client.get("/v1/mercury/accounts", headers=KEY).text,
+                 client.get("/v1/mercury/status", headers=KEY).text):
+        assert "TESTONLY" not in text and "999888777" not in text
+        assert "021000021" not in text and SRC not in text and DST not in text
+    assert client.post("/v1/mercury/sandbox/setup", headers=KEY).status_code == 200
+
+
+def test_cap_and_validation(client, fake, monkeypatch):
+    enable(client, monkeypatch)
+    assert queue(client, cents=1_001).status_code == 422
+    assert queue(client, cents=0).status_code == 422
+    assert mercury.cents_to_dollars(100) == 1.0
+    assert mercury.cents_to_dollars(1) == 0.01
+
+
+def test_worker_cycle_idempotent_settled(client, fake, monkeypatch):
+    enable(client, monkeypatch)
+    assert queue(client).json()["status"] == "QUEUED"
+    assert queue(client).json()["status"] == "QUEUED"  # repeat queues nothing
+    assert queue(client, cents=200).status_code == 409  # same key, new amount
+    out = client.post("/v1/mercury/worker/run-once", headers=KEY).json()
+    assert out["processed"]["status"] == "SUBMITTED"
+    assert fake.calls == [(SRC, DST, 100, "mercury-test-1")]
+    # Repeat everything: no second transfer.
+    assert queue(client).json()["status"] == "SUBMITTED"
+    client.post("/v1/mercury/worker/run-once", headers=KEY)
+    assert len(fake.calls) == 1
+    for leg in fake.legs.values():
+        leg["status"] = "sent"
+    r = client.post("/v1/mercury/transfers/mercury-test-1/sync", headers=KEY)
+    assert r.json()["status"] == "SETTLED"
+    assert "TESTONLY" not in r.text
+
+
+def test_insufficient_balance_fails_without_transfer(client, fake, monkeypatch):
+    enable(client, monkeypatch)
+    fake.balance = 0.50
+    queue(client)
+    out = mercury_worker.run_once()
+    assert out["processed"]["status"] == "FAILED"
+    assert "Insufficient" in out["processed"]["failure_reason"]
+    assert fake.calls == []
+
+
+def test_rejected_failed_and_unknown_never_retried(client, fake, monkeypatch):
+    enable(client, monkeypatch)
+    queue(client, "mercury-rej-1")
+    monkeypatch.setattr(mercury, "create_transfer",
+                        lambda *a: (_ for _ in ()).throw(
+                            mercury.MercuryRejected("Mercury HTTP 400")))
+    assert mercury_worker.run_once()["processed"]["status"] == "FAILED"
+
+    calls = []
+    def boom(*a):
+        calls.append(a)
+        raise mercury.MercuryUnknown("Mercury HTTP 500")
+    monkeypatch.setattr(mercury, "create_transfer", boom)
+    queue(client, "mercury-unk-1")
+    assert mercury_worker.run_once()["processed"]["status"] == "UNKNOWN"
+    mercury_worker.run_once()
+    assert len(calls) == 1  # ambiguous create is never retried
+
+
+def test_failed_legs_and_disabled_worker(client, fake, monkeypatch):
+    enable(client, monkeypatch)
+    queue(client)
+    monkeypatch.delenv("MERCURY_TRANSFERS_ENABLED")
+    assert mercury_worker.run_once()["processed"] is None
+    assert fake.calls == []
+    monkeypatch.setenv("MERCURY_TRANSFERS_ENABLED", "true")
+    fake.status = "failed"
+    assert mercury_worker.run_once()["processed"]["status"] == "FAILED"
