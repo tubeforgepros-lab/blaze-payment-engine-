@@ -1083,3 +1083,19 @@ and Injector-credited pool check. Next live step is unchanged too —
 real settled money in Mercury plus Gelgem's explicit approval of a
 specific amount; then one gated cycle will write once and poll Mercury
 back, recording `SETTLED` only if Mercury says `sent`.
+
+## Fiat proof report (read-only)
+
+`GET /v1/mercury/fiat-proof` (operator `X-API-Key`, production only)
+answers "what is ready, and what is exactly missing?" from state Blaze
+already owns: one read-only Mercury `GET /accounts`, masked accounts
+with the capabilities Mercury itself reports, the Injector pool
+(held/available/reserved/pending) and drift to the cent, caps, gates,
+automation rule count, the exact missing piece per rail (funded
+balance, gate off, token scope, recipient in Mercury, Gelgem's
+specific amount and destination), and a bounded reconciliation record
+with the Mercury transaction IDs the Injector stored. No full
+account/routing numbers, tokens or recipient PII. It enables no rail,
+creates no rule, changes no cap or gate, and moves no money. Only
+settled Mercury dollars are fiat; USDS/BTEST tokens are never counted.
+A failed Mercury read is reported as unknown, never as $0.

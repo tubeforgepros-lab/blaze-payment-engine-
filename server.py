@@ -30,6 +30,7 @@ from pydantic import BaseModel, Field
 import db
 import deposit_intents
 import deposit_providers
+import fiat_proof
 import injector
 import injector_automation
 import mercury
@@ -1344,3 +1345,17 @@ async def automation_run_once():
     real/injected balance check."""
     _mercury_guard()
     return _automation_errors(injector_automation.cycle)
+
+
+@app.get("/v1/mercury/fiat-proof", dependencies=[Depends(require_operator)])
+async def mercury_fiat_proof():
+    """Read-only fiat proof report: one Mercury GET /accounts, the
+    Injector pool/drift, caps, gates, rule count, the exact missing
+    piece per rail, and a bounded reconciliation record. Enables
+    nothing, creates no rule, moves no money; tokens are never fiat.
+    A failed Mercury read is reported as unknown, never as $0."""
+    _mercury_guard()
+    try:
+        return fiat_proof.report()
+    except mercury.MercuryConfigError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
