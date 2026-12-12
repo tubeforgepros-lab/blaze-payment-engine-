@@ -1,7 +1,8 @@
 """Mercury recipients, AR invoices and the webhook receiver. OFF default.
 
-Official docs checked 2026-12-11; only documented behaviour is built,
-the rest is a clear disabled stub. See movements.RESTRICTION: no
+Official docs checked 2026-12-11 (recipient invites rechecked
+2026-12-11); only documented behaviour is built. See
+movements.RESTRICTION: no
 licence-requiring activity (MSB/money transmission, escrow, payment
 marketplaces...) without Mercury's advance approval; api@mercury.com.
 
@@ -18,10 +19,22 @@ Depository Accounts, Fetch Transactions, Send Money) likely lacks it.
 Responses contain bank numbers and addresses = PII, so this module is
 pass-through behind the gate and NEVER stores, logs or returns them in
 full: a recipient ID is not a bank number and stays, account/routing
-become last-4, addresses and emails are dropped. Invites
-(POST /recipients/invites) are a disabled stub: the invite body was not
-detailed in the docs read, and guessing a bank-detail form is worse
-than refusing.
+become last-4, addresses and emails are dropped.
+
+Recipient invites (same RECIPIENTS_ENABLED gate):
+POST/GET /recipients/invites, GET/DELETE /recipients/invites/{inviteId}
+https://docs.mercury.com/reference/createrecipientinvite
+Create requires contactEmail, paymentMethods (at least one of ach,
+check, domesticWire, internationalWire, realTimePayment),
+requireTaxDocument and sendEmail; name is required when recipientId
+is absent, and notes / organizationNameOnRequest are optional. The
+recipient enters their own bank details at Mercury, so Blaze never
+handles them. The returned onboardingUrl is a sensitive link to that
+form, so it is OMITTED from every Blaze response (as is contactEmail,
+matching recipient masking) and never stored or logged; with
+sendEmail=false Blaze therefore cannot deliver the link -- use
+Mercury's dashboard if the invite must be shared by hand. An invite
+moves no money and credits nothing.
 
 Invoices (INVOICES_ENABLED): GET/POST /ar/customers,
 GET/POST/DELETE /ar/customers/{id}, GET/POST /ar/invoices,
@@ -37,13 +50,17 @@ IMMEDIATELY, so this layer defaults DontSend. invoiceNumber reuse is
 an error; supply your own. Status Unpaid|Processing|Paid|Cancelled;
 achDebit is USD only, creditCard requires Stripe. An invoice credits
 NOTHING in Blaze -- hosted payment or not, only a settled deposit the
-injector sees credits the ledger. PDF/attachments are not exposed.
+injector sees credits the ledger. Invoice PDF/attachments are NOT
+exposed here: downloading or attaching files is an owner/dashboard
+action in Mercury, and no Blaze route fetches or stores them.
 Exact scopes are not documented.
 
 Webhooks (WEBHOOKS_ENABLED + MERCURY_WEBHOOK_SECRET): not in sandbox.
 https://docs.mercury.com/reference/createwebhook.md
 Management (GET/POST /webhooks etc., secret shown only on creation) is
-deliberately not exposed: creating one is an owner action, and a
+deliberately not exposed: creating a webhook and copying its
+one-time secret is an owner/dashboard action (the owner then sets
+MERCURY_WEBHOOK_SECRET in the host's environment directly), and a
 secret must never travel through this API's responses or logs. The
 receiver verifies Mercury-Signature: t=<unix>,v1=<hex HMAC-SHA256>
 over '<timestamp>.<raw body>', constant-time, rejecting deliveries
@@ -63,6 +80,7 @@ import hmac
 import json
 import os
 import time
+from urllib.parse import quote, urlencode
 
 import db
 import mercury
@@ -73,10 +91,6 @@ ACCOUNT_TYPES = ("businessChecking", "businessSavings", "personalChecking",
                  "personalGeneralLedger", "businessLoan", "personalLoan")
 _ROUTING = ("electronicRoutingInfo", "domesticWireRoutingInfo",
             "realTimePaymentRoutingInfo")
-
-
-class NotImplementedStub(MovementError):
-    pass
 
 
 def _gate(name):
@@ -168,12 +182,92 @@ def update_recipient(recipient_id, body: dict):
         "POST", f"/recipient/{recipient_id}", body or {}))
 
 
-def recipient_invite(*_args, **_kwargs):
-    raise NotImplementedStub(
-        "Recipient invites are a disabled stub: the invite body was not "
-        "detailed in the official docs read (2026-12-11), so Blaze "
-        "refuses rather than guess a bank-detail form. Use Mercury's "
-        "dashboard for international recipients.")
+INVITE_PAYMENT_METHODS = ("ach", "check", "domesticWire",
+                          "internationalWire", "realTimePayment")
+INVITE_STATUSES = ("created", "completed", "expired", "declined")
+
+
+def _mask_invite(r: dict) -> dict:
+    # contactEmail dropped (recipient masking) and onboardingUrl
+    # omitted: it is a live link to a bank-detail form.
+    r = r if isinstance(r, dict) else {}
+    return {k: r.get(k) for k in ("id", "recipientId", "status",
+                                  "paymentMethods", "requireTaxDocument",
+                                  "expiresAt") if k in r} | {
+        "onboarding_url": "omitted: sensitive link; Mercury emails it "
+                          "when sendEmail is true"}
+
+
+def recipient_invite(body: dict):
+    """POST /recipients/invites. Gated; moves no money, credits nothing."""
+    _gate("RECIPIENTS_ENABLED")
+    allowed = ("contactEmail", "name", "recipientId", "notes",
+               "organizationNameOnRequest", "paymentMethods",
+               "requireTaxDocument", "sendEmail")
+    body = {k: v for k, v in (body or {}).items()
+            if k in allowed and v is not None}
+    email = body.get("contactEmail")
+    if not isinstance(email, str) or "@" not in email or " " in email:
+        raise MovementError("contactEmail (an email address) is required.")
+    methods = body.get("paymentMethods")
+    if (not isinstance(methods, list) or not methods
+            or any(m not in INVITE_PAYMENT_METHODS for m in methods)):
+        raise MovementError(
+            "paymentMethods must be a non-empty array drawn from "
+            f"{list(INVITE_PAYMENT_METHODS)}.")
+    body["paymentMethods"] = list(dict.fromkeys(methods))
+    for field in ("requireTaxDocument", "sendEmail"):
+        if not isinstance(body.get(field), bool):
+            raise MovementError(f"{field} (true or false) is required.")
+    if not body.get("recipientId") and not str(body.get("name") or "").strip():
+        raise MovementError("name is required when recipientId is absent.")
+    for field in ("name", "recipientId", "notes", "organizationNameOnRequest"):
+        if field in body and not isinstance(body[field], str):
+            raise MovementError(f"{field} must be a string.")
+    return _mask_invite(mercury._request("POST", "/recipients/invites", body))
+
+
+def list_recipient_invites(status=None, limit=None, order=None,
+                           start_after=None, end_before=None):
+    _gate("RECIPIENTS_ENABLED")
+    query = {}
+    if status is not None:
+        if status not in INVITE_STATUSES:
+            raise MovementError(f"status must be one of {list(INVITE_STATUSES)}.")
+        query["status"] = status
+    if limit is not None:
+        if not 1 <= int(limit) <= 1000:
+            raise MovementError("limit must be 1 to 1000.")
+        query["limit"] = int(limit)
+    if order is not None:
+        if order not in ("asc", "desc"):
+            raise MovementError("order must be asc or desc.")
+        query["order"] = order
+    if start_after and end_before:
+        raise MovementError("start_after and end_before cannot be combined.")
+    for key, value in (("start_after", start_after), ("end_before", end_before)):
+        if value:
+            query[key] = value
+    path = "/recipients/invites" + (f"?{urlencode(query)}" if query else "")
+    result = mercury._request("GET", path)
+    result = result if isinstance(result, dict) else {}
+    page = result.get("page") if isinstance(result.get("page"), dict) else {}
+    return {"invites": [_mask_invite(r) for r in (result.get("invites") or [])],
+            "page": {k: page.get(k) for k in ("nextPage", "previousPage")
+                     if page.get(k)}}
+
+
+def get_recipient_invite(invite_id):
+    _gate("RECIPIENTS_ENABLED")
+    return _mask_invite(mercury._request(
+        "GET", f"/recipients/invites/{quote(str(invite_id), safe='')}"))
+
+
+def delete_recipient_invite(invite_id):
+    _gate("RECIPIENTS_ENABLED")
+    mercury._request(
+        "DELETE", f"/recipients/invites/{quote(str(invite_id), safe='')}")
+    return {"id": invite_id, "deleted": True}
 
 
 # --- invoices -------------------------------------------------------------

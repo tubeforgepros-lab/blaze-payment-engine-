@@ -256,13 +256,17 @@ def capabilities() -> dict:
                      "note": note.strip()})
     rows += [
         {"rail": "recipients",
-         "endpoint": "GET/POST /recipients, GET/POST/DELETE /recipient/{id}",
+         "endpoint": "GET/POST /recipients, GET/POST/DELETE /recipient/{id}, "
+                     "POST/GET /recipients/invites, "
+                     "GET/DELETE /recipients/invites/{id}",
          "required_scope": "exact write scope not documented "
                            "(recipients:read/request mentioned)",
          "current_token_has_it": "unknown", "gate": "RECIPIENTS_ENABLED",
          "enabled": _on("RECIPIENTS_ENABLED"),
-         "note": "Invites are a disabled stub (body not detailed). Bank "
-                 "numbers/addresses/emails are never stored or returned."},
+         "note": "Invites let the recipient enter their own bank details "
+                 "at Mercury; the onboardingUrl is omitted from Blaze "
+                 "responses. Bank numbers/addresses/emails are never "
+                 "stored or returned."},
         {"rail": "invoices",
          "endpoint": "GET/POST /ar/customers, GET/POST /ar/invoices",
          "required_scope": "exact scopes not documented",

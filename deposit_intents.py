@@ -140,12 +140,9 @@ def create_intent(key: str, amount_cents: int,
         if (os.getenv("STRIPE_DEPOSITOR_ENABLED") or "").strip().lower() != "true":
             raise IntentStateError("Stripe depositor is disabled.")
     elif adapter is None:
+        # No external-bank pull exists (Mercury has no ACH-debit API;
+        # money is pushed in). No row, no credit, no fake success.
         raise IntentStateError(f"Unknown deposit provider {provider!r}.")
-    if provider not in ("mercury_detection", "stripe"):
-        # Raises disabled / not implemented; no row, no credit, no fake
-        # success. An order nobody can execute must not look open.
-        adapter.initiate_deposit(idempotency_key=key,
-                                 amount_cents=amount_cents)
     config = mercury.configured_accounts()
     if config is None:
         raise mercury.MercuryConfigError(

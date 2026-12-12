@@ -143,7 +143,7 @@ def test_reversed_deposit_fails_its_order(client, feed, monkeypatch):
     assert intent["status"] == "FAILED" and "reversed" in intent["failure_reason"]
     assert injector.pool_balance()["held_cents"] == 0
 
-def test_intent_caps_idempotency_and_pull_stub(client, feed, monkeypatch):
+def test_intent_caps_idempotency_and_no_pull(client, feed, monkeypatch):
     prod(monkeypatch); confirm(client)
     monkeypatch.setenv("INJECTOR_DAILY_INTENT_MAX_CENTS", "6000")
     assert order(client, "order-ffff-1", 10_001).status_code == 422  # $100/order
@@ -152,32 +152,22 @@ def test_intent_caps_idempotency_and_pull_stub(client, feed, monkeypatch):
     assert order(client, "order-ffff-1", 4000).status_code == 409  # hash conflict
     assert order(client, "order-gggg-2", 2000).status_code == 422  # daily cap
     assert order(client, "order-hhhh-3", 100, provider="nope").status_code == 409
-    r = order(client, "order-pull-1", 100, provider="external_pull")
-    assert r.status_code == 403 and "disabled" in r.json()["detail"]
-    monkeypatch.setenv("INJECTOR_EXTERNAL_PULL_ENABLED", "true")
+    # Mercury has no external-bank pull; the stub is gone, so the name
+    # is simply unknown -- no row, no credit, no fake success.
     assert order(client, "order-pull-1", 100,
-                 provider="external_pull").status_code == 403  # no credentials
-    monkeypatch.setenv("INJECTOR_EXTERNAL_PULL_API_KEY", "test-only-not-real")
-    r = order(client, "order-pull-1", 100, provider="external_pull")
-    assert r.status_code == 501 and "not implemented" in r.json()["detail"]
-    assert deposit_intents.get_intent("order-pull-1") is None  # no row, no fake
+                 provider="external_pull").status_code == 409
+    assert deposit_intents.get_intent("order-pull-1") is None
     assert entries() == []
 
 # --- 3. providers -----------------------------------------------------------
 
-def test_provider_interface_and_honest_stub(monkeypatch):
-    det, pull = (deposit_providers.MercuryDetectionProvider(),
-                 deposit_providers.ExternalPullProvider())
+def test_provider_interface_detection_only():
+    det = deposit_providers.MercuryDetectionProvider()
     assert isinstance(det, deposit_providers.DepositProvider)
-    assert isinstance(pull, deposit_providers.DepositProvider)
+    assert set(deposit_providers.PROVIDERS) == {"mercury_detection"}
     with pytest.raises(deposit_providers.DepositProviderError,
                        match="no external pull"):
         det.initiate_deposit(idempotency_key="k", amount_cents=100)
-    monkeypatch.setenv("INJECTOR_EXTERNAL_PULL_ENABLED", "true")
-    monkeypatch.setenv("INJECTOR_EXTERNAL_PULL_API_KEY", "test-only")
-    with pytest.raises(deposit_providers.DepositProviderNotImplemented):
-        pull.list_settlement_page(account_id="a", start="", end="",
-                                  limit=1, offset=0)
 
 # --- 4. scale: pages, retries, lock, metrics, loop --------------------------
 
@@ -246,7 +236,7 @@ def test_cycle_lock_contention_metrics_and_health(client, feed, monkeypatch):
     assert body["last_cycle"]["status"] == "OK"
     assert body["last_cycle"]["transactions_seen"] == 1
     assert [c["status"] for c in body["recent_cycles"]][:2] == ["OK", "SKIPPED"]
-    assert body["external_pull"]["implemented"] is False
+    assert "external_pull" not in body
     assert body["transfers_enabled"] is False and body["pool"]["held_cents"] == 300
     for secret in (SRC, "TESTONLY", "deposit-lck-0001", "999888777"):
         assert secret not in r.text

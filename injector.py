@@ -44,8 +44,9 @@ Money Blaze never saw arrive is money Blaze will not spend.
 Authoritative depositor, at scale: this module is the ONLY production
 ledger credit path (enforced in db.insert_ledger_entry, audit there),
 deposit orders live in deposit_intents.py (orders, never money),
-providers in deposit_providers.py (Mercury detection real and
-read-only; external pull an honest disabled stub), and pool_balance()
+providers in deposit_providers.py (Mercury detection, real and
+read-only; Mercury has no external-bank pull, money is pushed in),
+and pool_balance()
 is the vault view -- held/available/reserved/pending/spent, BIGINT
 cents, no holding limit, dollars in the owner's Mercury account.
 Cycles take a cross-process lock, stream pages, retry bounded
@@ -944,15 +945,10 @@ def health() -> dict:
             "The Injector is production only: sandbox balances are "
             "dummy money.")
     cycles = recent_cycles()
-    pull = deposit_providers.ExternalPullProvider
     return {"injector_enabled": injector_enabled(),
             "transfers_enabled": mercury.transfers_enabled(),
             "environment": "production",
             "provider": deposit_providers.MercuryDetectionProvider.name,
-            "external_pull": {"enabled": pull.enabled(),
-                              "credentials_configured":
-                                  pull.credentials_configured(),
-                              "implemented": False},
             "page_size": page_size(), "max_pages": max_pages(),
             "lookback_days": lookback_days(),
             "last_cycle": cycles[0] if cycles else None,

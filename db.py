@@ -62,8 +62,8 @@ class LedgerCreditRefused(Exception):
 #                        never a positive entry). mercury_services
 #                        (recipients/invoices/webhooks) writes no entries:
 #                        an invoice or webhook never credits the ledger.
-# webhook_receiver / execute_live_run / test_pipeline /
-# test_production_cloud are disabled stubs; tasks, reconciliation,
+# test_pipeline is a disabled stub (the other legacy scripts were
+# deleted 2026-12-11); tasks, reconciliation,
 # server and mercury_worker write no entries themselves (reconciliation
 # and server only reach db.transition_job / db.fund_pool above, and all
 # Plaid/sandbox routes are refused in production anyway).

@@ -405,8 +405,8 @@ production ledger, and it owns deposit orders. Every ledger writer in
 the repo was audited (the list is in `db.py`): Plaid reservation/release
 and sandbox funding are sandbox-only and now refused at runtime in
 production, Mercury queueing writes a negative entry only (a failed job
-is released by status/hold, never by a positive entry), the webhook and
-legacy scripts are disabled stubs. All writers go through
+is released by status/hold, never by a positive entry), and the legacy
+scripts are disabled or deleted. All writers go through
 `db.insert_ledger_entry`, which refuses any positive production entry
 that is not an Injector kind (sent deposit, outflow reversal, own-leg
 correction) from `injector.py` — including sandbox funding spoofing an
@@ -430,13 +430,16 @@ post-expiry deposit credits the ledger unmatched — real money is real
 money, order or no order.
 
 **Providers** (`deposit_providers.py`): `MercuryDetectionProvider` is
-the real, read-only settlement source. `ExternalPullProvider` is a
-disabled stub with no network code that never fakes success — even
-enabled with credentials present it refuses as not implemented. A real
-pull needs a contracted ACH-debit provider, the account holder's
+the real, read-only settlement source, and the only provider. The
+Mercury API has no external-bank pull (no ACH debit from another
+bank), so money must be **pushed in** — ACH push, wire, instant
+payment, check, or revenue such as the gated Stripe depositor.
+Pulling from someone else's bank would be a separate project with a
+contracted third-party ACH provider, the account holder's
 authorization to debit their account, credentials, and compliance
-review. The Mercury API itself has no external pull, so first dollars
-still arrive by ACH push, wire, instant payment, check, or revenue.
+review; the old external-pull stub was removed rather than kept as a
+promise (it always refused before writing a row, and `provider` is a
+plain text column, so existing rows read back unchanged).
 
 **Scale**: one cycle at a time across processes (Postgres nonblocking
 advisory lock; SQLite flock for local dev — a second cycle skips, and
@@ -501,7 +504,7 @@ live table; amounts to Mercury are JSON dollars, Blaze stores cents):
 | ach / domestic_wire / real_time_payment / check | POST /account/{id}/transactions | Send Money + IP whitelist | yes |
 | same four + international_wire, `_approval` | POST /account/{id}/request-send-money | Send Money with Approval | **no** |
 | internal_transfer_approval | POST /request-transfer | not documented | unknown |
-| recipients | GET/POST /recipients, GET/POST/DELETE /recipient/{id} | exact write scope not documented | unknown |
+| recipients | GET/POST /recipients, GET/POST/DELETE /recipient/{id}, POST/GET /recipients/invites, GET/DELETE /recipients/invites/{id} | exact write scope not documented | unknown |
 | invoices | GET/POST /ar/customers, /ar/invoices | exact scopes not documented | unknown |
 | webhooks | signed receiver only; management not exposed | exact scopes not documented | unknown |
 
@@ -554,9 +557,23 @@ Sync is read-only polling and works with execution gates off.
 
 `mercury_services.py`: recipients are gated pass-through — bank
 numbers, addresses and emails are never stored, logged or returned
-(last-4 only; the recipient ID stays); invites are a 501 stub because
-the invite body was not detailed in the docs read, and there is no
-international routing in create. AR invoices are Mercury's
+(last-4 only; the recipient ID stays), and there is no international
+routing in create. **Recipient invites** are real (official docs,
+https://docs.mercury.com/reference/createrecipientinvite, rechecked
+2026-12-11), behind the same `RECIPIENTS_ENABLED=false` gate: create
+requires `contactEmail`, `paymentMethods` (at least one of `ach`,
+`check`, `domesticWire`, `internationalWire`, `realTimePayment`),
+`requireTaxDocument` and `sendEmail`, with `name` required when
+`recipientId` is absent and optional `notes` /
+`organizationNameOnRequest`; list takes `status`/`limit`/`order`/
+`start_after`/`end_before`, plus get and delete by invite ID. The
+recipient enters their own bank details at Mercury, so Blaze never
+handles them. The returned `onboardingUrl` is a sensitive live link
+to that form, so it is **omitted from every Blaze response** (the
+email is dropped too) and never stored or logged — with
+`sendEmail=false` Blaze cannot deliver the link, so use Mercury's
+dashboard to share an invite by hand. An invite moves no money and
+credits nothing. AR invoices are Mercury's
 request-money (no generic payment-request API), default `DontSend`
 (omitted sends immediately), and credit NOTHING — only a settled
 deposit the injector sees credits. The webhook receiver 404s unless
@@ -570,10 +587,26 @@ Endpoints (operator key, production only, masked):
 `GET /v1/mercury/movements/capabilities`, `POST/GET /v1/mercury/movements`,
 `GET .../movements/{key}`, `POST .../{key}/approve|cancel|execute|sync`,
 `POST .../movements/run-once`, `GET/POST /v1/mercury/recipients`,
-`GET/DELETE .../recipients/{id}`, `POST .../recipients/invites` (501),
+`GET/DELETE .../recipients/{id}`, `POST/GET .../recipients/invites`,
+`GET/DELETE .../recipients/invites/{id}`,
 `GET/POST /v1/mercury/invoices[/customers]`, `GET .../invoices/{id}`,
 `POST .../invoices/{id}/cancel`, and the signature-authenticated
 `POST /v1/mercury/webhooks/receiver`.
+
+**Owner/dashboard actions (deliberately not in Blaze):**
+
+- **Webhook management.** Creating, listing or deleting Mercury
+  webhooks is not exposed. The owner creates the webhook in Mercury,
+  copies the secret (shown only on creation), and sets
+  `MERCURY_WEBHOOK_SECRET` directly in the host's environment; a
+  secret must never travel through Blaze responses or logs. Blaze
+  only runs the signature-verified receiver above.
+- **Invoice PDF/attachments.** Not exposed: downloading an invoice
+  PDF or adding/viewing attachments is done in Mercury's dashboard.
+  No Blaze route fetches or stores those files.
+- **Sharing an invite by hand** (see above), token creation and
+  scopes, IP whitelist, and payout-bank settings are likewise owner
+  actions in the provider dashboard.
 
 
 ## Stripe depositor — money TO Mercury (gated OFF, Injector still sole credit)

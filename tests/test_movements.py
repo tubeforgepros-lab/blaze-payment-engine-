@@ -300,7 +300,7 @@ def test_internal_delegation_no_double_hold(client, feed, monkeypatch):
     assert len(mercury.list_holds()) == 1  # exactly one hold
     assert injector.pool_balance()["reserved_cents"] == 100
 
-def test_recipients_gate_pii_masking_invite_stub(client, feed, monkeypatch):
+def test_recipients_gate_and_pii_masking(client, feed, monkeypatch):
     prod(monkeypatch); confirm(client)
     body = {"name": "Vendor", "emails": ["v@example.com"],
             "electronicRoutingInfo": {"accountNumber": "123456789012",
@@ -321,8 +321,6 @@ def test_recipients_gate_pii_masking_invite_stub(client, feed, monkeypatch):
     conn = db.get_conn()
     assert conn.cursor().execute("SELECT COUNT(*) FROM movement_orders").fetchone()[0] == 0
     conn.close()  # nothing stored at all
-    assert client.post("/v1/mercury/recipients/invites", headers=KEY,
-                       json={}).status_code == 501
 
 def test_invoice_dontsend_no_credit(client, feed, monkeypatch):
     funded(client, feed, monkeypatch)
@@ -369,3 +367,90 @@ def test_webhook_disabled_signature_stale_dedupe(client, feed, monkeypatch):
                        "FROM mercury_webhook_events").fetchall(); conn.close()
     assert rows == [("evt-1", "transaction.updated", "...9999")]
     assert entries() == [] and feed.request.calls == []  # no credit, no call
+
+
+INVITE = {"id": "invite-123", "recipientId": "recipient-123",
+          "status": "created", "contactEmail": "ap@vendor.example",
+          "onboardingUrl": "https://app.mercury.com/invite/SECRET-LINK",
+          "paymentMethods": ["ach", "internationalWire"],
+          "requireTaxDocument": True, "expiresAt": "2027-01-01T00:00:00Z"}
+
+def test_recipient_invites_gated_masked_mock_only(client, feed, monkeypatch):
+    prod(monkeypatch); confirm(client)
+    body = {"name": "Vendor", "contactEmail": "ap@vendor.example",
+            "paymentMethods": ["ach", "internationalWire", "ach"],
+            "requireTaxDocument": True, "sendEmail": True,
+            "notes": "Add your payout details.", "bogus": "dropped"}
+    # Gate off: every invite route refuses, zero Mercury calls.
+    assert client.post("/v1/mercury/recipients/invites", headers=KEY,
+                       json=body).status_code == 403
+    assert client.get("/v1/mercury/recipients/invites", headers=KEY).status_code == 403
+    assert client.get("/v1/mercury/recipients/invites/invite-123",
+                      headers=KEY).status_code == 403
+    assert client.delete("/v1/mercury/recipients/invites/invite-123",
+                         headers=KEY).status_code == 403
+    assert feed.request.calls == []
+    monkeypatch.setenv("RECIPIENTS_ENABLED", "true")
+    assert client.post("/v1/mercury/recipients/invites",
+                       json=body).status_code == 401  # operator only
+    def handler(method, path, sent):
+        if method == "GET" and path.startswith("/recipients/invites?"):
+            return {"invites": [INVITE], "page": {"nextPage": "invite-123"}}
+        return {} if method == "DELETE" else dict(INVITE)
+    feed.request.handler = handler
+    r = client.post("/v1/mercury/recipients/invites", headers=KEY, json=body)
+    assert r.status_code == 200, r.text
+    method, path, sent = feed.request.calls[-1]
+    assert (method, path) == ("POST", "/recipients/invites")
+    assert sent == {"name": "Vendor", "contactEmail": "ap@vendor.example",
+                    "paymentMethods": ["ach", "internationalWire"],
+                    "requireTaxDocument": True, "sendEmail": True,
+                    "notes": "Add your payout details."}  # deduped, extras dropped
+    assert r.json()["id"] == "invite-123" and r.json()["status"] == "created"
+    for secret in ("SECRET-LINK", "ap@vendor.example", "onboardingUrl"):
+        assert secret not in r.text  # link and email never returned
+    r = client.get("/v1/mercury/recipients/invites?status=created&limit=10",
+                   headers=KEY)
+    assert r.status_code == 200 and r.json()["invites"][0]["id"] == "invite-123"
+    assert r.json()["page"] == {"nextPage": "invite-123"}
+    assert "SECRET-LINK" not in r.text and "ap@vendor.example" not in r.text
+    assert feed.request.calls[-1][1] == "/recipients/invites?status=created&limit=10"
+    r = client.get("/v1/mercury/recipients/invites/invite-123", headers=KEY)
+    assert r.json()["recipientId"] == "recipient-123"
+    assert feed.request.calls[-1][:2] == ("GET", "/recipients/invites/invite-123")
+    r = client.delete("/v1/mercury/recipients/invites/invite-123", headers=KEY)
+    assert r.json() == {"id": "invite-123", "deleted": True}
+    assert feed.request.calls[-1][:2] == ("DELETE", "/recipients/invites/invite-123")
+    assert entries() == []  # an invite moves no money, credits nothing
+
+def test_recipient_invite_validation_no_call(client, feed, monkeypatch):
+    prod(monkeypatch); confirm(client)
+    monkeypatch.setenv("RECIPIENTS_ENABLED", "true")
+    feed.request.handler = lambda m, p, b: dict(INVITE)
+    good = {"name": "V", "contactEmail": "a@b.example",
+            "paymentMethods": ["ach"], "requireTaxDocument": False,
+            "sendEmail": True}
+    bad = [{k: v for k, v in good.items() if k != "contactEmail"},
+           {**good, "contactEmail": "not-an-email"},
+           {**good, "paymentMethods": []},
+           {**good, "paymentMethods": ["crypto"]},
+           {**good, "sendEmail": "yes"},
+           {k: v for k, v in good.items() if k != "requireTaxDocument"},
+           {k: v for k, v in good.items() if k != "name"}]  # no recipientId
+    for body in bad:
+        assert client.post("/v1/mercury/recipients/invites", headers=KEY,
+                           json=body).status_code == 409, body
+    assert client.get("/v1/mercury/recipients/invites?status=nope",
+                      headers=KEY).status_code == 409
+    assert client.get("/v1/mercury/recipients/invites?limit=1001",
+                      headers=KEY).status_code == 409
+    assert client.get("/v1/mercury/recipients/invites"
+                      "?start_after=a&end_before=b",
+                      headers=KEY).status_code == 409
+    assert feed.request.calls == []  # refused locally, Mercury untouched
+    # Existing recipient: name optional when recipientId is present.
+    body = {k: v for k, v in good.items() if k != "name"}
+    r = client.post("/v1/mercury/recipients/invites", headers=KEY,
+                    json={**body, "recipientId": "recipient-123"})
+    assert r.status_code == 200
+    assert feed.request.calls[-1][2]["recipientId"] == "recipient-123"

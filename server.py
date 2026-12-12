@@ -618,8 +618,6 @@ def _intent_errors(fn):
         raise HTTPException(status_code=422, detail=str(exc))
     except deposit_intents.IntentStateError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
-    except deposit_providers.DepositProviderNotImplemented as exc:
-        raise HTTPException(status_code=501, detail=str(exc))
     except deposit_providers.DepositProviderError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
     except mercury.MercuryConfigError as exc:
@@ -737,8 +735,6 @@ def _movement_errors(fn):
         raise HTTPException(status_code=422, detail=str(exc))
     except movements.MovementCapExceeded as exc:
         raise HTTPException(status_code=422, detail=str(exc))
-    except mercury_services.NotImplementedStub as exc:
-        raise HTTPException(status_code=501, detail=str(exc))
     except movements.MovementDisabled as exc:
         raise HTTPException(status_code=403, detail=str(exc))
     except movements.MovementError as exc:
@@ -854,11 +850,45 @@ async def recipients_create(payload: dict):
     return _movement_errors(lambda: mercury_services.create_recipient(payload))
 
 
+# Invite routes precede /recipients/{recipient_id} so "invites" is
+# never read as a recipient ID. All operator-only, RECIPIENTS_ENABLED
+# gated in mercury_services; onboardingUrl/email never returned.
 @app.post("/v1/mercury/recipients/invites",
           dependencies=[Depends(require_operator)])
 async def recipients_invite(payload: dict):
+    """Invite a recipient to enter their own bank details at Mercury.
+    Moves no money; the onboarding link is omitted from the response."""
     _mercury_guard()
     return _movement_errors(lambda: mercury_services.recipient_invite(payload))
+
+
+@app.get("/v1/mercury/recipients/invites",
+         dependencies=[Depends(require_operator)])
+async def recipients_invites_list(status: str | None = None,
+                                  limit: int | None = None,
+                                  order: str | None = None,
+                                  start_after: str | None = None,
+                                  end_before: str | None = None):
+    _mercury_guard()
+    return _movement_errors(lambda: mercury_services.list_recipient_invites(
+        status=status, limit=limit, order=order,
+        start_after=start_after, end_before=end_before))
+
+
+@app.get("/v1/mercury/recipients/invites/{invite_id}",
+         dependencies=[Depends(require_operator)])
+async def recipients_invite_get(invite_id: str):
+    _mercury_guard()
+    return _movement_errors(
+        lambda: mercury_services.get_recipient_invite(invite_id))
+
+
+@app.delete("/v1/mercury/recipients/invites/{invite_id}",
+            dependencies=[Depends(require_operator)])
+async def recipients_invite_delete(invite_id: str):
+    _mercury_guard()
+    return _movement_errors(
+        lambda: mercury_services.delete_recipient_invite(invite_id))
 
 
 @app.get("/v1/mercury/recipients/{recipient_id}",

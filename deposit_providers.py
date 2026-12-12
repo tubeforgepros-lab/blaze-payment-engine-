@@ -1,38 +1,29 @@
 """Deposit provider adapters for the Injector.
 
-Two very different things share one small interface:
-
-- ``MercuryDetectionProvider`` is real and read-only. It lists settled
-  transactions on the confirmed Mercury source account so the Injector
-  can credit money that already arrived. It cannot start a deposit:
-  the Mercury API has no external pull (no ACH debit from another
-  bank), which is why the first dollars must be pushed in from outside.
-- ``ExternalPullProvider`` is a deliberately empty stub for a future
-  ACH-debit provider. It contains no network code and never fakes
-  success: disabled by default, and even explicitly enabled with
-  credentials present it refuses as not implemented. Making it real
-  needs a contracted provider, the account holder's authorization to
-  debit their account, credentials, and the compliance that comes
-  with pulling money -- none of which a stub may pretend to have.
+``MercuryDetectionProvider`` is real and read-only. It lists settled
+transactions on the confirmed Mercury source account so the Injector
+can credit money that already arrived. It cannot start a deposit:
+the Mercury API has no external-bank pull (no ACH debit from another
+bank), so money must be PUSHED in from outside -- ACH push, wire,
+instant payment, check, or revenue such as the gated Stripe
+depositor. Pulling from someone else's bank would need a separate,
+contracted third-party ACH provider, the account holder's
+authorization to debit their account, credentials, and the
+compliance that comes with it: a separate project, not a stub here.
+(The former external-pull stub was removed 2026-12-11; it always
+refused before any row was written, so no stored intent can name it,
+and provider is a plain text column -- old rows of any provider
+still read back unchanged.)
 """
 
 from __future__ import annotations
 
-import os
 from typing import Protocol, runtime_checkable
 
 import mercury
 
 
 class DepositProviderError(Exception):
-    pass
-
-
-class DepositProviderDisabled(DepositProviderError):
-    pass
-
-
-class DepositProviderNotImplemented(DepositProviderError):
     pass
 
 
@@ -79,46 +70,4 @@ class MercuryDetectionProvider:
         return None
 
 
-class ExternalPullProvider:
-    """Stub. No network code, no fake success, ever (see module note)."""
-
-    name = "external_pull"
-
-    @staticmethod
-    def enabled() -> bool:
-        return (os.getenv("INJECTOR_EXTERNAL_PULL_ENABLED") or ""
-                ).strip().lower() == "true"
-
-    @staticmethod
-    def credentials_configured() -> bool:
-        # Presence only; the value is never read, returned or logged.
-        return bool(os.getenv("INJECTOR_EXTERNAL_PULL_API_KEY"))
-
-    def _refuse(self):
-        if not self.enabled():
-            raise DepositProviderDisabled(
-                "External pull is disabled (INJECTOR_EXTERNAL_PULL_ENABLED "
-                "is not true). No deposit was started and nothing credited.")
-        if not self.credentials_configured():
-            raise DepositProviderDisabled(
-                "External pull has no provider credentials configured. "
-                "No deposit was started and nothing credited.")
-        raise DepositProviderNotImplemented(
-            "External pull is not implemented: it needs a real ACH-debit "
-            "provider, account-holder authorization and compliance "
-            "review. No deposit was started and nothing credited.")
-
-    def initiate_deposit(self, *, idempotency_key: str,
-                         amount_cents: int) -> dict:
-        self._refuse()
-
-    def list_settlement_page(self, *, account_id, start, end, limit,
-                             offset) -> list[dict]:
-        self._refuse()
-
-    def available_balance_cents(self, account_id: str) -> int | None:
-        self._refuse()
-
-
-PROVIDERS = {p.name: p for p in
-             (MercuryDetectionProvider(), ExternalPullProvider())}
+PROVIDERS = {p.name: p for p in (MercuryDetectionProvider(),)}
