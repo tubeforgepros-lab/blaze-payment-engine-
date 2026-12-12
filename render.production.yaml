@@ -17,3 +17,8 @@ services:
       - {key: DATABASE_URL, sync: false}
       - {key: BLAZE_API_KEY, sync: false}
       - {key: MERCURY_PRODUCTION_TOKEN, sync: false}
+# Injector cron is a PAID Render resource - not created, owner approves first.
+# When approved: type cron, same repo/branch/env, schedule e.g. "*/15 * * * *",
+# buildCommand: pip install --require-hashes -r requirements.lock
+# startCommand: python injector.py --once
+# INJECTOR_ENABLED defaults true (read-only); transfers stay "false".

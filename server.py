@@ -28,6 +28,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 import db
+import injector
 import mercury
 import mercury_worker
 import reconciliation
@@ -545,3 +546,25 @@ async def mercury_resolve_unknown(idempotency_key: str, payload: UnknownResolveR
     if job is None:
         raise HTTPException(status_code=404, detail="Mercury transfer not found.")
     return job
+
+
+@app.post("/v1/mercury/injector/run-once", dependencies=[Depends(require_operator)])
+async def mercury_injector_run_once():
+    """One read-only Injector cycle: credit real deposits, move nothing."""
+    _mercury_guard()
+    try:
+        return injector.run_once()
+    except mercury.MercuryConfigError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except (mercury.MercuryRejected, mercury.MercuryUnknown) as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+
+
+@app.get("/v1/mercury/injections", dependencies=[Depends(require_operator)])
+async def mercury_injections():
+    """Masked injections plus injected/spent reconciliation. No provider call."""
+    _mercury_guard()
+    return {"injector_enabled": injector.injector_enabled(),
+            "transfers_enabled": mercury.transfers_enabled(),
+            "injections": injector.list_injections(),
+            **injector.reconciliation()}

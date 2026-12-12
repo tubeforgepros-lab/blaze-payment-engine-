@@ -22,7 +22,13 @@ def client(): return TestClient(server.app)
 def fake(monkeypatch):
     f=FakeMercury(); monkeypatch.setattr(mercury,"get_accounts",f.accounts)
     monkeypatch.setattr(mercury,"create_transfer",f.transfer)
-    monkeypatch.setattr(mercury,"get_transaction",f.transaction); return f
+    monkeypatch.setattr(mercury,"get_transaction",f.transaction)
+    # Injector: one credited real deposit matching the fake $500 balance,
+    # so the production spend rule can pass. Mock only, no network.
+    monkeypatch.setattr(mercury,"list_transactions",lambda *a,**k:[
+        {"id":"deposit-prod-0001","amount":500.00,"status":"sent",
+         "kind":"externalTransfer"}] if k.get("offset",0)==0 else [])
+    return f
 
 def prod(monkeypatch, token="secret-token:mercury_production_TESTONLY"):
     monkeypatch.setenv("MERCURY_ENV","production")
@@ -116,4 +122,4 @@ def test_rate_limit(client,monkeypatch):
 def test_migrations_idempotent():
     mercury.init_mercury_db(); mercury.init_mercury_db()
     conn=db.get_conn(); cur=conn.cursor(); cur.execute("SELECT version FROM schema_migrations ORDER BY version")
-    assert [r[0] for r in cur.fetchall()]==[1,2,3]; conn.close()
+    assert [r[0] for r in cur.fetchall()]==[1,2,3,4]; conn.close()

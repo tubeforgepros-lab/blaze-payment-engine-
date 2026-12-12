@@ -359,3 +359,34 @@ Dependencies: `pip install --require-hashes -r requirements.lock`.
 CI workflow exists locally but GitHub App workflows permission was previously
 refused, so CI is not claimed enabled. Alerts/cron and backup-restore drill
 belong to deployment tranche.
+
+## Injector: real deposits behind the scenes (read-only)
+
+No code creates dollars, and no seed balance exists. `injector.py`
+polls the confirmed Mercury source account
+(`GET /account/{id}/transactions`, explicit `INJECTOR_LOOKBACK_DAYS`
+window, default 365, paginated) and credits the Blaze ledger only when
+real money actually arrives: positive amount, Mercury status `sent`,
+never Blaze's own transfer legs. `pending` is recorded, not credited.
+`mercury_injections.transaction_id` is the primary key and the row plus
+ledger entry commit atomically, so re-polling never double-credits. A
+later reversal/failure writes one compensating entry. Mercury balance
+vs injected-minus-spent drift is flagged, never auto-fixed (manual
+withdrawals, fees, separate return transactions and pre-lookback
+deposits surface there).
+
+Production only; sandbox dummy money is refused and the sandbox worker
+is untouched. `INJECTOR_ENABLED` defaults true because it only reads;
+`MERCURY_TRANSFERS_ENABLED` still defaults false. The worker runs one
+injector cycle first (even with transfers off), and a production
+transfer requires BOTH real Mercury balance and injected ledger
+balance. If the injector read fails, the worker claims nothing.
+
+Endpoints (operator key, masked): `POST /v1/mercury/injector/run-once`,
+`GET /v1/mercury/injections`. Standalone: `python injector.py --once`
+(Render cron command) or `--interval 300`. A Render cron/worker is a
+paid resource and was NOT created; until the owner approves one, the
+worker run-once cycle and the injector endpoint are the free triggers.
+Note: the first real deposit still has to come from outside Blaze
+(ACH push, wire, instant payment, check or customer revenue) -- the
+Injector detects and credits it, it cannot pull it from another bank.

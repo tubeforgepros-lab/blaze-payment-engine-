@@ -276,6 +276,18 @@ def get_transaction(account_id, transaction_id) -> dict:
     return _request("GET", f"/account/{account_id}/transaction/{transaction_id}")
 
 
+def list_transactions(account_id, *, start, end, limit=1000, offset=0) -> list[dict]:
+    """Read-only. GET /account/{accountId}/transactions (official docs,
+    checked 2026-12-11): limit 1-1000, offset, start/end YYYY-MM-DD;
+    start defaults to only 30 days back, so callers must pass it.
+    https://docs.mercury.com/reference/listaccounttransactions"""
+    from urllib.parse import urlencode
+    query = urlencode({"limit": int(limit), "offset": int(offset),
+                       "start": start, "end": end, "order": "asc"})
+    return _request("GET", f"/account/{account_id}/transactions?{query}"
+                    ).get("transactions", [])
+
+
 def account_ref(account_id: str) -> str:
     """Stable opaque selector; not the Mercury account ID."""
     return hashlib.sha256(f"blaze-mercury:{account_id}".encode()).hexdigest()[:16]
@@ -337,6 +349,22 @@ def init_mercury_db() -> None:
                    audit_id TEXT PRIMARY KEY, environment TEXT NOT NULL,
                    event TEXT NOT NULL, detail TEXT NOT NULL,
                    created_at TEXT NOT NULL)"""],
+            # Injector (injector.py): one row per Mercury deposit, ever.
+            # transaction_id is the primary key, so a deposit can be
+            # credited to the ledger at most once however often we poll.
+            4: ["""CREATE TABLE IF NOT EXISTS mercury_injections (
+                   transaction_id TEXT PRIMARY KEY,
+                   environment TEXT NOT NULL,
+                   source_account_id TEXT NOT NULL,
+                   amount_cents BIGINT NOT NULL CHECK (amount_cents > 0),
+                   status TEXT NOT NULL,
+                   mercury_status TEXT NOT NULL,
+                   kind TEXT,
+                   provider_created_at TEXT,
+                   provider_posted_at TEXT,
+                   first_seen_at TEXT NOT NULL,
+                   updated_at TEXT NOT NULL,
+                   credited_at TEXT)"""],
         }
         for version in sorted(migrations):
             if version not in applied:

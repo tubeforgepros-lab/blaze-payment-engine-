@@ -23,6 +23,7 @@ import json
 import logging
 import time
 
+import injector
 import mercury
 
 logger = logging.getLogger("blaze.mercury_worker")
@@ -83,10 +84,26 @@ def sync_job(key: str) -> dict | None:
 def run_once() -> dict:
     """One worker cycle. Returns a summary with no secrets."""
     mercury.validate_environment()
+    # Behind the scenes, production only: inject any real deposit that
+    # landed before checking whether Blaze may spend. Read-only, and it
+    # runs even while transfers are off. Sandbox is untouched.
+    injected = None
+    if mercury.is_production():
+        try:
+            injected = injector.run_once()
+        except Exception as exc:
+            # Stale ledger + real money is a bad pair: claim nothing,
+            # fail nothing, let the next cycle retry the read.
+            logger.exception("Injector cycle failed; no transfer claimed")
+            return {"transfers_enabled": mercury.transfers_enabled(),
+                    "synced": [], "processed": None, "injector": None,
+                    "detail": f"Injector read failed ({str(exc)[:200]}); "
+                              "no transfer claimed."}
     synced = [sync_job(j["idempotency_key"])["idempotency_key"]
               for j in mercury.list_jobs((mercury.SUBMITTED, mercury.UNKNOWN))]
     if not mercury.transfers_enabled():
         return {"transfers_enabled": False, "synced": synced,
+                "injector": injected,
                 "processed": None, "detail": "Mercury transfers are disabled."}
     config = mercury.configured_accounts()
     if config is None:
@@ -121,6 +138,14 @@ def run_once() -> dict:
     if mercury.dollars_to_cents(source.get("availableBalance", 0)) < job["amount_cents"]:
         return {"transfers_enabled": True, "synced": synced,
                 "processed": fail("Insufficient Mercury balance.")}
+    if mercury.is_production() and injector.available_for_job(job) < job["amount_cents"]:
+        # Real balance is not enough: Blaze spends only money the
+        # Injector saw arrive and credited. Sandbox keeps dummy rules.
+        return {"transfers_enabled": True, "synced": synced,
+                "injector": injected,
+                "processed": fail("Insufficient injected ledger balance: "
+                                  "no credited Mercury deposit covers this "
+                                  "transfer.")}
     try:
         result = mercury.create_transfer(config["source_account_id"],
                                          config["destination_account_id"],
