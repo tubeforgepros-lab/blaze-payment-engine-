@@ -32,7 +32,9 @@ import deposit_intents
 import deposit_providers
 import injector
 import mercury
+import mercury_services
 import mercury_worker
+import movements
 import reconciliation
 import tasks
 
@@ -672,3 +674,262 @@ async def injector_health():
         return injector.health()
     except mercury.MercuryConfigError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
+
+
+# --- Unified Movement layer: every external gate OFF by default ----------
+# Orders and local approval make no Mercury call; execution needs the
+# master + rail (+ approval) gates. Sync is read-only. Recipients and
+# invoices are gated pass-through with masked PII; the webhook receiver
+# is signature-authenticated, records only, and 404s when disabled.
+# Mercury restriction and accounting design: movements.py docstring.
+
+class MovementRequest(BaseModel):
+    idempotency_key: str = Field(min_length=8, max_length=128)
+    rail: str
+    amount_cents: int = Field(gt=0, strict=True)
+    recipient_id: str | None = None
+    purpose_category: str | None = None
+    purpose_additional_info: str | None = Field(default=None, max_length=280)
+    charge_type: str | None = None
+    note: str | None = Field(default=None, max_length=280)
+    external_memo: str | None = Field(default=None, max_length=299)
+
+
+class ConfirmRequest(BaseModel):
+    confirm: bool = False
+
+
+def _movement_errors(fn):
+    try:
+        return fn()
+    except db.IdempotencyConflict:
+        raise HTTPException(status_code=409, detail=(
+            "Idempotency key was already used (movement, transfer job or "
+            "hold) with a different request."))
+    except mercury.DailyCapExceeded as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except movements.MovementCapExceeded as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except mercury_services.NotImplementedStub as exc:
+        raise HTTPException(status_code=501, detail=str(exc))
+    except movements.MovementDisabled as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except movements.MovementError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    except mercury.MercuryConfigError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except (mercury.MercuryRejected, mercury.MercuryUnknown) as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+
+
+@app.get("/v1/mercury/movements/capabilities",
+         dependencies=[Depends(require_operator)])
+async def movement_capabilities():
+    """Rails, documented endpoints/scopes, gates, Mercury restriction.
+    No provider call."""
+    _mercury_guard()
+    return movements.capabilities()
+
+
+@app.post("/v1/mercury/movements", dependencies=[Depends(require_operator)])
+async def movement_create(payload: MovementRequest):
+    """Record a local movement order. No hold, no Mercury call, allowed
+    while disabled. internal_transfer delegates to the existing job."""
+    _mercury_guard()
+    if not _KEY_RE.match(payload.idempotency_key):
+        raise HTTPException(status_code=422, detail="Invalid idempotency_key.")
+    fields = payload.model_dump()
+    key, rail, amount = (fields.pop("idempotency_key"), fields.pop("rail"),
+                         fields.pop("amount_cents"))
+    order, created = _movement_errors(
+        lambda: movements.create_order(key, rail, amount, **fields))
+    if created:
+        mercury.audit("movement_order_created",
+                      {"idempotency_key": key, "rail": rail,
+                       "amount_cents": amount})
+    return {**order, "created": created}
+
+
+@app.get("/v1/mercury/movements", dependencies=[Depends(require_operator)])
+async def movement_list():
+    _mercury_guard()
+    return {"movements": movements.list_orders(), "gates": movements.gates()}
+
+
+@app.post("/v1/mercury/movements/run-once",
+          dependencies=[Depends(require_operator)])
+async def movement_run_once():
+    """Execute at most one enabled, locally approved order. Gates off =
+    zero Mercury calls."""
+    _mercury_guard()
+    return _movement_errors(movements.run_once)
+
+
+@app.get("/v1/mercury/movements/{idempotency_key}",
+         dependencies=[Depends(require_operator)])
+async def movement_get(idempotency_key: str):
+    _mercury_guard()
+    order = movements.public(movements.get_order(idempotency_key))
+    if order is None:
+        raise HTTPException(status_code=404, detail="Movement not found.")
+    return order
+
+
+def _movement_action(fn):
+    order = _movement_errors(fn)
+    if order is None:
+        raise HTTPException(status_code=404, detail="Movement not found.")
+    return order
+
+
+@app.post("/v1/mercury/movements/{idempotency_key}/approve",
+          dependencies=[Depends(require_operator)])
+async def movement_approve(idempotency_key: str, payload: ConfirmRequest):
+    """Local approval (confirm=true): shared-pool hold, still no call."""
+    _mercury_guard()
+    return _movement_action(lambda: movements.approve_order(
+        idempotency_key, confirm=payload.confirm))
+
+
+@app.post("/v1/mercury/movements/{idempotency_key}/cancel",
+          dependencies=[Depends(require_operator)])
+async def movement_cancel(idempotency_key: str):
+    _mercury_guard()
+    return _movement_action(lambda: movements.cancel_order(idempotency_key))
+
+
+@app.post("/v1/mercury/movements/{idempotency_key}/execute",
+          dependencies=[Depends(require_operator)])
+async def movement_execute(idempotency_key: str):
+    """One write attempt ever, only on an enabled rail."""
+    _mercury_guard()
+    return _movement_action(lambda: movements.execute_order(idempotency_key))
+
+
+@app.post("/v1/mercury/movements/{idempotency_key}/sync",
+          dependencies=[Depends(require_operator)])
+async def movement_sync(idempotency_key: str):
+    """Read-only reconciliation poll. Creates and retries nothing."""
+    _mercury_guard()
+    return _movement_action(lambda: movements.sync_order(idempotency_key))
+
+
+@app.get("/v1/mercury/recipients", dependencies=[Depends(require_operator)])
+async def recipients_list():
+    _mercury_guard()
+    return _movement_errors(mercury_services.list_recipients)
+
+
+@app.post("/v1/mercury/recipients", dependencies=[Depends(require_operator)])
+async def recipients_create(payload: dict):
+    """Gated pass-through; bank numbers are never stored or returned."""
+    _mercury_guard()
+    return _movement_errors(lambda: mercury_services.create_recipient(payload))
+
+
+@app.post("/v1/mercury/recipients/invites",
+          dependencies=[Depends(require_operator)])
+async def recipients_invite(payload: dict):
+    _mercury_guard()
+    return _movement_errors(lambda: mercury_services.recipient_invite(payload))
+
+
+@app.get("/v1/mercury/recipients/{recipient_id}",
+         dependencies=[Depends(require_operator)])
+async def recipients_get(recipient_id: str):
+    _mercury_guard()
+    return _movement_errors(lambda: mercury_services.get_recipient(recipient_id))
+
+
+@app.delete("/v1/mercury/recipients/{recipient_id}",
+            dependencies=[Depends(require_operator)])
+async def recipients_delete(recipient_id: str):
+    _mercury_guard()
+    return _movement_errors(
+        lambda: mercury_services.delete_recipient(recipient_id))
+
+
+@app.post("/v1/mercury/recipients/{recipient_id}",
+          dependencies=[Depends(require_operator)])
+async def recipients_update(recipient_id: str, payload: dict):
+    _mercury_guard()
+    return _movement_errors(
+        lambda: mercury_services.update_recipient(recipient_id, payload))
+
+
+@app.get("/v1/mercury/invoices/customers",
+         dependencies=[Depends(require_operator)])
+async def invoice_customers():
+    _mercury_guard()
+    return _movement_errors(mercury_services.list_customers)
+
+
+@app.post("/v1/mercury/invoices/customers",
+          dependencies=[Depends(require_operator)])
+async def invoice_customer_create(payload: dict):
+    _mercury_guard()
+    return _movement_errors(lambda: mercury_services.create_customer(payload))
+
+
+@app.get("/v1/mercury/invoices", dependencies=[Depends(require_operator)])
+async def invoices_list():
+    _mercury_guard()
+    return _movement_errors(mercury_services.list_invoices)
+
+
+@app.post("/v1/mercury/invoices", dependencies=[Depends(require_operator)])
+async def invoices_create(payload: dict):
+    """Gated AR invoice, DontSend by default. Credits nothing."""
+    _mercury_guard()
+    return _movement_errors(lambda: mercury_services.create_invoice(payload))
+
+
+@app.get("/v1/mercury/invoices/{invoice_id}",
+         dependencies=[Depends(require_operator)])
+async def invoices_get(invoice_id: str):
+    _mercury_guard()
+    return _movement_errors(lambda: mercury_services.get_invoice(invoice_id))
+
+
+@app.post("/v1/mercury/invoices/{invoice_id}/cancel",
+          dependencies=[Depends(require_operator)])
+async def invoices_cancel(invoice_id: str):
+    _mercury_guard()
+    return _movement_errors(lambda: mercury_services.cancel_invoice(invoice_id))
+
+
+@app.post("/v1/mercury/webhooks/receiver")
+async def webhook_receiver(request: Request):
+    """Mercury calls this: the HMAC signature is the auth, not the
+    operator key. 404 unless WEBHOOKS_ENABLED and a secret are set.
+    Records the event only; never credits, never calls Mercury."""
+    if not mercury_services.webhooks_configured():
+        raise HTTPException(status_code=404, detail="Not found.")
+    try:
+        return mercury_services.receive_webhook(
+            await request.body(), request.headers.get("Mercury-Signature"))
+    except movements.MovementError as exc:
+        raise HTTPException(status_code=401, detail=str(exc))
+
+
+@app.get("/v1/mercury/invoices/customers/{customer_id}",
+         dependencies=[Depends(require_operator)])
+async def invoice_customer_get(customer_id: str):
+    _mercury_guard()
+    return _movement_errors(lambda: mercury_services.get_customer(customer_id))
+
+
+@app.delete("/v1/mercury/invoices/customers/{customer_id}",
+            dependencies=[Depends(require_operator)])
+async def invoice_customer_delete(customer_id: str):
+    _mercury_guard()
+    return _movement_errors(
+        lambda: mercury_services.delete_customer(customer_id))
+
+
+@app.post("/v1/mercury/invoices/{invoice_id}",
+          dependencies=[Depends(require_operator)])
+async def invoices_update(invoice_id: str, payload: dict):
+    _mercury_guard()
+    return _movement_errors(
+        lambda: mercury_services.update_invoice(invoice_id, payload))

@@ -176,9 +176,20 @@ def _public(row, cols=_COLS) -> dict:
 
 
 def _own_leg_ids(cur) -> set:
+    # Internal transfer legs AND movement transactions (plus a movement
+    # fee transaction when Mercury names one, e.g. the $15 international
+    # wire 'ours' fee): a sent ACH Blaze made must not be counted as an
+    # external outflow on top of its spent hold. IDs learned late (an
+    # approval matched by requestId after the injector saw it) go
+    # through _exclude_own_leg exactly like a late transfer leg.
+    ids = set()
     cur.execute("SELECT debit_transaction_id, credit_transaction_id "
                 "FROM mercury_transfer_jobs")
-    return {x for row in cur.fetchall() for x in row if x}
+    ids |= {x for row in cur.fetchall() for x in row if x}
+    cur.execute("SELECT provider_transaction_id, "
+                "provider_fee_transaction_id FROM movement_orders")
+    ids |= {x for row in cur.fetchall() for x in row if x}
+    return ids
 
 
 def _ledger(cur, amount_cents, kind, reference, now) -> None:
@@ -399,13 +410,46 @@ def _jobs() -> list[dict]:
         conn.close()
 
 
+def _hold_cents(statuses, *, movements_only=False, exclude_key=None) -> int:
+    """Shared-pool holds (mercury_holds). movements_only joins
+    movement_orders; keys are one namespace, so a hold is never both."""
+    mercury.init_mercury_db()
+    conn = db.get_conn()
+    try:
+        cur = conn.cursor()
+        ph = ",".join("?" for _ in statuses)
+        sql = ("SELECT COALESCE(SUM(h.amount_cents),0) FROM mercury_holds h "
+               + ("JOIN movement_orders m ON m.idempotency_key = "
+                  "h.idempotency_key " if movements_only else "")
+               + f"WHERE h.environment = ? AND h.status IN ({ph})")
+        args = [mercury.mercury_env(), *statuses]
+        if exclude_key is not None:
+            sql += " AND h.idempotency_key != ?"; args.append(exclude_key)
+        cur.execute(db.q(sql), tuple(args))
+        return int(cur.fetchone()[0])
+    finally:
+        conn.close()
+
+
+def available_for_movement(key: str) -> int:
+    """Injected cents this movement may spend: injected net minus EVERY
+    other ACTIVE/SPENT hold in the shared pool, internal transfer jobs
+    (QUEUED included -- conservatively, whatever their age) and other
+    movements alike. The movement's own hold is not subtracted."""
+    return injected_net_cents() - _hold_cents(
+        (mercury.HOLD_ACTIVE, mercury.HOLD_SPENT), exclude_key=key)
+
+
 def available_for_job(job: dict) -> int:
     """Injected cents this job may spend.
 
     Other active jobs reserve first, and so do QUEUED jobs created
     earlier (oldest first, so one big queue cannot deadlock the head).
     FAILED/REVERSED jobs reserve nothing. The job's own QUEUED ledger
-    debit is deliberately not subtracted again here.
+    debit is deliberately not subtracted again here. Movement holds
+    (ACTIVE/SPENT, amount+fee) always reserve too, so an approved ACH
+    and an internal transfer can never spend the same injected dollar
+    in either direction (available_for_movement is the mirror).
     """
     reserved = 0
     for other in _jobs():
@@ -416,6 +460,8 @@ def available_for_job(job: dict) -> int:
                 and (other["created_at"], other["idempotency_key"])
                 < (job["created_at"], job["idempotency_key"])):
             reserved += other["amount_cents"]
+    reserved += _hold_cents((mercury.HOLD_ACTIVE, mercury.HOLD_SPENT),
+                            movements_only=True)
     return injected_net_cents() - reserved
 
 
@@ -424,7 +470,11 @@ def reconciliation(mercury_available_cents: int | None = None) -> dict:
     is a flag for a human, never an auto-fix."""
     deposits, outflows = injected_deposits_cents(), external_outflows_cents()
     injected = deposits + outflows
-    spent = sum(j["amount_cents"] for j in _jobs() if j["status"] in _SPENT)
+    # Transfer jobs as before (semantics/tests unchanged) PLUS spent
+    # movement holds (SUBMITTED/SETTLED/UNKNOWN/AWAITING_TRANSACTION,
+    # amount+fee). UNKNOWN counts spent until proven otherwise.
+    spent = (sum(j["amount_cents"] for j in _jobs() if j["status"] in _SPENT)
+             + _hold_cents((mercury.HOLD_SPENT,), movements_only=True))
     expected = injected - spent
     out = {"injected_net_cents": injected,
            "injected_deposits_cents": deposits,

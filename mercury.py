@@ -454,6 +454,45 @@ def init_mercury_db() -> None:
                    released_at TEXT)""",
                 """CREATE INDEX IF NOT EXISTS mercury_holds_status
                    ON mercury_holds (environment, status)"""],
+            # Movement orders (movements.py): every non-delegated rail.
+            # Holds REUSE mercury_holds (same pool, key is the PK of
+            # both, collisions with transfer jobs refused in code), so
+            # pool_balance needs no second accounting system. Amount
+            # and fee are separate BIGINT cents; the hold is their sum.
+            # recipient_id / provider IDs are internal; APIs mask the
+            # provider IDs and never store bank numbers at all.
+            9: ["""CREATE TABLE IF NOT EXISTS movement_orders (
+                   idempotency_key TEXT PRIMARY KEY,
+                   request_hash TEXT NOT NULL,
+                   environment TEXT NOT NULL,
+                   rail TEXT NOT NULL,
+                   amount_cents BIGINT NOT NULL CHECK (amount_cents > 0),
+                   fee_cents BIGINT NOT NULL DEFAULT 0 CHECK (fee_cents >= 0),
+                   currency TEXT NOT NULL,
+                   recipient_id TEXT,
+                   purpose_category TEXT,
+                   purpose_additional_info TEXT,
+                   charge_type TEXT,
+                   note TEXT,
+                   external_memo TEXT,
+                   status TEXT NOT NULL,
+                   provider_transaction_id TEXT,
+                   provider_fee_transaction_id TEXT,
+                   provider_request_id TEXT,
+                   failure_reason TEXT,
+                   approved_at TEXT,
+                   created_at TEXT NOT NULL,
+                   updated_at TEXT NOT NULL)""",
+                """CREATE INDEX IF NOT EXISTS movement_orders_status
+                   ON movement_orders (environment, status, created_at)"""],
+            # Webhook deliveries: dedupe ID, type and MASKED resource
+            # only. No payload, no amounts, no counterparty is stored,
+            # and a webhook never credits the ledger (injector only).
+            10: ["""CREATE TABLE IF NOT EXISTS mercury_webhook_events (
+                   event_id TEXT PRIMARY KEY,
+                   event_type TEXT NOT NULL,
+                   resource_id_masked TEXT,
+                   received_at TEXT NOT NULL)"""],
         }
         for version in sorted(migrations):
             if version not in applied:
@@ -722,6 +761,15 @@ def create_job(key: str, amount_cents: int) -> tuple[dict, bool]:
             if row[1] != request_hash:
                 raise db.IdempotencyConflict(key)
             return _job(row), False
+        # One pool, one hold table, one key namespace: a movement order
+        # (or stray hold) with this key is a clean conflict, not a crash
+        # on the mercury_holds primary key.
+        cur.execute(db.q("SELECT 1 FROM movement_orders WHERE "
+                         "idempotency_key = ? UNION SELECT 1 FROM "
+                         "mercury_holds WHERE idempotency_key = ?"),
+                    (key, key))
+        if cur.fetchone() is not None:
+            raise db.IdempotencyConflict(key)
         today = datetime.now(timezone.utc).date().isoformat()
         cur.execute(db.q(
             "SELECT COALESCE(SUM(amount_cents),0) FROM mercury_transfer_jobs "

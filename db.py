@@ -57,6 +57,11 @@ class LedgerCreditRefused(Exception):
 #                        released by STATUS in injector.available_for_job,
 #                        never by a compensating positive entry)
 #   injector._ledger     deposits/outflows/reversals/own-leg corrections
+#   movements.approve_order  MERCURY_MOVEMENT_APPROVED  negative only
+#                        (amount+fee hold; releases are by hold status,
+#                        never a positive entry). mercury_services
+#                        (recipients/invoices/webhooks) writes no entries:
+#                        an invoice or webhook never credits the ledger.
 # webhook_receiver / execute_live_run / test_pipeline /
 # test_production_cloud are disabled stubs; tasks, reconciliation,
 # server and mercury_worker write no entries themselves (reconciliation

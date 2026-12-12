@@ -476,3 +476,101 @@ Background: `python injector.py --once` (cron) or `--interval 300`
 (worker); both paid Render options are commented in
 `render.production.yaml`, neither created. `MERCURY_TRANSFERS_ENABLED`
 still defaults false, and nothing here moves money.
+
+## Unified Movement layer (all external gates OFF)
+
+**Mercury restriction first** (official docs checked 2026-12-11,
+https://docs.mercury.com/reference/createtransaction.md): the Mercury
+API may not be used, without Mercury's advance approval, for
+licence-requiring activity including money services business / money
+transmission. Unacceptable uses named there include cash advances,
+currency conversion, escrow and payment-facilitating marketplaces;
+acceptable use is the company's **own** invoices and bills. Contact
+api@mercury.com. That is one reason every external gate below defaults
+false: enabling a rail is an owner + Mercury decision, not a deploy.
+And plainly: no code creates dollars, the confirmed account was $0
+when this was built, and at $0 there is nothing to move. Nothing here
+was exercised against real Mercury; tests are mocks only.
+
+Rails (`movements.py`, `GET /v1/mercury/movements/capabilities` for the
+live table; amounts to Mercury are JSON dollars, Blaze stores cents):
+
+| Rail | Documented endpoint | Scope needed | Current token |
+|---|---|---|---|
+| internal_transfer | POST /transfer (delegated to existing jobs/worker) | Send Money + IP whitelist | yes |
+| ach / domestic_wire / real_time_payment / check | POST /account/{id}/transactions | Send Money + IP whitelist | yes |
+| same four + international_wire, `_approval` | POST /account/{id}/request-send-money | Send Money with Approval | **no** |
+| internal_transfer_approval | POST /request-transfer | not documented | unknown |
+| recipients | GET/POST /recipients, GET/POST/DELETE /recipient/{id} | exact write scope not documented | unknown |
+| invoices | GET/POST /ar/customers, /ar/invoices | exact scopes not documented | unknown |
+| webhooks | signed receiver only; management not exposed | exact scopes not documented | unknown |
+
+Current token scopes are only Fetch Depository Accounts, Fetch
+Transactions and Send Money. Custom scopes cannot be edited, so later
+work needs a NEW token (e.g. Send Money with Approval, whose approver
+must differ from the token creator; recipients/invoice scopes to
+confirm with Mercury); unused tokens are deleted after 45 days.
+Documented limits kept honest: real-time payments max $10,000,000,
+Column N.A. accounts only, `canSendRealTimePayments`, generally
+irrevocable; international wire is approval-only, USD, `ours` = $15
+fee; ACH/check/wire limits and fees are not documented; wire purpose
+categories/additionalInfo rules are validated; `duplicateCheckOverride`
+is never exposed or sent; a replayed direct-send idempotency key is 409
+in prose but absent from the OpenAPI, so 409 stays UNKNOWN + manual
+drill, never a second create. An approval's resulting transaction ID
+is not documented: approved orders are AWAITING_TRANSACTION until a
+transaction naming the requestId is found, else flagged for a human.
+
+Gates, all default false and false in `render.production.yaml`:
+`MOVEMENTS_EXTERNAL_ENABLED` (master), `MOVEMENT_ACH_ENABLED`,
+`MOVEMENT_DOMESTIC_WIRE_ENABLED`, `MOVEMENT_REAL_TIME_PAYMENT_ENABLED`,
+`MOVEMENT_CHECK_ENABLED`, `MOVEMENT_INTERNATIONAL_WIRE_ENABLED`,
+`MOVEMENT_INTERNAL_TRANSFER_APPROVAL_ENABLED`,
+`MOVEMENT_APPROVAL_ENABLED`, `RECIPIENTS_ENABLED`, `INVOICES_ENABLED`,
+`WEBHOOKS_ENABLED`. Caps `MOVEMENT_MAX_CENTS` / `MOVEMENT_DAILY_MAX_CENTS`
+default $1 each, on amount+fee (so a $15-fee international wire needs a
+deliberate cap raise). Migrations 9-10 are backward-safe, no env is
+required, and gates-off run-once makes zero Mercury calls (tested).
+
+Accounting is one pool, not a second system. Creating an order makes no
+hold and no call (safe while disabled); local operator approval
+(confirm=true) writes a shared `mercury_holds` row for amount+fee plus
+a negative ledger entry, so pool held/available, transfer-job
+availability and movement availability all count it — an ACH and an
+internal transfer cannot spend the same injected dollar in either
+direction (both tested), and key collisions across jobs/orders/holds
+are clean conflicts. Execution runs an injector cycle first, requires
+injected availability AND real Mercury balance, claims atomically, and
+makes one write attempt ever: rejected = FAILED + release, ambiguous =
+UNKNOWN + hold spent, never auto-retried. FAILED/REVERSED/CANCELLED/
+REJECTED release exactly once with no positive ledger entry; the
+injector stays sole credit authority, movement/fee transaction IDs are
+its own legs (late-learned IDs get the existing correction), and
+reconciliation spent includes spent movements. Reversal: same
+transaction flips to reversed = hold released; money back as a separate
+transaction = injector deposit against a spent hold; both at once (no
+documented link field) surfaces as drift for a human, never auto-fixed.
+Sync is read-only polling and works with execution gates off.
+
+`mercury_services.py`: recipients are gated pass-through — bank
+numbers, addresses and emails are never stored, logged or returned
+(last-4 only; the recipient ID stays); invites are a 501 stub because
+the invite body was not detailed in the docs read, and there is no
+international routing in create. AR invoices are Mercury's
+request-money (no generic payment-request API), default `DontSend`
+(omitted sends immediately), and credit NOTHING — only a settled
+deposit the injector sees credits. The webhook receiver 404s unless
+`WEBHOOKS_ENABLED` + `MERCURY_WEBHOOK_SECRET`, verifies
+`Mercury-Signature` HMAC-SHA256 over `<timestamp>.<raw body>`
+constant-time with a 5-minute window, dedupes event IDs, stores
+ID/type/masked resource only, never credits and never calls Mercury
+(the injector cycle does the crediting; approval polling still runs).
+
+Endpoints (operator key, production only, masked):
+`GET /v1/mercury/movements/capabilities`, `POST/GET /v1/mercury/movements`,
+`GET .../movements/{key}`, `POST .../{key}/approve|cancel|execute|sync`,
+`POST .../movements/run-once`, `GET/POST /v1/mercury/recipients`,
+`GET/DELETE .../recipients/{id}`, `POST .../recipients/invites` (501),
+`GET/POST /v1/mercury/invoices[/customers]`, `GET .../invoices/{id}`,
+`POST .../invoices/{id}/cancel`, and the signature-authenticated
+`POST /v1/mercury/webhooks/receiver`.
