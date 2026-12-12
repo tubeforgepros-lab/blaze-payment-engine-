@@ -969,3 +969,84 @@ POST /v1/mercury/injector/automation/rules/checking-to-savings-dry-1/enable
    `..._rule_enabled`), `GET .../automation/status`. To stop entirely:
    disable the rule (`POST .../rules/checking-to-savings-dry-1/disable`,
    `{"confirm": true}`) and/or set `INJECTOR_AUTOMATION_ENABLED=false`.
+
+### Reconciliation loop: poll Mercury back, settle only on "sent"
+
+The Injector cannot trigger a real dollar into existence, and neither
+can this loop. What it does is the honest version of "go back before
+the transaction is finished": when a gated write has been made, the
+background worker returns to Mercury in the **same cycle** and polls
+the transaction status with bounded backoff, so a transaction Mercury
+finishes quickly is recorded finished in that cycle instead of waiting
+for the next trigger. It never marks anything settled before Mercury
+finishes it — there is no pre-settlement, no seed, and no fake dollar
+anywhere in this path, and at $0 there is still nothing to move.
+
+State machine (existing status mapping, unchanged):
+
+- Internal transfer: `SUBMITTED -> SETTLED` only when **both** legs say
+  `sent`; `failed`/`cancelled`/`blocked -> FAILED`, `reversed ->
+  REVERSED`, each releasing the hold exactly once in the same DB
+  transaction as the transition. One leg pending is pending.
+- Direct movement orders (ACH, domestic wire, RTP, check) with a known
+  Mercury transaction ID: `sent -> SETTLED`, `failed`/`blocked ->
+  FAILED`, `cancelled -> CANCELLED`, `reversed -> REVERSED`, hold
+  released exactly once, no positive ledger entry (the Injector stays
+  sole credit authority; a settled internal transfer's destination
+  credit is still the Injector's once-only entry).
+- Still `pending` when the bounds run out stays `SUBMITTED` for the
+  next cycle. An ACH or check takes days, so the in-cycle loop is only
+  a quick re-check for those; later cycles do the real waiting.
+- A read error, an unrecognised status, or an amount mismatch changes
+  **nothing**. `UNKNOWN` (ambiguous write: 409/429/5xx/network) is
+  never auto-retried and is not even auto-polled — a human checks
+  Mercury, and `resolve-unknown` either fails it or returns it to
+  `SUBMITTED` with both leg IDs, after which the loop may settle it on
+  provider evidence. Every write is attempted at most once, ever; the
+  loop only repeats reads.
+- Approval rails (`PENDING_APPROVAL` / `AWAITING_TRANSACTION`) get
+  exactly one sync per reconciliation cycle, deliberately: a human
+  approver and a search of up to 1000 transactions for an undocumented
+  transaction ID do not resolve in seconds. `SETTLED` history is not
+  re-swept either; a later reversal is caught by the per-job/order sync
+  or flagged as Injector drift for a human.
+
+Where it runs: after the one gated write in `mercury_worker.run_once`
+(and therefore in the automation cycle, which calls the worker) and in
+`movements.execute_order`; for already-open jobs at the start of a
+worker cycle; and as a full sweep in `POST
+/v1/mercury/reconciliation/sync` (operator key, reads only, zero
+writes, safe with every gate off — a submitted transaction must always
+be reconcilable). `GET /v1/mercury/reconciliation` is the no-provider-
+call status: open/pending/unknown/settled counts for internal
+transfers and movements, the poll bounds in force, and the last cycle's
+metrics from the append-only audit log (no new table or migration).
+Per-job/order `.../sync` endpoints stay a single quick read. Responses
+are masked as before; poll metrics carry attempts, read errors, delays
+and why polling stopped.
+
+Env (all optional, clamped, invalid values fall back; these are the
+defaults, sized for the free HTTP run-once triggers — at most about
+1+2+4+5 = 12s of sleeping after one write, and a sweep stops starting
+new sleeps after 20s; one read already in flight can still take its own
+HTTP time). Lower the elapsed bounds if a timeout in front of the app
+is tighter:
+
+```text
+RECONCILIATION_POLL_ATTEMPTS=5
+RECONCILIATION_POLL_INITIAL_SECONDS=1
+RECONCILIATION_POLL_MAX_INTERVAL_SECONDS=5
+RECONCILIATION_POLL_MAX_ELAPSED_SECONDS=15
+RECONCILIATION_POLL_BACKOFF_MULTIPLIER=2
+RECONCILIATION_POLL_JITTER=0.2
+RECONCILIATION_CYCLE_MAX_ITEMS=20
+RECONCILIATION_CYCLE_MAX_ELAPSED_SECONDS=20
+```
+
+Gates and caps are unchanged and still off/$1 by default. This loop
+adds no way to move money: with gates off it makes zero writes, and a
+write still needs every gate, cap, enrollment, real Mercury balance
+and Injector-credited pool check. Next live step is unchanged too —
+real settled money in Mercury plus Gelgem's explicit approval of a
+specific amount; then one gated cycle will write once and poll Mercury
+back, recording `SETTLED` only if Mercury says `sent`.

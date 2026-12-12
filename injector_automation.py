@@ -797,7 +797,9 @@ def cycle() -> dict:
     2. Rules queue through the existing holds (internal job, or a
        CREATED external order a human must still approve).
     3. The existing worker syncs open jobs (reads) and sends at most
-       one queued internal job (POST /transfer) ONLY when
+       one queued internal job (POST /transfer), then polls Mercury
+       back with bounded backoff reads in the same cycle (SETTLED only
+       if Mercury says both legs sent; pending stays pending), ONLY when
        MERCURY_TRANSFERS_ENABLED, caps, enrollment, the real Mercury
        balance and the Injector pool all pass; an automation job only
        exists if the kill switch, rule and gates already passed.
@@ -814,6 +816,7 @@ def cycle() -> dict:
             "injector": out.get("injector"),
             "automation": injected.get("automation"),
             "synced": out.get("synced", []),
+            "reconciliation": out.get("reconciliation"),
             "processed": out.get("processed"),
             "detail": out.get("detail"),
             "api_flow": "Mercury reads (transactions/accounts) -> "

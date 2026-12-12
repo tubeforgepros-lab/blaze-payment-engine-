@@ -92,12 +92,14 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import time
 from datetime import datetime, timedelta, timezone
 
 import db
 import injector
 import mercury
 import money_sources
+import reconciliation_loop
 
 CREATED = "CREATED"            # local order only: no hold, no call
 APPROVED = "APPROVED"          # local operator approval: hold ACTIVE
@@ -785,7 +787,15 @@ def execute_order(key):
         fee_transaction_id=result.get("feeId"),
         failure_reason=result.get("reasonForFailure")
         if target in _DEAD else None)
-    return public(out)
+    # Same cycle, go back to Mercury with bounded READS only. The POST
+    # above was the one write attempt ever; pending stays pending (an
+    # ACH will), sent settles, failed/reversed/cancelled releases once.
+    polled, poll = poll_order(key)
+    mercury.audit("reconciliation_poll", {
+        "kind": "movement", "idempotency_key": key,
+        "attempts": poll["attempts"], "read_errors": poll["read_errors"],
+        "stopped": poll["stopped"], "status": poll["status"]})
+    return {**(polled or public(out)), "reconciliation": poll}
 
 
 def run_once() -> dict:
@@ -811,15 +821,19 @@ def run_once() -> dict:
 
 
 # --- sync / reconciliation (read-only) ------------------------------------
-def sync_order(key):
-    """Poll Mercury evidence only; creates nothing, retries no write."""
+def _sync_order_once(key):
+    """One read-only poll -> (public order, outcome). Creates nothing,
+    retries no write, and returns UNKNOWN untouched without even a
+    read: an ambiguous write is a human's job, not a loop's."""
     _production_only()
     order = get_order(key)
     if order is None:
-        return None
+        return None, "not_found"
+    if order["status"] == UNKNOWN:
+        return public(order), "manual_unknown"
     config = mercury.configured_accounts()
     if config is None:
-        return public(order)
+        return public(order), "no_evidence"
     source = order.get("source_account_id") or config["source_account_id"]
     if order["status"] in (PENDING_APPROVAL,) and order["provider_request_id"]:
         path = ("/request-transfer/" if RAILS[order["rail"]]["method"] is None
@@ -827,12 +841,15 @@ def sync_order(key):
         try:
             result = mercury._request("GET", path)
         except Exception:
-            return public(order)
+            return public(order), "read_error"
         target = _APPROVAL_STATUS.get(result.get("status"))
-        if target and target != order["status"]:
+        if target is None:
+            return public(order), "unrecognised_status"
+        if target != order["status"]:
             order, _ = _transition(key, (PENDING_APPROVAL,), target)
             injector.settle_internal_transfers()
-        return public(order)
+            return public(order), "transitioned"
+        return public(order), "unchanged"
     if order["status"] == AWAITING_TRANSACTION:
         # Honest match only: a transaction naming our requestId.
         today = datetime.now(timezone.utc).date()
@@ -841,37 +858,39 @@ def sync_order(key):
                 source, start=(today - timedelta(days=365)).isoformat(),
                 end=(today + timedelta(days=1)).isoformat(), limit=1000, offset=0)
         except Exception:
-            return public(order)
+            return public(order), "read_error"
         match = next((t for t in txns if t.get("requestId")
                       == order["provider_request_id"]), None)
         if match is None or not match.get("id"):
-            return public(order)  # manual_review explains; hold spent
+            return public(order), "no_evidence"  # manual_review; hold spent
         if abs(mercury.dollars_to_cents(match.get("amount", 0))) \
                 != int(order["amount_cents"]):
-            return public(order)
+            return public(order), "amount_mismatch"
         target = _TXN_STATUS.get(match.get("status"))
         if target is None:
-            return public(order)
+            return public(order), "unrecognised_status"
         order, _ = _transition(key, (AWAITING_TRANSACTION,), target,
                                transaction_id=match["id"],
                                fee_transaction_id=match.get("feeId"))
         injector.settle_internal_transfers()
-        return public(order)
-    if order["status"] in (SUBMITTED, SETTLED, UNKNOWN) \
+        return public(order), "transitioned"
+    if order["status"] in (SUBMITTED, SETTLED) \
             and order["provider_transaction_id"]:
         try:
             txn = mercury.get_transaction(source,
                                           order["provider_transaction_id"])
         except Exception:
-            return public(order)
+            return public(order), "read_error"  # no evidence, no change
         if abs(mercury.dollars_to_cents(txn.get("amount", 0))) \
                 != int(order["amount_cents"]):
-            return public(order)  # evidence mismatch: never guess
+            return public(order), "amount_mismatch"  # never guess
         target = _TXN_STATUS.get(txn.get("status"))
-        if target is None or target == order["status"]:
-            return public(order)
+        if target is None:
+            return public(order), "unrecognised_status"
+        if target == order["status"]:
+            return public(order), "unchanged"
         if order["status"] == SETTLED and target != REVERSED:
-            return public(order)  # only a reversal may follow sent
+            return public(order), "unchanged"  # only a reversal follows sent
         order, _ = _transition(
             key, (order["status"],), target,
             fee_transaction_id=txn.get("feeId"),
@@ -879,8 +898,128 @@ def sync_order(key):
                             or f"Mercury status {txn.get('status')}")
             if target in _DEAD else None)
         injector.settle_internal_transfers()
-    return public(order)
+        return public(order), "transitioned"
+    if order["status"] in (SUBMITTED, PENDING_APPROVAL):
+        return public(order), "no_evidence"
+    return public(order), "not_reconcilable"
 
+
+def sync_order(key):
+    """One poll of Mercury evidence only; creates nothing, retries no
+    write. The bounded multi-poll loop is poll_order()."""
+    return _sync_order_once(key)[0]
+
+
+def poll_order(key, *, cfg=None, deadline=None, sleep=None, clock=None,
+               random_fn=None):
+    """Bounded backoff polling of one SUBMITTED direct order.
+
+    Only a known Mercury transaction ID is loop-polled. Approval rails
+    are deliberately one sync per cycle (a human approver, then an
+    undocumented transaction ID found by searching up to 1000 rows --
+    neither resolves in seconds, and hammering that search would be
+    rude and pointless), UNKNOWN is manual, and SETTLED history is
+    not re-swept. SETTLED here means Mercury said "sent", nothing else.
+    """
+    _production_only()
+    order = get_order(key)
+    if order is None or order["status"] != SUBMITTED:
+        reason = ("manual_unknown" if order and order["status"] == UNKNOWN
+                  else "not_pending")
+        return public(order), reconciliation_loop.skipped(
+            (order or {}).get("status"), reason)
+    return reconciliation_loop.poll_pending(
+        lambda: _sync_order_once(key), (SUBMITTED,), cfg=cfg,
+        deadline=deadline, sleep=sleep, clock=clock, random_fn=random_fn)
+
+
+def _orders_by_status(statuses):
+    mercury.init_mercury_db()
+    conn = db.get_conn()
+    try:
+        cur = conn.cursor()
+        ph = ",".join("?" for _ in statuses)
+        cur.execute(db.q(f"SELECT {_COLS} FROM movement_orders WHERE "
+                         f"environment = ? AND status IN ({ph}) "
+                         "ORDER BY created_at LIMIT 500"),
+                    (mercury.mercury_env(), *statuses))
+        return [_row(r) for r in cur.fetchall()]
+    finally:
+        conn.close()
+
+
+def sweep_open_orders(*, cfg=None, deadline=None, budget=None, sleep=None,
+                      clock=None, random_fn=None):
+    """One bounded, read-only sweep of open movement orders.
+
+    SUBMITTED gets the backoff loop, approval states one sync each,
+    UNKNOWN is counted and never read. Shared item budget/deadline
+    with the internal sweep when the caller passes them.
+    """
+    _production_only()
+    cfg = cfg or reconciliation_loop.config()
+    clock = time.monotonic if clock is None else clock
+    if deadline is None:
+        deadline = clock() + cfg["cycle_max_elapsed_seconds"]
+    budget = cfg["cycle_max_items"] if budget is None else budget
+    metrics = {"items": 0, "attempts": 0, "read_errors": 0,
+               "settled_now": 0, "released_now": 0, "still_pending": 0,
+               "unknown_manual": len(_orders_by_status((UNKNOWN,))),
+               "skipped_deadline_or_cap": 0, "writes": 0}
+    orders, polls = [], {}
+    for order in _orders_by_status(
+            (SUBMITTED, PENDING_APPROVAL, AWAITING_TRANSACTION)):
+        if len(orders) >= budget or clock() > deadline:
+            metrics["skipped_deadline_or_cap"] += 1
+            continue
+        key, before = order["idempotency_key"], order["status"]
+        if before == SUBMITTED:
+            out, poll = poll_order(key, cfg=cfg, deadline=deadline,
+                                   sleep=sleep, clock=clock,
+                                   random_fn=random_fn)
+        else:
+            out, outcome = _sync_order_once(key)
+            poll = {"attempts": 1,
+                    "read_errors": int(outcome == "read_error"),
+                    "delays_seconds": [], "last_outcome": outcome,
+                    "stopped": "single_sync_approval_rail",
+                    "elapsed_seconds": 0.0,
+                    "status": (out or {}).get("status")}
+        orders.append(out); polls[key] = poll
+        metrics["items"] += 1
+        metrics["attempts"] += poll["attempts"]
+        metrics["read_errors"] += poll["read_errors"]
+        after = (out or {}).get("status")
+        if after == SETTLED and before != SETTLED:
+            metrics["settled_now"] += 1
+        elif after in _DEAD and before != after:
+            metrics["released_now"] += 1
+        elif after in (SUBMITTED, PENDING_APPROVAL, AWAITING_TRANSACTION):
+            metrics["still_pending"] += 1
+    return {"orders": orders, "polls": polls, "metrics": metrics}
+
+
+def reconciliation_counts() -> dict:
+    """Masked counts only; no provider call."""
+    mercury.init_mercury_db()
+    conn = db.get_conn()
+    try:
+        cur = conn.cursor()
+        cur.execute(db.q("SELECT status, COUNT(*), "
+                         "COALESCE(SUM(amount_cents),0) FROM movement_orders "
+                         "WHERE environment = ? GROUP BY status"),
+                    (mercury.mercury_env(),))
+        by = {r[0]: {"orders": r[1], "amount_cents": int(r[2])}
+              for r in cur.fetchall()}
+    finally:
+        conn.close()
+    n = lambda *names: sum(by.get(x, {}).get("orders", 0) for x in names)  # noqa: E731
+    return {"by_status": by,
+            "open": n(SUBMITTED, PENDING_APPROVAL, AWAITING_TRANSACTION),
+            "pending": n(SUBMITTED),
+            "pending_approval": n(PENDING_APPROVAL),
+            "awaiting_transaction": n(AWAITING_TRANSACTION),
+            "unknown_manual": n(UNKNOWN), "settled": n(SETTLED)}
 
 def source_capabilities() -> dict:
     """All enrolled accounts, all rails, one Injector source. No

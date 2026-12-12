@@ -540,15 +540,19 @@ async def mercury_audit():
 
 @app.post("/v1/mercury/reconciliation/sync", dependencies=[Depends(require_operator)])
 async def mercury_reconciliation_sync():
-    """Sync open Mercury jobs. Never creates a transfer."""
+    """One bounded reconciliation cycle: backoff READ polling of open
+    internal jobs and movement orders. Zero writes, safe with every
+    gate off; SETTLED only when Mercury says sent, UNKNOWN manual."""
     _mercury_guard()
     return mercury_worker.reconcile()
 
 
 @app.get("/v1/mercury/reconciliation", dependencies=[Depends(require_operator)])
 async def mercury_reconciliation():
+    """Open/pending/unknown/settled counts, poll bounds, last cycle.
+    No provider call, masked."""
     _mercury_guard()
-    return mercury.reconciliation_summary()
+    return mercury_worker.reconciliation_status()
 
 
 @app.post("/v1/mercury/transfers/{idempotency_key}/resolve-unknown",
