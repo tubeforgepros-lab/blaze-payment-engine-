@@ -367,13 +367,19 @@ polls the confirmed Mercury source account
 (`GET /account/{id}/transactions`, explicit `INJECTOR_LOOKBACK_DAYS`
 window, default 365, paginated) and credits the Blaze ledger only when
 real money actually arrives: positive amount, Mercury status `sent`,
-never Blaze's own transfer legs. `pending` is recorded, not credited.
-`mercury_injections.transaction_id` is the primary key and the row plus
-ledger entry commit atomically, so re-polling never double-credits. A
-later reversal/failure writes one compensating entry. Mercury balance
-vs injected-minus-spent drift is flagged, never auto-fixed (manual
-withdrawals, fees, separate return transactions and pre-lookback
-deposits surface there).
+never Blaze's own transfer legs (either direction). Sent NEGATIVE
+transactions Blaze never made are recorded the same way in
+`mercury_external_outflows` (migration 5, negative cents) and reduce
+injected net -- deposits alone would lie: $26 received and $26 spent
+before Blaze first looked is $0 spendable, and the live first run
+proved it ($26 credited, $0 at Mercury, -$26 drift). `pending` is
+recorded, not counted either way. `transaction_id` is the primary key
+in both tables and the row plus ledger entry commit atomically, so
+re-polling never double-counts; a same-ID sign flip is flagged, never
+applied twice. A later reversal/failure writes one compensating entry
+of the opposite sign. History is append-only. Mercury balance vs
+injected-net-minus-Blaze-spent drift is still flagged, never
+auto-fixed (pre-lookback money or unseen movements surface there).
 
 Production only; sandbox dummy money is refused and the sandbox worker
 is untouched. `INJECTOR_ENABLED` defaults true because it only reads;

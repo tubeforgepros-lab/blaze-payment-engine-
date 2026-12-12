@@ -550,7 +550,8 @@ async def mercury_resolve_unknown(idempotency_key: str, payload: UnknownResolveR
 
 @app.post("/v1/mercury/injector/run-once", dependencies=[Depends(require_operator)])
 async def mercury_injector_run_once():
-    """One read-only Injector cycle: credit real deposits, move nothing."""
+    """One read-only Injector cycle: credit deposits, record external
+    outflows, move nothing."""
     _mercury_guard()
     try:
         return injector.run_once()
@@ -567,4 +568,5 @@ async def mercury_injections():
     return {"injector_enabled": injector.injector_enabled(),
             "transfers_enabled": mercury.transfers_enabled(),
             "injections": injector.list_injections(),
+            "external_outflows": injector.list_external_outflows(),
             **injector.reconciliation()}

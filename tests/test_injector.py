@@ -79,7 +79,7 @@ def test_production_only_unconfigured_and_disabled(client, feed, monkeypatch):
 def test_pending_not_credited_sent_credited_once(client, feed, monkeypatch):
     prod(monkeypatch); confirm(client)
     feed.txns = [dep("deposit-aaaa-0001", 2.00, "pending"),
-                 dep("withdrawal-0002", -5.00),          # not a deposit
+                 dep("zero-0002", 0.00),                  # no money moved
                  dep("dead-0003", 9.00, "failed")]       # dead on arrival
     out = injector.run_once()
     assert out["injected_net_cents"] == 0 and entries() == []
@@ -102,7 +102,7 @@ def test_reversal_compensating_entry_and_drift(client, feed, monkeypatch):
     prod(monkeypatch); confirm(client)
     feed.txns = [dep("deposit-bbbb-0001", 10.00)]; feed.fake.balance = 10.00
     assert injector.run_once()["drift"] is False
-    feed.fake.balance = 7.00  # manual withdrawal Blaze never made
+    feed.fake.balance = 7.00  # unseen drop (no txn in feed)
     out = injector.run_once()
     assert out["drift"] is True and out["drift_cents"] == -300
     assert out["injected_net_cents"] == 1000  # flagged, never auto-fixed
@@ -134,7 +134,7 @@ def test_spend_needs_both_balances_and_own_legs_excluded(client, feed, monkeypat
     feed.txns += [{"id": "credit-1", "amount": 1.00, "status": "sent"},
                   {"id": "debit-1", "amount": -1.00, "status": "sent"}]
     out = injector.run_once()
-    assert out["outcomes"]["skipped_own_transfer_leg"] == 1
+    assert out["outcomes"]["skipped_own_transfer_leg"] == 2  # debit too
     assert out["injected_net_cents"] == 50_000 and out["spent_cents"] == 100
 
 def test_injector_failure_claims_nothing(client, feed, monkeypatch):
@@ -170,3 +170,84 @@ def test_sandbox_worker_untouched(client, feed, monkeypatch):
                 json={"idempotency_key": "mercury-test-1", "amount_cents": 100})
     out = mercury_worker.run_once()  # dummy money: no injection required
     assert out["processed"]["status"] == "SUBMITTED" and feed.reads == []
+
+def test_live_drift_old_26_in_26_out_is_zero(client, feed, monkeypatch):
+    prod(monkeypatch); confirm(client)
+    # Live first run, replayed: old sent deposits credited, $0 at Mercury.
+    feed.txns = [dep("old-deposit-0001", 20.00), dep("old-deposit-0002", 6.00)]
+    feed.fake.balance = 0.0
+    out = injector.run_once()
+    assert out["injected_net_cents"] == 2600 and out["drift_cents"] == -2600
+    # The 9 sent non-Blaze outflows the old code skipped, totalling $26.
+    feed.txns += [dep(f"old-outflow-{i:04d}", -a) for i, a in enumerate(
+        (5, 4, 3, 3, 2, 2, 2, 2.50, 2.50), 1)]
+    out = injector.run_once()
+    assert out["outcomes"]["outflow_recorded"] == 9
+    assert out["injected_deposits_cents"] == 2600  # history preserved
+    assert out["external_outflows_cents"] == -2600
+    assert out["injected_net_cents"] == 0
+    assert out["expected_source_balance_cents"] == 0 and out["drift"] is False
+    n = len(entries())
+    for _ in range(3):  # replay: never double-count either direction
+        out = injector.run_once()
+        assert out["injected_net_cents"] == 0 and out["drift"] is False
+    assert len(entries()) == n == 11  # 2 credits + 9 outflows, no deletes
+    assert sum(e[0] for e in entries()) == 0
+    r = client.get("/v1/mercury/injections", headers=KEY)
+    assert len(r.json()["external_outflows"]) == 9
+    assert "old-outflow-0001" not in r.text  # masked
+
+def test_outflow_pending_reversal_and_guards(client, feed, monkeypatch):
+    prod(monkeypatch); confirm(client)
+    feed.txns = [dep("deposit-eeee-0001", 10.00),
+                 dep("outflow-eeee-0002", -4.00, "pending"),
+                 dep("outflow-dead-0003", -3.00, "failed")]  # dead on arrival
+    feed.fake.balance = 10.00
+    out = injector.run_once()
+    assert out["injected_net_cents"] == 1000  # pending outflow not counted
+    assert out["outcomes"]["pending_outflow"] == 1
+    feed.txns[1] = dep("outflow-eeee-0002", -4.25)  # sent, final amount
+    feed.fake.balance = 5.75
+    out = injector.run_once()
+    assert out["injected_net_cents"] == 575 and out["drift"] is False
+    feed.txns[1] = dep("outflow-eeee-0002", -4.25, "reversed")
+    feed.fake.balance = 10.00
+    out = injector.run_once()  # money came back: compensating +425
+    assert out["injected_net_cents"] == 1000 and out["drift"] is False
+    assert [e[0] for e in entries()] == [1000, -425, 425]
+    injector.run_once(); assert len(entries()) == 3  # reversal once
+    # Same ID flipping sign is flagged, never applied in both tables.
+    feed.txns = [dep("deposit-eeee-0001", -10.00)]
+    out = injector.run_once()
+    assert out["outcomes"]["direction_mismatch"] == 1
+    assert out["injected_net_cents"] == 1000 and len(entries()) == 3
+
+def test_outflows_block_spending(client, feed, monkeypatch):
+    prod(monkeypatch); confirm(client)
+    feed.txns = [dep("deposit-ffff-0001", 26.00), dep("outflow-ffff-0002", -26.00)]
+    feed.fake.balance = 500.00  # isolate the ledger rule from the balance rule
+    monkeypatch.setenv("MERCURY_TRANSFERS_ENABLED", "true")
+    assert client.post("/v1/mercury/transfers", headers=KEY,
+                       json={"idempotency_key": "mercury-prod-1",
+                             "amount_cents": 100}).status_code == 200
+    out = mercury_worker.run_once()
+    assert out["processed"]["status"] == "FAILED"
+    assert "injected" in out["processed"]["failure_reason"]
+    assert feed.fake.calls == []  # $26 in, $26 out: nothing to spend
+
+def test_late_learned_own_leg_corrected_not_double_counted(client, feed, monkeypatch):
+    prod(monkeypatch); confirm(client)
+    feed.txns = [dep("deposit-gggg-0001", 10.00), dep("debit-gggg-0002", -1.00)]
+    feed.fake.balance = 9.00
+    assert injector.run_once()["injected_net_cents"] == 900  # leg ID unknown yet
+    conn = db.get_conn(); cur = conn.cursor()  # UNKNOWN resolved: it was Blaze
+    cur.execute("INSERT INTO mercury_transfer_jobs (idempotency_key, request_hash,"
+                " amount_cents, currency, status, debit_transaction_id,"
+                " created_at, updated_at) VALUES ('k1','h',100,'USD','SETTLED',"
+                "'debit-gggg-0002','2026-12-11','2026-12-11')")
+    conn.commit(); conn.close()
+    out = injector.run_once()
+    assert out["outcomes"]["own_leg_corrected"] == 1
+    assert out["injected_net_cents"] == 1000 and out["spent_cents"] == 100
+    assert out["drift"] is False  # counted once, as a job
+    injector.run_once(); assert len(entries()) == 3  # correction once, no delete

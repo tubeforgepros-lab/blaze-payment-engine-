@@ -365,6 +365,23 @@ def init_mercury_db() -> None:
                    first_seen_at TEXT NOT NULL,
                    updated_at TEXT NOT NULL,
                    credited_at TEXT)"""],
+            # External outflows (injector.py): sent negative transactions
+            # Blaze never made. Separate table because injections are
+            # CHECK (amount_cents > 0); existing rows/history untouched.
+            # Amount keeps Mercury's sign, so injected net is a plain sum.
+            5: ["""CREATE TABLE IF NOT EXISTS mercury_external_outflows (
+                   transaction_id TEXT PRIMARY KEY,
+                   environment TEXT NOT NULL,
+                   source_account_id TEXT NOT NULL,
+                   amount_cents BIGINT NOT NULL CHECK (amount_cents < 0),
+                   status TEXT NOT NULL,
+                   mercury_status TEXT NOT NULL,
+                   kind TEXT,
+                   provider_created_at TEXT,
+                   provider_posted_at TEXT,
+                   first_seen_at TEXT NOT NULL,
+                   updated_at TEXT NOT NULL,
+                   recorded_at TEXT)"""],
         }
         for version in sorted(migrations):
             if version not in applied:
