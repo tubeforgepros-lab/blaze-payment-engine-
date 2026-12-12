@@ -2,8 +2,8 @@
 
 One named funding source exists in production: ``mercury_injector_pool``
 (injector.SOURCE). Stripe, a direct Mercury deposit and a Mercury AR
-invoice are only ways money can ARRIVE in the confirmed Mercury source
-account; none of them is a balance Blaze can spend, none credits the
+invoice are only ways money can ARRIVE in an enrolled Mercury account
+(the confirmed pair by default, others by operator enrollment); none of them is a balance Blaze can spend, none credits the
 ledger, and there is no fake/seed/manual source. Money becomes Blaze
 money at exactly one moment: the Injector sees a real settled
 (``sent``) Mercury deposit and credits it once.
@@ -53,11 +53,7 @@ def _totals() -> tuple[int, int]:
     conn = db.get_conn()
     try:
         cur = conn.cursor()
-        cur.execute(db.q(
-            "SELECT COALESCE(SUM(amount_cents),0) FROM mercury_injections "
-            "WHERE environment = ? AND status = 'CREDITED'"),
-            (mercury.mercury_env(),))
-        credited = int(cur.fetchone()[0])
+        credited = injector.injected_deposits_cents()  # enrolled only
         cur.execute(db.q(
             "SELECT COALESCE(SUM(i.amount_cents),0) FROM stripe_payouts p "
             "JOIN mercury_injections i "
@@ -85,10 +81,11 @@ def registry() -> dict:
                        "No seed, manual, pending, invoice, Checkout, "
                        "webhook or payout credit exists.",
         "spend_rule": "Internal transfers and every movement rail draw "
-                      "only on this pool (available_for_job / "
-                      "available_for_movement), on top of the real "
-                      "Mercury balance; un-injected balance is not "
-                      "spendable.",
+                      "only on this pool, PER ACCOUNT "
+                      "(available_for_job / available_for_movement), on "
+                      "top of the real Mercury balance; a balance in "
+                      "account B never funds a rail from account A, and "
+                      "un-injected balance is not spendable.",
         "environment": mercury.mercury_env(),
         "injector_enabled": injector.injector_enabled(),
         "configured": configured,

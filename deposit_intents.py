@@ -123,7 +123,9 @@ def _sweep_own_txn() -> None:
 
 def create_intent(key: str, amount_cents: int,
                   provider: str = "mercury_detection",
-                  ttl_days_override: int | None = None) -> tuple[dict, bool]:
+                  ttl_days_override: int | None = None,
+                  destination_account_ref: str | None = None
+                  ) -> tuple[dict, bool]:
     """Record one deposit order. Credits nothing, moves nothing."""
     _require_production()
     amount_cents = int(amount_cents)
@@ -149,9 +151,15 @@ def create_intent(key: str, amount_cents: int,
         raise mercury.MercuryConfigError(
             "No confirmed Mercury source account yet; a deposit order "
             "needs a destination.")
+    # Enrolled destination only (default primary), so a deposit into
+    # account B can never settle an order that named account A.
+    destination = mercury.resolve_enrolled(destination_account_ref)
+    request = {"amount_cents": amount_cents, "currency": db.CURRENCY,
+               "provider": provider}
+    if destination_account_ref:
+        request["destination_account_ref"] = destination_account_ref
     request_hash = hashlib.sha256(json.dumps(
-        {"amount_cents": amount_cents, "currency": db.CURRENCY,
-         "provider": provider}, sort_keys=True).encode()).hexdigest()
+        request, sort_keys=True).encode()).hexdigest()
     mercury.init_mercury_db()
     conn = db.get_conn()
     try:
@@ -182,13 +190,14 @@ def create_intent(key: str, amount_cents: int,
                 "today (UTC).")
         now = datetime.now(timezone.utc)
         cur.execute(db.q(
-            f"INSERT INTO deposit_intents ({_COLS}) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, NULL)"),
+            f"INSERT INTO deposit_intents ({_COLS}, destination_account_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, NULL, ?)"),
             (key, request_hash, mercury.mercury_env(), amount_cents,
              db.CURRENCY, CREATED, provider,
-             mercury.mask(config["source_account_id"]),
+             mercury.mask(destination["account_id"]),
              (now + timedelta(days=ttl_days_override or ttl_days())).isoformat(),
-             now.isoformat(), now.isoformat()))
+             now.isoformat(), now.isoformat(),
+             destination["account_id"]))
         row = _fetch(cur, key)
         conn.commit()
         return _public(row), True
@@ -260,7 +269,7 @@ def cancel_intent(key: str) -> dict | None:
 
 
 def settle_for_deposit(cur, transaction_id: str, amount_cents: int,
-                       now: str) -> bool:
+                       now: str, *, account_id: str | None = None) -> bool:
     """Settle the oldest open exact-amount intent, in the caller's
     credit transaction. Returns False for an unmatched real deposit."""
     lock = " FOR UPDATE SKIP LOCKED" if db.database_url() else ""
@@ -268,8 +277,11 @@ def settle_for_deposit(cur, transaction_id: str, amount_cents: int,
         "SELECT idempotency_key FROM deposit_intents "
         "WHERE environment = ? AND provider = 'mercury_detection' "
         "AND status IN (?, ?) AND amount_cents = ? AND expires_at > ? "
+        "AND (? IS NULL OR destination_account_id = ? OR "
+        "destination_account_id IS NULL) "
         f"ORDER BY created_at, idempotency_key LIMIT 1{lock}"),
-        (mercury.mercury_env(), *OPEN, int(amount_cents), now))
+        (mercury.mercury_env(), *OPEN, int(amount_cents), now,
+         account_id, account_id))
     row = cur.fetchone()
     if row is None:
         return False

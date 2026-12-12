@@ -688,6 +688,7 @@ def reconcile() -> dict:
     stay labelled unmatched (money already credited regardless).
     """
     mercury.init_mercury_db()
+    enrolled = [r["account_id"] for r in mercury.enrolled_accounts()]
     conn = db.get_conn()
     matched, ambiguous, attributed = 0, 0, 0
     try:
@@ -700,11 +701,19 @@ def reconcile() -> dict:
             "('pending','in_transit','paid') AND "
             "provider_created_at IS NOT NULL"))
         payouts = cur.fetchall()
-        cur.execute(
+        # Enrolled accounts only, and never a manual internal leg: a
+        # Stripe payout is new money into an enrolled account (which
+        # one is the Stripe Dashboard's bank, so any enrolled account
+        # may match), credited by the Injector before this ever runs.
+        ph = ",".join("?" for _ in enrolled) or "''"
+        cur.execute(db.q(
             "SELECT transaction_id, amount_cents, credited_at FROM "
             "mercury_injections WHERE status = 'CREDITED' AND "
+            f"source_account_id IN ({ph}) AND "
+            "COALESCE(kind, '') != 'internalTransfer' AND "
             "transaction_id NOT IN (SELECT mercury_transaction_id FROM "
-            "stripe_payouts WHERE mercury_transaction_id IS NOT NULL)")
+            "stripe_payouts WHERE mercury_transaction_id IS NOT NULL)"),
+            tuple(enrolled))
         injections = cur.fetchall()
 
         def fits(p, i):

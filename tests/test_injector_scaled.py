@@ -188,7 +188,9 @@ def test_streaming_pagination_config_and_truncation(client, feed, monkeypatch):
     monkeypatch.setenv("INJECTOR_PAGE_SIZE", "2")
     monkeypatch.setenv("INJECTOR_MAX_PAGES", "2")
     out = injector.run_once()
-    assert (out["transactions_seen"], out["pages_read"], out["truncated"]) == (4, 2, True)
+    # 2 capped pages on the primary + 1 empty page on the enrolled
+    # destination: every enrolled account is polled each cycle.
+    assert (out["transactions_seen"], out["pages_read"], out["truncated"]) == (4, 3, True)
     monkeypatch.setenv("INJECTOR_MAX_PAGES", "10")
     out = injector.run_once()
     assert out["transactions_seen"] == 5 and out["truncated"] is False

@@ -24,10 +24,15 @@ class Feed:
     """Mutable mock Mercury: accounts plus a transaction list."""
     def __init__(self, balance=0.0):
         self.fake = FakeMercury(balance=balance)
-        self.txns, self.reads = [], []
+        # Production pair, both enrolled and polled: an unexplained
+        # $10 in the destination would (correctly) read as drift.
+        self.fake.dst_balance = 0.0
+        self.txns, self.reads, self.by_account = [], [], {}
     def transactions(self, account_id, *, start, end, limit, offset):
         self.reads.append((account_id, start, end, limit, offset))
-        return self.txns[offset:offset + limit]
+        rows = self.by_account.get(
+            account_id, self.txns if account_id == SRC else [])
+        return rows[offset:offset + limit]
 
 @pytest.fixture
 def feed(monkeypatch):

@@ -2,10 +2,16 @@
 
 The honest limit first: no code creates dollars. This module does not
 mint, seed or invent a balance (the original fake $100,000 seed stays
-deleted). It watches the confirmed Mercury source account behind the
-scenes and, when real money actually arrives there -- an ACH push, a
-wire, an instant payment, a check, customer revenue -- injects exactly
-that amount into the Blaze ledger, once.
+deleted). It watches EVERY operator-enrolled Mercury account behind
+the scenes (the confirmed pair by default; any other active account
+only by explicit confirm=true enrollment, gates off) and, when real
+money actually arrives in one -- an ACH push, a wire, an instant
+payment, a check, customer revenue -- injects exactly that amount
+into that account's Blaze pool, once. Pools are per account and
+spending is per account: a balance in B never funds a rail from A.
+A settled Blaze internal transfer moves held between enrolled pools
+with one Injector destination credit (consolidated unchanged); manual
+internal legs net to zero once both are sent (see _cycle).
 
 One cycle (production only, transfers may stay off the whole time):
 1. GET /account/{source}/transactions over an explicit lookback window
@@ -256,6 +262,13 @@ def _apply(txn: dict, source_id: str) -> tuple[str, bool]:
                          "WHERE transaction_id = ?"), (txn_id,))
         row = cur.fetchone()
         outcome, settled = "unchanged", False
+        if row is not None and row[2] != source_id:
+            # One Mercury transaction ID, two accounts: never move a
+            # credit between pools on a guess. Drift flags it.
+            conn.commit()
+            logger.warning("Injector: transaction %s seen on another "
+                           "account", mercury.mask(txn_id))
+            return "account_mismatch", False
         if row is None:
             if status not in ("pending", "sent"):
                 conn.commit()
@@ -270,9 +283,12 @@ def _apply(txn: dict, source_id: str) -> tuple[str, bool]:
                  now, now, now if applied else None))
             if applied:
                 _ledger(cur, amount, d["kind"], f"{d['ref']}:{txn_id}", now)
-                if amount > 0:  # same txn: order settles iff credit does
+                if amount > 0 and txn.get("kind") != "internalTransfer":
+                    # Same txn: order settles iff credit does, only on
+                    # the account the order named. A manual internal
+                    # credit is not new money and settles no order.
                     settled = deposit_intents.settle_for_deposit(
-                        cur, txn_id, amount, now)
+                        cur, txn_id, amount, now, account_id=source_id)
             outcome = d["outcome"] if applied else d["pending"]
         else:
             stored_amount, stored_status = int(row[3]), row[4]
@@ -288,9 +304,9 @@ def _apply(txn: dict, source_id: str) -> tuple[str, bool]:
                 if cur.rowcount == 1:
                     _ledger(cur, amount, d["kind"],
                             f"{d['ref']}:{txn_id}", now)
-                    if amount > 0:
+                    if amount > 0 and txn.get("kind") != "internalTransfer":
                         settled = deposit_intents.settle_for_deposit(
-                            cur, txn_id, amount, now)
+                            cur, txn_id, amount, now, account_id=source_id)
                     outcome = d["outcome"]
             elif stored_status == PENDING and status == "pending":
                 cur.execute(db.q(
@@ -372,35 +388,185 @@ def _exclude_own_leg(txn_id: str) -> str:
         conn.close()
 
 
-def _sum(table: str, status: str) -> int:
+def _enrolled() -> list[dict]:
+    return mercury.enrolled_accounts()
+
+
+def _primary_id() -> str | None:
+    config = mercury.configured_accounts()
+    return config["source_account_id"] if config else None
+
+
+def _sum(table: str, status: str, account_id: str | None = None) -> int:
+    """Enrolled accounts only (one, if named). A disenrolled account
+    was provably empty when removed; its history is preserved but is
+    not spendable and not counted here."""
     mercury.init_mercury_db()
+    ids = [account_id] if account_id else [r["account_id"]
+                                           for r in _enrolled()]
+    if not ids:
+        return 0
     conn = db.get_conn()
     try:
         cur = conn.cursor()
+        ph = ",".join("?" for _ in ids)
         cur.execute(db.q(f"SELECT COALESCE(SUM(amount_cents),0) FROM {table} "
-                         "WHERE environment = ? AND status = ?"),
-                    (mercury.mercury_env(), status))
+                         f"WHERE environment = ? AND status = ? AND "
+                         f"source_account_id IN ({ph})"),
+                    (mercury.mercury_env(), status, *ids))
         return int(cur.fetchone()[0])
     finally:
         conn.close()
 
 
-def injected_deposits_cents() -> int:
+def injected_deposits_cents(account_id: str | None = None) -> int:
     """Credited deposits only; pending/reversed money is not spendable."""
-    return _sum("mercury_injections", CREDITED)
+    return _sum("mercury_injections", CREDITED, account_id)
 
 
-def external_outflows_cents() -> int:
+def external_outflows_cents(account_id: str | None = None) -> int:
     """Recorded non-Blaze outflows, as NEGATIVE cents (0 if none)."""
-    return _sum("mercury_external_outflows", RECORDED)
+    return _sum("mercury_external_outflows", RECORDED, account_id)
 
 
-def injected_net_cents() -> int:
+def injected_net_cents(account_id: str | None = None) -> int:
     """Truthful spendable base: deposits that arrived, minus money that
     left outside Blaze. $26 in and $26 out is 0, however old it is.
     Can be negative if outflows are seen without their (pre-lookback)
-    deposits; that blocks spending and surfaces as drift, by design."""
-    return injected_deposits_cents() + external_outflows_cents()
+    deposits; that blocks spending and surfaces as drift, by design.
+    External money only: a settled Blaze internal credit is reported
+    separately (internal_credits_cents), never as a new deposit."""
+    return (injected_deposits_cents(account_id)
+            + external_outflows_cents(account_id))
+
+
+def _internal_in(account_id: str | None = None) -> int:
+    mercury.init_mercury_db()
+    ids = [account_id] if account_id else [r["account_id"]
+                                           for r in _enrolled()]
+    if not ids:
+        return 0
+    conn = db.get_conn()
+    try:
+        cur = conn.cursor()
+        ph = ",".join("?" for _ in ids)
+        cur.execute(db.q(
+            "SELECT COALESCE(SUM(amount_cents),0) FROM "
+            "injector_internal_credits WHERE environment = ? AND "
+            f"status = 'CREDITED' AND destination_account_id IN ({ph})"),
+            (mercury.mercury_env(), *ids))
+        return int(cur.fetchone()[0])
+    finally:
+        conn.close()
+
+
+def settle_internal_transfers() -> dict:
+    """Injector-authored destination credits for Blaze internal moves.
+
+    The one positive ledger entry that is not a Mercury deposit, and
+    it creates no money: a SETTLED internal transfer (job with a
+    credit leg, or internal-approval movement with a matched
+    transaction) between ENROLLED accounts already has its source hold
+    SPENT, so crediting the destination pool once (key is the primary
+    key) moves held source -> destination and consolidated held is
+    unchanged. SUBMITTED/UNKNOWN/AWAITING money is in transit -- spent
+    at the source, credited nowhere -- until Mercury evidence settles
+    it. A later reversal releases the hold (worker/movements) and this
+    writes one compensating negative entry, never a delete. A settled
+    transfer to an UNENROLLED account gets no credit: that money left
+    the Injector's accounts, exactly like an external spend. Legacy
+    jobs without a credit leg are not guessed at; they stay in transit
+    / drift for a human. No provider call; safe to run any time.
+    """
+    if mercury.mercury_env() != "production":
+        return {"credited": 0, "reversed": 0}
+    mercury.init_mercury_db()
+    enrolled = {r["account_id"] for r in _enrolled()}
+    if not enrolled:
+        return {"credited": 0, "reversed": 0}
+    now, conn = db._now(), db.get_conn()
+    credited = reversed_ = 0
+    try:
+        cur = conn.cursor()
+        db._begin(conn)
+        if db.database_url():
+            cur.execute("SELECT pg_advisory_xact_lock(727275)")
+        cur.execute(
+            "SELECT idempotency_key, source_account_id, "
+            "destination_account_id, amount_cents FROM "
+            "mercury_transfer_jobs WHERE status = 'SETTLED' AND "
+            "credit_transaction_id IS NOT NULL UNION ALL SELECT "
+            "idempotency_key, source_account_id, destination_account_id, "
+            "amount_cents FROM movement_orders WHERE status = 'SETTLED' "
+            "AND rail = 'internal_transfer_approval' AND "
+            "provider_transaction_id IS NOT NULL")
+        for key, src, dst, amount in cur.fetchall():
+            if src not in enrolled or dst not in enrolled or src == dst:
+                continue
+            cur.execute(db.q(
+                "INSERT INTO injector_internal_credits (idempotency_key, "
+                "environment, source_account_id, destination_account_id, "
+                "amount_cents, status, created_at, updated_at) VALUES "
+                "(?, 'production', ?, ?, ?, 'CREDITED', ?, ?) "
+                "ON CONFLICT (idempotency_key) DO NOTHING"),
+                (key, src, dst, int(amount), now, now))
+            if cur.rowcount == 1:
+                _ledger(cur, int(amount), "MERCURY_INTERNAL_CREDIT",
+                        f"internal-credit:{key}", now)
+                credited += 1
+        cur.execute(
+            "SELECT c.idempotency_key, c.amount_cents FROM "
+            "injector_internal_credits c WHERE c.status = 'CREDITED' AND "
+            "(EXISTS (SELECT 1 FROM mercury_transfer_jobs j WHERE "
+            " j.idempotency_key = c.idempotency_key AND j.status IN "
+            " ('FAILED','REVERSED')) OR EXISTS (SELECT 1 FROM "
+            " movement_orders m WHERE m.idempotency_key = "
+            " c.idempotency_key AND m.status IN ('FAILED','REVERSED',"
+            "'CANCELLED','REJECTED')))")
+        for key, amount in cur.fetchall():
+            cur.execute(db.q(
+                "UPDATE injector_internal_credits SET status = 'REVERSED', "
+                "updated_at = ? WHERE idempotency_key = ? AND "
+                "status = 'CREDITED'"), (now, key))
+            if cur.rowcount == 1:
+                _ledger(cur, -int(amount),
+                        "MERCURY_INTERNAL_CREDIT_REVERSAL",
+                        f"internal-credit-reversal:{key}", now)
+                reversed_ += 1
+        conn.commit()
+        return {"credited": credited, "reversed": reversed_}
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        conn.close()
+
+
+def _in_transit_cents() -> int:
+    """Internal money spent at an enrolled source, credited nowhere
+    yet (pending/unknown/awaiting, or settled without usable credit
+    evidence). Visible, never spendable, never in held."""
+    mercury.init_mercury_db()
+    conn = db.get_conn()
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT COALESCE(SUM(amount_cents),0) FROM ("
+            "SELECT amount_cents, idempotency_key FROM "
+            " mercury_transfer_jobs WHERE status IN "
+            " ('SUBMITTED','SETTLED','UNKNOWN') UNION ALL "
+            "SELECT amount_cents, idempotency_key FROM movement_orders "
+            " WHERE rail = 'internal_transfer_approval' AND status IN "
+            " ('AWAITING_TRANSACTION','SUBMITTED','SETTLED','UNKNOWN')) t "
+            "WHERE t.idempotency_key NOT IN (SELECT idempotency_key FROM "
+            " injector_internal_credits WHERE status = 'CREDITED')")
+        return int(cur.fetchone()[0])
+    finally:
+        conn.close()
+
 
 def _jobs() -> list[dict]:
     mercury.init_mercury_db()
@@ -408,15 +574,21 @@ def _jobs() -> list[dict]:
     try:
         cur = conn.cursor()
         cur.execute("SELECT idempotency_key, amount_cents, status, "
-                    "created_at FROM mercury_transfer_jobs")
+                    "created_at, source_account_id, destination_account_id "
+                    "FROM mercury_transfer_jobs")
         return [{"idempotency_key": r[0], "amount_cents": int(r[1]),
-                 "status": r[2], "created_at": r[3]} for r in cur.fetchall()]
+                 "status": r[2], "created_at": r[3],
+                 "source_account_id": r[4], "destination_account_id": r[5]}
+                for r in cur.fetchall()]
     finally:
         conn.close()
 
 
-def _hold_cents(statuses, *, movements_only=False, exclude_key=None) -> int:
-    """Shared-pool holds (mercury_holds). movements_only joins
+def _hold_cents(statuses, *, movements_only=False, exclude_key=None,
+                account_id=None) -> int:
+    """Pool holds (mercury_holds), one account if named. A NULL source
+    is a pre-registry row and belongs to the confirmed primary -- the
+    only account that existed then. movements_only joins
     movement_orders; keys are one namespace, so a hold is never both."""
     mercury.init_mercury_db()
     conn = db.get_conn()
@@ -428,6 +600,9 @@ def _hold_cents(statuses, *, movements_only=False, exclude_key=None) -> int:
                   "h.idempotency_key " if movements_only else "")
                + f"WHERE h.environment = ? AND h.status IN ({ph})")
         args = [mercury.mercury_env(), *statuses]
+        if account_id is not None:
+            sql += " AND COALESCE(h.source_account_id, ?) = ?"
+            args += [_primary_id(), account_id]
         if exclude_key is not None:
             sql += " AND h.idempotency_key != ?"; args.append(exclude_key)
         cur.execute(db.q(sql), tuple(args))
@@ -436,29 +611,61 @@ def _hold_cents(statuses, *, movements_only=False, exclude_key=None) -> int:
         conn.close()
 
 
+def _account_base(account_id: str) -> int:
+    """External injected net + settled internal credits in, one account."""
+    return injected_net_cents(account_id) + _internal_in(account_id)
+
+
+def _is_enrolled(account_id: str | None) -> bool:
+    return account_id in {r["account_id"] for r in _enrolled()}
+
+
 def available_for_movement(key: str) -> int:
-    """Injected cents this movement may spend: injected net minus EVERY
-    other ACTIVE/SPENT hold in the shared pool, internal transfer jobs
-    (QUEUED included -- conservatively, whatever their age) and other
-    movements alike. The movement's own hold is not subtracted."""
-    return injected_net_cents() - _hold_cents(
-        (mercury.HOLD_ACTIVE, mercury.HOLD_SPENT), exclude_key=key)
+    """Injected cents this movement may spend FROM ITS OWN ACCOUNT:
+    that account's base minus every other ACTIVE/SPENT hold on that
+    account (internal jobs, QUEUED included, and other movements).
+    A balance in account B never funds a movement from account A, and
+    an unenrolled source has nothing spendable at all."""
+    mercury.init_mercury_db()
+    conn = db.get_conn()
+    try:
+        cur = conn.cursor()
+        cur.execute(db.q("SELECT source_account_id FROM movement_orders "
+                         "WHERE idempotency_key = ?"), (key,))
+        row = cur.fetchone()
+    finally:
+        conn.close()
+    account_id = (row[0] if row else None) or _primary_id()
+    if not _is_enrolled(account_id):
+        return 0
+    return _account_base(account_id) - _hold_cents(
+        (mercury.HOLD_ACTIVE, mercury.HOLD_SPENT), exclude_key=key,
+        account_id=account_id)
 
 
 def available_for_job(job: dict) -> int:
-    """Injected cents this job may spend.
+    """Injected cents this job may spend FROM ITS OWN ACCOUNT.
 
-    Other active jobs reserve first, and so do QUEUED jobs created
-    earlier (oldest first, so one big queue cannot deadlock the head).
-    FAILED/REVERSED jobs reserve nothing. The job's own QUEUED ledger
-    debit is deliberately not subtracted again here. Movement holds
-    (ACTIVE/SPENT, amount+fee) always reserve too, so an approved ACH
-    and an internal transfer can never spend the same injected dollar
-    in either direction (available_for_movement is the mirror).
+    Other active jobs on that account reserve first, and so do QUEUED
+    jobs on it created earlier (oldest first, so one big queue cannot
+    deadlock the head); jobs on other accounts reserve nothing here,
+    and their balances fund nothing here. FAILED/REVERSED jobs reserve
+    nothing. Movement holds on the same account always reserve too, so
+    an approved ACH and an internal transfer can never spend the same
+    injected dollar in either direction (available_for_movement is the
+    mirror).
     """
+    rows = _jobs()
+    mine = next((j for j in rows
+                 if j["idempotency_key"] == job["idempotency_key"]), None)
+    account_id = ((mine or {}).get("source_account_id") or _primary_id())
+    if not _is_enrolled(account_id):
+        return 0
     reserved = 0
-    for other in _jobs():
+    for other in rows:
         if other["idempotency_key"] == job["idempotency_key"]:
+            continue
+        if (other["source_account_id"] or _primary_id()) != account_id:
             continue
         if other["status"] in _ACTIVE or (
                 other["status"] == mercury.QUEUED
@@ -466,37 +673,78 @@ def available_for_job(job: dict) -> int:
                 < (job["created_at"], job["idempotency_key"])):
             reserved += other["amount_cents"]
     reserved += _hold_cents((mercury.HOLD_ACTIVE, mercury.HOLD_SPENT),
-                            movements_only=True)
-    return injected_net_cents() - reserved
+                            movements_only=True, account_id=account_id)
+    return _account_base(account_id) - reserved
 
 
-def reconciliation(mercury_available_cents: int | None = None) -> dict:
-    """Deposits + outflows - Blaze spent vs Mercury. Remaining drift
-    is a flag for a human, never an auto-fix."""
-    deposits, outflows = injected_deposits_cents(), external_outflows_cents()
-    injected = deposits + outflows
-    # Transfer jobs as before (semantics/tests unchanged) PLUS spent
-    # movement holds (SUBMITTED/SETTLED/UNKNOWN/AWAITING_TRANSACTION,
-    # amount+fee). UNKNOWN counts spent until proven otherwise.
-    spent = (sum(j["amount_cents"] for j in _jobs() if j["status"] in _SPENT)
-             + _hold_cents((mercury.HOLD_SPENT,), movements_only=True))
-    expected = injected - spent
-    out = {"injected_net_cents": injected,
-           "injected_deposits_cents": deposits,
-           "external_outflows_cents": outflows, "spent_cents": spent,
-           "expected_source_balance_cents": expected,
+def _account_pool(row: dict) -> dict:
+    account_id = row["account_id"]
+    deposits = injected_deposits_cents(account_id)
+    outflows = external_outflows_cents(account_id)
+    internal = _internal_in(account_id)
+    reserved = _hold_cents((mercury.HOLD_ACTIVE,), account_id=account_id)
+    spent = _hold_cents((mercury.HOLD_SPENT,), account_id=account_id)
+    held = deposits + outflows + internal - spent
+    return {**mercury.public_enrolled(row),
+            "held_cents": held, "available_cents": held - reserved,
+            "reserved_cents": reserved, "spent_cents": spent,
+            "credited_deposits_cents": deposits,
+            "external_outflows_cents": outflows,
+            "injected_net_cents": deposits + outflows,
+            "internal_credits_cents": internal,
+            "pending_deposits_cents": _sum("mercury_injections", PENDING,
+                                           account_id),
+            "pending_outflows_cents": _sum("mercury_external_outflows",
+                                           PENDING, account_id)}
+
+
+def reconciliation(mercury_available_cents: int | None = None, *,
+                   balances: dict | None = None) -> dict:
+    """Per-account expected vs Mercury, plus consolidated. Remaining
+    drift is a flag for a human, never an auto-fix. ``balances`` maps
+    full account ID -> Mercury available cents (internal; output is
+    masked). A bare ``mercury_available_cents`` is the legacy single
+    figure, read as the consolidated Mercury total."""
+    pools = [_account_pool(r) for r in _enrolled()]
+    accounts = []
+    for row, pool in zip(_enrolled(), pools):
+        mercury_cents = (balances or {}).get(row["account_id"])
+        drift = (None if mercury_cents is None
+                 else mercury_cents - pool["held_cents"])
+        accounts.append({**pool,
+                         "expected_balance_cents": pool["held_cents"],
+                         "mercury_available_cents": mercury_cents,
+                         "drift_cents": drift,
+                         "drift": None if drift is None else drift != 0})
+    total = lambda k: sum(p[k] for p in pools)
+    expected = total("held_cents")
+    if mercury_available_cents is None and balances is not None and pools \
+            and all(a["mercury_available_cents"] is not None
+                    for a in accounts):
+        mercury_available_cents = sum(a["mercury_available_cents"]
+                                      for a in accounts)
+    out = {"injected_net_cents": total("injected_net_cents"),
+           "injected_deposits_cents": total("credited_deposits_cents"),
+           "external_outflows_cents": total("external_outflows_cents"),
+           "internal_credits_cents": total("internal_credits_cents"),
+           "internal_in_transit_cents": _in_transit_cents(),
+           "spent_cents": total("spent_cents"),
+           "expected_balance_cents": expected,
+           "expected_source_balance_cents": expected,  # legacy name
            "mercury_available_cents": mercury_available_cents,
-           "drift_cents": None, "drift": None}
+           "drift_cents": None, "drift": None, "accounts": accounts}
     if mercury_available_cents is not None:
         out["drift_cents"] = mercury_available_cents - expected
-        out["drift"] = out["drift_cents"] != 0
+        # Offsetting per-account drift must not read as clean.
+        out["drift"] = (out["drift_cents"] != 0 or any(
+            a["drift"] for a in accounts))
     return out
 
 
 def pool_balance() -> dict:
-    """The pool/vault view. Accounting, honestly labelled.
+    """The pool/vault view: per enrolled account, plus consolidated.
 
-    "Held" dollars sit in the owner's confirmed Mercury account; Blaze
+    "Held" dollars sit in the owner's enrolled Mercury accounts; Blaze
     is not a bank and holds no dollars itself. What Blaze owns is the
     authoritative ledger of them: every credited cent came from a real
     settled deposit this module saw, and there is NO holding limit --
@@ -507,36 +755,42 @@ def pool_balance() -> dict:
     money present, and holding other people's money would need a
     provider and compliance this code does not claim.
 
-    held = credited deposits + external outflows (negative) - spent
-    (SUBMITTED/SETTLED/UNKNOWN holds; UNKNOWN counts spent until proven
-    otherwise). available = held - reserved (QUEUED/SUBMITTING holds),
-    and can go negative if jobs were queued ahead of deposits -- shown,
-    not clamped. Pending deposits/outflows are visible, never spendable.
+    Per account: held = credited deposits + external outflows
+    (negative) + settled internal credits in - spent holds
+    (SUBMITTED/SETTLED/UNKNOWN; UNKNOWN counts spent until proven
+    otherwise). available = held - reserved, and can go negative if
+    jobs were queued ahead of deposits -- shown, not clamped. Pending
+    is visible, never spendable. Consolidated is the plain sum of the
+    enrolled accounts: a settled internal transfer moves held between
+    them and changes the consolidated figure by exactly nothing, while
+    internal money still in transit is in neither held nor available.
+    Availability is never pooled across accounts for spending -- see
+    available_for_job / available_for_movement.
     """
     if mercury.validate_environment() != "production":
         raise mercury.MercuryConfigError(
             "The pool is production only: sandbox balances are dummy money.")
-    deposits = injected_deposits_cents()
-    outflows = external_outflows_cents()
+    pools = [_account_pool(r) for r in _enrolled()]
+    total = lambda k: sum(p[k] for p in pools)
     totals = mercury.hold_totals()
-    cents = lambda status: totals.get(status, {}).get("amount_cents", 0)
-    reserved, spent = cents(mercury.HOLD_ACTIVE), cents(mercury.HOLD_SPENT)
-    held = deposits + outflows - spent
     return {"source": SOURCE, "sole_funding_source": True,
             "currency": db.CURRENCY, "environment": "production",
             "holding_limit_cents": None,
-            "held_cents": held,
-            "available_cents": held - reserved,
-            "reserved_cents": reserved,
-            "pending_deposits_cents": _sum("mercury_injections", PENDING),
-            "pending_outflows_cents": _sum("mercury_external_outflows",
-                                           PENDING),
+            "enrolled_accounts": len(pools), "accounts": pools,
+            "held_cents": total("held_cents"),
+            "available_cents": total("available_cents"),
+            "reserved_cents": total("reserved_cents"),
+            "pending_deposits_cents": total("pending_deposits_cents"),
+            "pending_outflows_cents": total("pending_outflows_cents"),
             "pending_spendable": False,
-            "spent_cents": spent,
-            "released_holds_cents": cents(mercury.HOLD_RELEASED),
-            "credited_deposits_cents": deposits,
-            "external_outflows_cents": outflows,
-            "injected_net_cents": deposits + outflows,
+            "spent_cents": total("spent_cents"),
+            "internal_credits_cents": total("internal_credits_cents"),
+            "internal_in_transit_cents": _in_transit_cents(),
+            "released_holds_cents": totals.get(
+                mercury.HOLD_RELEASED, {}).get("amount_cents", 0),
+            "credited_deposits_cents": total("credited_deposits_cents"),
+            "external_outflows_cents": total("external_outflows_cents"),
+            "injected_net_cents": total("injected_net_cents"),
             "holds_by_status": totals,
             # Separate knobs, shown together so nobody conflates them:
             "transfer_caps": {
@@ -626,7 +880,7 @@ def _acquire_cycle_lock() -> _CycleLock | None:
 
 
 def _record_cycle(status, started, t0, *, seen=0, settled=0, drift=None,
-                  outcomes=None, error=None) -> None:
+                  outcomes=None, error=None, accounts=None) -> None:
     """Metrics row: counts/timings/error class only, never secrets."""
     try:
         conn = db.get_conn()
@@ -635,12 +889,13 @@ def _record_cycle(status, started, t0, *, seen=0, settled=0, drift=None,
                 "INSERT INTO injector_cycles (cycle_id, environment, "
                 "status, started_at, finished_at, duration_ms, "
                 "transactions_seen, intents_settled, drift_cents, "
-                "outcomes, error_class) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"),
+                "outcomes, error_class, account_metrics) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"),
                 (str(uuid.uuid4()), mercury.mercury_env(), status, started,
                  db._now(), int((time.monotonic() - t0) * 1000), seen,
                  settled, drift, json.dumps(outcomes or {}, sort_keys=True),
-                 type(error).__name__ if error else None))
+                 type(error).__name__ if error else None,
+                 json.dumps(accounts or [], sort_keys=True)))
             conn.commit()
         finally:
             conn.close()
@@ -656,16 +911,18 @@ def recent_cycles(limit=10) -> list[dict]:
         cur.execute(db.q(
             "SELECT status, started_at, finished_at, duration_ms, "
             "transactions_seen, intents_settled, drift_cents, outcomes, "
-            "error_class FROM injector_cycles WHERE environment = ? "
+            "error_class, account_metrics FROM injector_cycles "
+            "WHERE environment = ? "
             "ORDER BY started_at DESC, cycle_id DESC LIMIT ?"),
             (mercury.mercury_env(), min(int(limit), 100)))
         keys = ("status", "started_at", "finished_at", "duration_ms",
                 "transactions_seen", "intents_settled", "drift_cents",
-                "outcomes", "error_class")
+                "outcomes", "error_class", "account_metrics")
         out = []
         for row in cur.fetchall():
             d = dict(zip(keys, row))
             d["outcomes"] = json.loads(d["outcomes"] or "{}")
+            d["account_metrics"] = json.loads(d["account_metrics"] or "[]")
             out.append(d)
         return out
     finally:
@@ -738,12 +995,33 @@ def run_once(provider=None) -> dict:
     _record_cycle("OK", started, t0, seen=summary["transactions_seen"],
                   settled=summary["intents_settled"],
                   drift=summary["drift_cents"],
-                  outcomes=summary["outcomes"])
+                  outcomes=summary["outcomes"],
+                  accounts=[{k: a.get(k) for k in
+                             ("account_ref", "transactions_seen",
+                              "pages_read", "truncated", "outcomes",
+                              "drift_cents", "held_cents")}
+                            for a in summary["accounts"]])
     return summary
 
 
 def _cycle(provider, config) -> dict:
-    source_id = config["source_account_id"]
+    """Every enrolled account, one global cycle lock (run_once).
+
+    A single lock rather than per-account locks, deliberately: own-leg
+    exclusion and internal credits span accounts, cycles are read-only
+    and idempotent, and a skipped cycle is harmless -- correctness
+    first, and one operator's accounts do not need parallel polling.
+    Manual internal transfers need no guessing: the debit leg is an
+    external outflow on its account and the credit leg a deposit on
+    the other, so once both are sent the consolidated figure nets to
+    exactly zero (gross deposit/outflow totals do include them, and a
+    leg still pending shows up as pending/drift until it lands). A
+    transfer to an unenrolled own account is simply an outflow -- the
+    other leg is never polled. No amount/date pairing is invented:
+    Mercury fields Blaze stores carry no link between manual legs, and
+    a guessed pair could hide a real deposit.
+    """
+    rows = _enrolled()
     conn = db.get_conn()
     try:
         cur = conn.cursor()
@@ -757,46 +1035,69 @@ def _cycle(provider, config) -> dict:
     end = (today + timedelta(days=1)).isoformat()
     size, pages = page_size(), max_pages()
     counts, seen, settled, pages_read, truncated = {}, 0, 0, 0, False
-    for page in range(pages):
-        batch = _with_retries(lambda page=page: provider.list_settlement_page(
-            account_id=source_id, start=start, end=end, limit=size,
-            offset=page * size))
-        pages_read += 1
-        seen += len(batch)
-        for txn in batch:  # one page in memory, however big the history
-            if not txn.get("id") or mercury.dollars_to_cents(
-                    txn.get("amount", 0)) == 0:
-                outcome = "skipped_zero_or_unidentified"
-            elif txn["id"] in own:
-                # Both legs: Blaze spending is already counted as jobs, so
-                # its debit must not also reduce injected net.
-                outcome = _exclude_own_leg(txn["id"])
-            else:
-                outcome, did_settle = _apply(txn, source_id)
-                settled += bool(did_settle)
-            counts[outcome] = counts.get(outcome, 0) + 1
-        if len(batch) < size:
-            break
-        truncated = page == pages - 1  # full last page: more may exist
-    if truncated:
-        logger.warning("Injector: INJECTOR_MAX_PAGES reached; raise it "
-                       "or shorten INJECTOR_LOOKBACK_DAYS")
-    available = _with_retries(
-        lambda: provider.available_balance_cents(source_id))
+    balances, per_account = {}, {}
+    for row in rows:
+        account_id = row["account_id"]
+        a_counts, a_seen, a_pages, a_truncated = {}, 0, 0, False
+        for page in range(pages):
+            batch = _with_retries(
+                lambda page=page, account_id=account_id:
+                provider.list_settlement_page(
+                    account_id=account_id, start=start, end=end,
+                    limit=size, offset=page * size))
+            a_pages += 1
+            a_seen += len(batch)
+            for txn in batch:  # one page in memory, any history size
+                if not txn.get("id") or mercury.dollars_to_cents(
+                        txn.get("amount", 0)) == 0:
+                    outcome = "skipped_zero_or_unidentified"
+                elif txn["id"] in own:
+                    # Blaze's own legs, whichever enrolled account they
+                    # sit on: spending is already counted as jobs/holds
+                    # and a settled internal destination is credited by
+                    # settle_internal_transfers, never re-injected here.
+                    outcome = _exclude_own_leg(txn["id"])
+                else:
+                    outcome, did_settle = _apply(txn, account_id)
+                    settled += bool(did_settle)
+                a_counts[outcome] = a_counts.get(outcome, 0) + 1
+                counts[outcome] = counts.get(outcome, 0) + 1
+            if len(batch) < size:
+                break
+            a_truncated = page == pages - 1  # full last page: more may exist
+        if a_truncated:
+            logger.warning("Injector: INJECTOR_MAX_PAGES reached for %s; "
+                           "raise it or shorten INJECTOR_LOOKBACK_DAYS",
+                           mercury.mask(account_id))
+        balances[account_id] = _with_retries(
+            lambda account_id=account_id:
+            provider.available_balance_cents(account_id))
+        per_account[account_id] = {"transactions_seen": a_seen,
+                                   "pages_read": a_pages,
+                                   "truncated": a_truncated,
+                                   "outcomes": a_counts}
+        seen += a_seen; pages_read += a_pages; truncated |= a_truncated
+    internal = settle_internal_transfers()
+    recon = reconciliation(balances=balances)
+    for row, account in zip(rows, recon["accounts"]):
+        account.update(per_account[row["account_id"]])
     summary = {"injector_enabled": True, "configured": True,
                "environment": "production", "provider": provider.name,
-               "source_account": mercury.mask(source_id),
+               "source_account": mercury.mask(config["source_account_id"]),
+               "enrolled_accounts": len(rows),
                "window": {"start": start, "end": end},
                "transactions_seen": seen, "pages_read": pages_read,
                "truncated": truncated, "outcomes": counts,
                "intents_settled": settled,
+               "internal_transfers": internal,
                "transfers_enabled": mercury.transfers_enabled(),
-               **reconciliation(available)}
+               **recon}
     mercury.audit("injector_run_once",
                   {"credited": counts.get("credited", 0),
                    "outflow_recorded": counts.get("outflow_recorded", 0),
                    "reversed": counts.get("reversed", 0),
                    "intents_settled": settled,
+                   "accounts": len(rows),
                    "injected_net_cents": summary["injected_net_cents"],
                    "drift_cents": summary["drift_cents"]})
     return summary

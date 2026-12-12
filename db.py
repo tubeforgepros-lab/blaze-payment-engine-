@@ -81,6 +81,10 @@ _INJECTOR_SIGNS = {  # kind -> required sign of amount_cents (0 = either)
     "MERCURY_INJECTION_REVERSAL": -1,           # deposit later reversed
     "MERCURY_EXTERNAL_OUTFLOW_REVERSAL": 1,     # outflow money came back
     "MERCURY_OWN_LEG_CORRECTION": 0,            # late-learned Blaze leg
+    # Settled Blaze internal transfer between enrolled accounts: the
+    # source hold is already SPENT, so this moves held, creates none.
+    "MERCURY_INTERNAL_CREDIT": 1,
+    "MERCURY_INTERNAL_CREDIT_REVERSAL": -1,
 }
 PRODUCTION_CREDIT_KINDS = frozenset(
     k for k, sign in _INJECTOR_SIGNS.items() if sign >= 0)

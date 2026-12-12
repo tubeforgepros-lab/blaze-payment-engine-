@@ -429,8 +429,17 @@ async def mercury_accounts():
         raise HTTPException(status_code=502, detail=str(exc))
 
 
+class MercuryTransferRequest(PayoutRequest):
+    # Optional enrolled accounts (opaque refs from /v1/mercury/accounts
+    # or the injector registry); defaults are the confirmed pair.
+    source_account_ref: str | None = Field(default=None, min_length=16,
+                                           max_length=16)
+    destination_account_ref: str | None = Field(default=None, min_length=16,
+                                                max_length=16)
+
+
 @app.post("/v1/mercury/transfers", dependencies=[Depends(require_operator)])
-async def mercury_create_transfer(payload: PayoutRequest):
+async def mercury_create_transfer(payload: MercuryTransferRequest):
     """Queue one sandbox transfer job. Moves nothing by itself."""
     _mercury_guard()
     if not _KEY_RE.match(payload.idempotency_key):
@@ -443,8 +452,12 @@ async def mercury_create_transfer(payload: PayoutRequest):
     if mercury.configured_accounts() is None:
         raise HTTPException(status_code=503, detail="Mercury accounts are not configured.")
     try:
-        job, _created = mercury.create_job(payload.idempotency_key,
-                                           payload.amount_cents)
+        job, _created = mercury.create_job(
+            payload.idempotency_key, payload.amount_cents,
+            source_account_ref=payload.source_account_ref,
+            destination_account_ref=payload.destination_account_ref)
+    except mercury.MercuryConfigError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
     except mercury.DailyCapExceeded as exc:
         raise HTTPException(status_code=422, detail=str(exc))
     except db.IdempotencyConflict:
@@ -586,6 +599,8 @@ class DepositIntentRequest(BaseModel):
     idempotency_key: str = Field(min_length=8, max_length=128)
     amount_cents: int = Field(gt=0, strict=True)
     provider: str = "mercury_detection"
+    destination_account_ref: str | None = Field(default=None, min_length=16,
+                                                max_length=16)
 
 
 def _intent_errors(fn):
@@ -615,7 +630,8 @@ async def injector_create_intent(payload: DepositIntentRequest):
     if not _KEY_RE.match(payload.idempotency_key):
         raise HTTPException(status_code=422, detail="Invalid idempotency_key.")
     intent, created = _intent_errors(lambda: deposit_intents.create_intent(
-        payload.idempotency_key, payload.amount_cents, payload.provider))
+        payload.idempotency_key, payload.amount_cents, payload.provider,
+        destination_account_ref=payload.destination_account_ref))
     if created:
         mercury.audit("deposit_intent_created",
                       {"idempotency_key": payload.idempotency_key,
@@ -695,6 +711,10 @@ class MovementRequest(BaseModel):
     charge_type: str | None = None
     note: str | None = Field(default=None, max_length=280)
     external_memo: str | None = Field(default=None, max_length=299)
+    source_account_ref: str | None = Field(default=None, min_length=16,
+                                           max_length=16)
+    destination_account_ref: str | None = Field(default=None, min_length=16,
+                                                max_length=16)
 
 
 class ConfirmRequest(BaseModel):
@@ -1090,3 +1110,71 @@ async def injector_sources():
     no credit; see money_sources.py for attribution limits."""
     _mercury_guard()
     return money_sources.registry()
+
+
+# --- Multi-account Injector: registry + source capabilities -------------
+# Enrollment is operator-only, confirm=true, every movement gate off,
+# one read-only Mercury accounts call, and credits/moves nothing.
+
+class EnrollRequest(BaseModel):
+    account_ref: str = Field(min_length=16, max_length=16)
+    confirm: bool = False
+
+
+def _registry_errors(fn):
+    try:
+        return fn()
+    except mercury.MercuryConfigError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    except (mercury.MercuryRejected, mercury.MercuryUnknown) as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+
+
+@app.get("/v1/mercury/injector/accounts",
+         dependencies=[Depends(require_operator)])
+async def injector_accounts():
+    """Enrolled accounts (masked) with per-account pools. No provider
+    call; use GET /v1/mercury/accounts to see enrollable refs."""
+    _mercury_guard()
+    try:
+        pool = injector.pool_balance()
+    except mercury.MercuryConfigError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    return {"accounts": pool["accounts"],
+            "enrolled_accounts": pool["enrolled_accounts"],
+            "transfers_enabled": mercury.transfers_enabled(),
+            "detail": "The Injector polls only these accounts; every "
+                      "rail draws per account. Enroll others with "
+                      "POST /v1/mercury/injector/accounts/enroll "
+                      "(confirm=true, gates off)."}
+
+
+@app.post("/v1/mercury/injector/accounts/enroll",
+          dependencies=[Depends(require_operator)])
+async def injector_enroll(payload: EnrollRequest):
+    """Enroll one active Mercury account by opaque ref. Moves and
+    credits nothing; the next Injector cycle starts polling it."""
+    _mercury_guard()
+    return _registry_errors(lambda: mercury.enroll_account(
+        payload.account_ref, confirm=payload.confirm))
+
+
+@app.post("/v1/mercury/injector/accounts/disenroll",
+          dependencies=[Depends(require_operator)])
+async def injector_disenroll(payload: EnrollRequest):
+    """Disenroll only a provably empty, idle account; history stays."""
+    _mercury_guard()
+    return _registry_errors(lambda: mercury.disenroll_account(
+        payload.account_ref, confirm=payload.confirm))
+
+
+@app.get("/v1/mercury/injector/source-capabilities",
+         dependencies=[Depends(require_operator)])
+async def injector_source_capabilities():
+    """All enrolled accounts, per-account + consolidated pools, and
+    every rail with its gates and the accounts it may draw from."""
+    _mercury_guard()
+    try:
+        return movements.source_capabilities()
+    except mercury.MercuryConfigError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))

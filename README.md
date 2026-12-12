@@ -708,3 +708,78 @@ unattributed Mercury-deposit total, and invoices report
 `settled_cents: null` because stored Mercury fields cannot split them
 out honestly. Stripe matched + unattributed always equals credited
 deposits.
+
+### Multi-account Injector: all enrolled accounts, all rails
+
+The Injector is now the source for **every enrolled Mercury account**,
+not just the primary. The registry (`mercury_enrolled_accounts`,
+migration 12) defaults to exactly the already-confirmed pair; any other
+active Mercury account enrolls only by operator `confirm: true` while
+**every** movement gate (transfers and all `MOVEMENT*_ENABLED`) is off.
+Enrollment is one read-only `GET /accounts`, moves and credits nothing —
+the next cycle polls the account and credits only settled deposits (and
+outflows) it actually sees, drift-flagged like any other. Disenrollment
+is refused for the confirmed pair and for any account with active holds,
+pending transactions, open jobs/orders, an uncredited settled internal
+transfer, or a nonzero pool; it is a status, never a delete, and
+re-enrolling resumes the same history.
+
+Accounting is **per account, plus consolidated**. Per account: held =
+credited deposits + external outflows (negative) + settled internal
+credits in − spent holds; available = held − reserved; pending is never
+spendable. One global cycle lock polls all enrolled accounts (own-leg
+exclusion spans accounts; cycles are idempotent), with per-account
+pages/outcomes/drift and masked per-account cycle metrics. Offsetting
+per-account drift never reads as clean.
+
+Internal money, truthfully: Blaze's own legs are excluded on whichever
+account they sit. A **settled** Blaze internal transfer (job credit leg,
+or matched internal-approval transaction) between enrolled accounts gets
+one once-only Injector destination credit
+(`injector_internal_credits` / `MERCURY_INTERNAL_CREDIT`) — the source
+hold is already spent, so held moves source → destination and
+consolidated changes by exactly nothing. Pending/unknown/awaiting
+internal money is `internal_in_transit_cents`: spent at the source,
+credited nowhere, spendable nowhere. A reversal releases the hold and
+writes one compensating entry. Legacy jobs without a credit leg are not
+guessed at. **Manual** internal transfers need no invented pairing:
+the debit leg is an outflow on its account and the credit leg a deposit
+on the other, so once both are sent consolidated nets to exactly zero
+(gross deposit/outflow totals do include them; an `internalTransfer`
+credit settles no deposit order and matches no Stripe payout; a leg
+still pending shows as pending/drift). A transfer to an **unenrolled**
+own account is simply an outflow — the other leg is never polled.
+Limitation, plainly: stored Mercury fields carry no link between manual
+legs, so Blaze does not pair them by amount/date; a guessed pair could
+hide a real deposit.
+
+Every rail names **one enrolled source** (`source_account_ref`, default
+the confirmed primary, so existing callers are unchanged; internal rails
+also take `destination_account_ref`, default the confirmed destination,
+same underlying bank required). Internal, ACH, domestic wire, RTP
+(`canSendRealTimePayments` checked on that account), check, all approval
+rails and international hold and spend-check against that account only:
+**a balance in account B never funds a movement from account A**, and a
+hold on B never blocks A (both tested). Deposit orders name an enrolled
+destination. Stripe credits nothing — a payout matches only an
+Injector-credited, non-internal deposit in an enrolled account. Invoices
+take an enrolled destination and credit nothing until the Injector sees
+the deposit. All gates still default off, $1 caps unchanged, no fake
+money. Migration 12 is backward-safe (nullable columns backfilled from
+the confirmed pair — the only accounts that existed — and the $26 in /
+$26 out history untouched); a migration-seeded pair has no name/last4
+until idempotently re-enrolled or re-confirmed.
+
+Endpoints (operator key): `GET /v1/mercury/injector/accounts`,
+`POST /v1/mercury/injector/accounts/enroll` / `.../disenroll`
+(`{account_ref, confirm: true}`; refs from `GET /v1/mercury/accounts`),
+and `GET /v1/mercury/injector/source-capabilities` — all enrolled
+accounts (masked), per-account and consolidated pools, and every rail
+with its gates and the account refs it may draw from. Pool, health,
+injections and cycle responses now include per-account detail.
+
+Owner next step for the third account (Checking ••2472), after this
+deploys and with transfers/gates off: `GET /v1/mercury/accounts`, take
+that account's `account_ref`, `POST .../accounts/enroll` with
+`confirm: true`, then run one Injector cycle and check its per-account
+drift is zero before trusting its pool.

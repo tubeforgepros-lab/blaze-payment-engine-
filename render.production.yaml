@@ -1,3 +1,5 @@
+# Multi-account Injector: no new env; registry defaults to the
+# confirmed pair, enrollment is an operator API call with gates off.
 # TEMPLATE ONLY - not deployed/purchased. Separate production service + paid Postgres.
 services:
   - type: web

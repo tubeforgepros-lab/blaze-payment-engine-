@@ -536,6 +536,93 @@ def init_mercury_db() -> None:
                    event_type TEXT NOT NULL,
                    resource_id_masked TEXT,
                    received_at TEXT NOT NULL)"""],
+            # Multi-account Injector (injector.py). Registry of the
+            # operator-enrolled production accounts: seeded ONLY with
+            # the already-confirmed pair (below), every other active
+            # account needs an explicit confirm=true enrollment while
+            # all movement gates are off. Full account ID is internal;
+            # name/kind/last4/routing hash are the only metadata kept
+            # (never a full account or routing number). Disenrollment
+            # is a status, never a delete, so history survives.
+            # injector_internal_credits is the Injector's once-only
+            # destination credit for a SETTLED Blaze internal transfer
+            # between enrolled accounts (the source hold stays SPENT,
+            # so consolidated held is unchanged). New account columns
+            # are nullable and backfilled from the confirmed pair --
+            # truthful, because every pre-existing job/order/hold was
+            # that pair -- so a retained old deploy still runs and the
+            # $26 in / $26 out injection history is untouched.
+            12: ["""CREATE TABLE IF NOT EXISTS mercury_enrolled_accounts (
+                   environment TEXT NOT NULL,
+                   account_id TEXT NOT NULL,
+                   role TEXT NOT NULL,
+                   name TEXT,
+                   kind TEXT,
+                   account_last4 TEXT,
+                   routing_last4 TEXT,
+                   routing_ref TEXT,
+                   status TEXT NOT NULL,
+                   enrolled_at TEXT NOT NULL,
+                   updated_at TEXT NOT NULL,
+                   disenrolled_at TEXT,
+                   PRIMARY KEY (environment, account_id))""",
+                 """CREATE TABLE IF NOT EXISTS injector_internal_credits (
+                   idempotency_key TEXT PRIMARY KEY,
+                   environment TEXT NOT NULL,
+                   source_account_id TEXT NOT NULL,
+                   destination_account_id TEXT NOT NULL,
+                   amount_cents BIGINT NOT NULL CHECK (amount_cents > 0),
+                   status TEXT NOT NULL,
+                   created_at TEXT NOT NULL,
+                   updated_at TEXT NOT NULL)""",
+                 "ALTER TABLE mercury_transfer_jobs ADD COLUMN source_account_id TEXT",
+                 "ALTER TABLE mercury_transfer_jobs ADD COLUMN destination_account_id TEXT",
+                 "ALTER TABLE mercury_holds ADD COLUMN source_account_id TEXT",
+                 "ALTER TABLE movement_orders ADD COLUMN source_account_id TEXT",
+                 "ALTER TABLE movement_orders ADD COLUMN destination_account_id TEXT",
+                 "ALTER TABLE deposit_intents ADD COLUMN destination_account_id TEXT",
+                 "ALTER TABLE injector_cycles ADD COLUMN account_metrics TEXT",
+                 # Seed the confirmed pair only; timestamps reuse the
+                 # confirmation time, metadata fills in on re-enroll.
+                 """INSERT INTO mercury_enrolled_accounts (environment,
+                    account_id, role, status, enrolled_at, updated_at)
+                    SELECT environment, source_account_id, 'primary_source',
+                    'ENROLLED', confirmed_at, confirmed_at
+                    FROM mercury_account_config
+                    WHERE environment = 'production'
+                    ON CONFLICT (environment, account_id) DO NOTHING""",
+                 """INSERT INTO mercury_enrolled_accounts (environment,
+                    account_id, role, status, enrolled_at, updated_at)
+                    SELECT environment, destination_account_id,
+                    'confirmed_destination', 'ENROLLED', confirmed_at,
+                    confirmed_at FROM mercury_account_config
+                    WHERE environment = 'production'
+                    ON CONFLICT (environment, account_id) DO NOTHING""",
+                 """UPDATE mercury_transfer_jobs SET
+                    source_account_id = (SELECT source_account_id FROM
+                      mercury_account_config WHERE environment='production'),
+                    destination_account_id = (SELECT destination_account_id
+                      FROM mercury_account_config WHERE environment='production')
+                    WHERE source_account_id IS NULL AND EXISTS (SELECT 1 FROM
+                      mercury_account_config WHERE environment='production')""",
+                 """UPDATE mercury_holds SET source_account_id = (SELECT
+                    source_account_id FROM mercury_account_config
+                    WHERE environment='production')
+                    WHERE source_account_id IS NULL AND environment='production'""",
+                 """UPDATE movement_orders SET source_account_id = (SELECT
+                    source_account_id FROM mercury_account_config
+                    WHERE environment='production')
+                    WHERE source_account_id IS NULL AND environment='production'""",
+                 """UPDATE movement_orders SET destination_account_id =
+                    (SELECT destination_account_id FROM mercury_account_config
+                     WHERE environment='production')
+                    WHERE destination_account_id IS NULL
+                      AND rail='internal_transfer_approval'""",
+                 """UPDATE deposit_intents SET destination_account_id =
+                    (SELECT source_account_id FROM mercury_account_config
+                     WHERE environment='production')
+                    WHERE destination_account_id IS NULL
+                      AND environment='production'"""],
         }
         for version in sorted(migrations):
             if version not in applied:
@@ -547,11 +634,12 @@ def init_mercury_db() -> None:
         cur.execute(db.q(
             "INSERT INTO mercury_holds (idempotency_key, environment, "
             "amount_cents, status, job_status, created_at, updated_at, "
-            "released_at) SELECT idempotency_key, ?, amount_cents, "
+            "released_at, source_account_id) SELECT idempotency_key, ?, amount_cents, "
             "CASE WHEN status IN ('FAILED','REVERSED') THEN 'RELEASED' "
             "WHEN status IN ('SUBMITTED','SETTLED','UNKNOWN') THEN 'SPENT' "
             "ELSE 'ACTIVE' END, status, created_at, updated_at, "
-            "CASE WHEN status IN ('FAILED','REVERSED') THEN updated_at END "
+            "CASE WHEN status IN ('FAILED','REVERSED') THEN updated_at END, "
+            "source_account_id "
             "FROM mercury_transfer_jobs WHERE 1 = 1 "
             "ON CONFLICT (idempotency_key) DO NOTHING"), (mercury_env(),))
         conn.commit()
@@ -593,13 +681,35 @@ def list_audit(limit=100) -> list[dict]:
 
 _COLS = ("idempotency_key, request_hash, amount_cents, currency, status, "
          "debit_transaction_id, credit_transaction_id, failure_reason, "
-         "created_at, updated_at")
+         "created_at, updated_at, source_account_id, destination_account_id")
 
 
 def _job(row) -> dict:
     job = dict(zip([c.strip() for c in _COLS.split(",")], row))
     job.pop("request_hash", None)
+    # Full account IDs never leave the process: masked + opaque ref.
+    # Internal callers use job_accounts() when they need the real IDs.
+    for label in ("source", "destination"):
+        account_id = job.pop(f"{label}_account_id", None)
+        job[f"{label}_account"] = mask(account_id)
+        job[f"{label}_account_ref"] = (account_ref(account_id)
+                                       if account_id else None)
     return job
+
+
+def job_accounts(key: str) -> tuple[str | None, str | None]:
+    """(source, destination) full IDs for one job. Internal only."""
+    init_mercury_db()
+    conn = db.get_conn()
+    try:
+        cur = conn.cursor()
+        cur.execute(db.q("SELECT source_account_id, destination_account_id "
+                         "FROM mercury_transfer_jobs "
+                         "WHERE idempotency_key = ?"), (key,))
+        row = cur.fetchone()
+        return (row[0], row[1]) if row else (None, None)
+    finally:
+        conn.close()
 
 
 def _fetch(cur, key):
@@ -766,7 +876,8 @@ def confirm_production_accounts(source_ref, destination_ref, confirm=False) -> d
         raise MercuryConfigError("Destination cannot receive transactions.")
     init_mercury_db(); conn = db.get_conn()
     try:
-        conn.cursor().execute(db.q(
+        cur = conn.cursor()
+        cur.execute(db.q(
             "INSERT INTO mercury_account_config (environment, source_account_id, "
             "destination_account_id, confirmed_at) VALUES (?, ?, ?, ?) "
             "ON CONFLICT (environment) DO UPDATE SET "
@@ -774,6 +885,14 @@ def confirm_production_accounts(source_ref, destination_ref, confirm=False) -> d
             "destination_account_id=excluded.destination_account_id, "
             "confirmed_at=excluded.confirmed_at"),
             ("production", source["id"], destination["id"], db._now()))
+        # The confirmed pair IS the default registry. A previous pair
+        # stays enrolled (its history and balance are real) but loses
+        # the primary/destination roles to the newly confirmed pair.
+        cur.execute("UPDATE mercury_enrolled_accounts SET role = 'enrolled' "
+                    "WHERE environment = 'production' AND role IN "
+                    "('primary_source', 'confirmed_destination')")
+        _upsert_enrolled(cur, source, "primary_source")
+        _upsert_enrolled(cur, destination, "confirmed_destination")
         conn.commit()
     finally:
         conn.close()
@@ -786,11 +905,301 @@ def confirm_production_accounts(source_ref, destination_ref, confirm=False) -> d
     return out
 
 
-def create_job(key: str, amount_cents: int) -> tuple[dict, bool]:
-    """Queue one job durably. This alone moves nothing; the worker does."""
+# --- enrolled account registry (multi-account Injector) -----------------
+# Production only. The Injector polls, and every rail may draw on, ONLY
+# accounts the operator enrolled here: the confirmed pair by default,
+# any other active Mercury account by explicit confirm=true while every
+# movement gate is off. Enrollment reads GET /accounts once and moves
+# nothing; it credits nothing either -- an enrolled account's balance
+# becomes Blaze money only as the Injector sees its settled deposits
+# (and outflows) on the next cycle, drift-flagged like any other.
+
+_ENROLLED_COLS = ("account_id, role, name, kind, account_last4, "
+                  "routing_last4, routing_ref, status, enrolled_at, "
+                  "updated_at, disenrolled_at")
+
+
+def _routing_of(a: dict) -> str:
+    return "".join(c for c in str(a.get("routingNumber") or "") if c.isdigit())
+
+
+def _upsert_enrolled(cur, a: dict, role: str) -> None:
+    routing = _routing_of(a)
+    now = db._now()
+    cur.execute(db.q(
+        "INSERT INTO mercury_enrolled_accounts (environment, account_id, "
+        "role, name, kind, account_last4, routing_last4, routing_ref, "
+        "status, enrolled_at, updated_at, disenrolled_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'ENROLLED', ?, ?, NULL) "
+        "ON CONFLICT (environment, account_id) DO UPDATE SET "
+        "role=excluded.role, name=excluded.name, kind=excluded.kind, "
+        "account_last4=excluded.account_last4, "
+        "routing_last4=excluded.routing_last4, "
+        "routing_ref=excluded.routing_ref, status='ENROLLED', "
+        "updated_at=excluded.updated_at, disenrolled_at=NULL"),
+        ("production", a["id"], role, a.get("name"), a.get("kind"),
+         mask(str(a.get("accountNumber") or "")), mask(routing),
+         hashlib.sha256(f"blaze-routing:{routing}".encode()).hexdigest()[:16]
+         if routing else None, now, now))
+
+
+def enrolled_accounts() -> list[dict]:
+    """Internal enrolled rows (full IDs), primary first. Production
+    only; sandbox has its single dummy pair and no registry."""
+    if not is_production():
+        return []
+    init_mercury_db()
+    conn = db.get_conn()
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            f"SELECT {_ENROLLED_COLS} FROM mercury_enrolled_accounts "
+            "WHERE environment = 'production' AND status = 'ENROLLED' "
+            "ORDER BY CASE role WHEN 'primary_source' THEN 0 "
+            "WHEN 'confirmed_destination' THEN 1 ELSE 2 END, "
+            "enrolled_at, account_id")
+        keys = [c.strip() for c in _ENROLLED_COLS.split(",")]
+        return [dict(zip(keys, r)) for r in cur.fetchall()]
+    finally:
+        conn.close()
+
+
+def public_enrolled(a: dict) -> dict:
+    """Masked registry row: opaque ref + last4, never a full ID/number.
+    A pair seeded by migration has no name/last4 until the operator
+    re-enrolls it (idempotent) or re-confirms the pair; said, not faked."""
+    return {"account_ref": account_ref(a["account_id"]),
+            "account": mask(a["account_id"]), "role": a["role"],
+            "name": a.get("name"), "kind": a.get("kind"),
+            "account_last4": a.get("account_last4"),
+            "routing_last4": a.get("routing_last4"),
+            "status": a["status"], "enrolled_at": a["enrolled_at"]}
+
+
+def resolve_enrolled(ref: str | None = None, *,
+                     default_id: str | None = None) -> dict:
+    """One enrolled account by opaque ref, or the default (confirmed
+    primary unless the caller names another default). Unenrolled,
+    disenrolled and unknown refs are refused, never guessed."""
+    rows = enrolled_accounts()
+    if ref:
+        found = [r for r in rows if account_ref(r["account_id"]) == ref]
+        if len(found) != 1:
+            raise MercuryConfigError(
+                "account_ref is not an enrolled Mercury account; enroll "
+                "it first (POST /v1/mercury/injector/accounts/enroll).")
+        return found[0]
+    if default_id:
+        found = [r for r in rows if r["account_id"] == default_id]
+        if found:
+            return found[0]
+        raise MercuryConfigError("The default account is not enrolled.")
+    config = configured_accounts()
+    if config:
+        found = [r for r in rows
+                 if r["account_id"] == config["source_account_id"]]
+        if found:
+            return found[0]
+    raise MercuryConfigError(
+        "No enrolled Mercury account yet; confirm the production pair "
+        "first.")
+
+
+def _registry_gates_off() -> None:
+    on = [n for n, v in os.environ.items()
+          if (n == "MERCURY_TRANSFERS_ENABLED"
+              or (n.startswith("MOVEMENT") and n.endswith("_ENABLED")))
+          and v.strip().lower() == "true"]
+    if on:
+        raise MercuryConfigError(
+            "Disable every movement gate before changing the enrolled "
+            f"account registry ({', '.join(sorted(on))} is on).")
+
+
+def enroll_account(ref: str, confirm: bool = False) -> dict:
+    """Enroll one active Mercury account. Read-only at Mercury (one
+    GET /accounts), moves and credits nothing; the next Injector cycle
+    starts polling it. Idempotent: re-enrolling refreshes masked
+    metadata (e.g. for the migration-seeded pair) and keeps the role.
+    Any underlying bank may enroll -- deposits and external rails work
+    per account -- but an internal transfer still needs one bank."""
+    if validate_environment() != "production":
+        raise MercuryConfigError("The registry is production only.")
+    if confirm is not True:
+        raise MercuryConfigError("Explicit confirm=true is required.")
+    _registry_gates_off()
+    if configured_accounts() is None:
+        raise MercuryConfigError(
+            "Confirm the production pair first; it is the default "
+            "registry and the primary source.")
+    found = [a for a in get_accounts()
+             if a.get("id") and account_ref(a["id"]) == ref]
+    if len(found) != 1:
+        raise MercuryConfigError("account_ref was not found uniquely.")
+    a = found[0]
+    if (a.get("status") != "active" or a.get("type") not in (None, "mercury")
+            or not _routing_of(a)):
+        raise MercuryConfigError(
+            "Only an active Mercury account can be enrolled.")
+    existing = {r["account_id"]: r for r in enrolled_accounts()}
+    role = existing.get(a["id"], {}).get("role", "enrolled")
+    init_mercury_db()
+    conn = db.get_conn()
+    try:
+        _upsert_enrolled(conn.cursor(), a, role)
+        conn.commit()
+    finally:
+        conn.close()
+    row = resolve_enrolled(ref)
+    audit("injector_account_enrolled",
+          {"account": mask(a["id"]), "role": role})
+    return {**public_enrolled(row), "transfers_enabled": False,
+            "detail": "Enrolled. Nothing credited or moved; the next "
+                      "Injector cycle polls this account and credits "
+                      "only settled deposits it actually sees."}
+
+
+def disenroll_account(ref: str, confirm: bool = False) -> dict:
+    """Stop polling/spending one account, only when it is provably
+    empty and idle. History rows are preserved (status, not delete),
+    so re-enrolling resumes the same ledger. The confirmed pair cannot
+    be removed here: re-confirm a different pair first."""
+    if validate_environment() != "production":
+        raise MercuryConfigError("The registry is production only.")
+    if confirm is not True:
+        raise MercuryConfigError("Explicit confirm=true is required.")
+    _registry_gates_off()
+    row = resolve_enrolled(ref)
+    account_id = row["account_id"]
+    config = configured_accounts() or {}
+    if account_id in (config.get("source_account_id"),
+                      config.get("destination_account_id")):
+        raise MercuryConfigError(
+            "The confirmed pair cannot be disenrolled; re-confirm a "
+            "different pair first.")
+    init_mercury_db()
+    conn = db.get_conn()
+    try:
+        cur = conn.cursor()
+        db._begin(conn)
+        def count(sql, args):
+            cur.execute(db.q(sql), args)
+            return int(cur.fetchone()[0])
+        blockers = []
+        if count("SELECT COUNT(*) FROM mercury_holds WHERE "
+                 "source_account_id = ? AND status = 'ACTIVE'",
+                 (account_id,)):
+            blockers.append("active holds")
+        if count("SELECT (SELECT COUNT(*) FROM mercury_injections WHERE "
+                 "source_account_id = ? AND status = 'PENDING') + "
+                 "(SELECT COUNT(*) FROM mercury_external_outflows WHERE "
+                 "source_account_id = ? AND status = 'PENDING')",
+                 (account_id, account_id)):
+            blockers.append("pending transactions")
+        if count("SELECT COUNT(*) FROM mercury_transfer_jobs WHERE "
+                 "(source_account_id = ? OR destination_account_id = ?) "
+                 "AND status IN ('QUEUED','SUBMITTING','SUBMITTED','UNKNOWN')",
+                 (account_id, account_id)):
+            blockers.append("open transfer jobs")
+        if count("SELECT COUNT(*) FROM movement_orders WHERE "
+                 "(source_account_id = ? OR destination_account_id = ?) "
+                 "AND status IN ('CREATED','APPROVED','SUBMITTING',"
+                 "'PENDING_APPROVAL','AWAITING_TRANSACTION','SUBMITTED',"
+                 "'UNKNOWN')", (account_id, account_id)):
+            blockers.append("open movement orders")
+        # Held, same arithmetic as injector.pool_balance for one account.
+        held = count(
+            "SELECT (SELECT COALESCE(SUM(amount_cents),0) FROM "
+            " mercury_injections WHERE source_account_id = ? AND "
+            " status = 'CREDITED') + (SELECT COALESCE(SUM(amount_cents),0) "
+            " FROM mercury_external_outflows WHERE source_account_id = ? "
+            " AND status = 'RECORDED') + (SELECT "
+            " COALESCE(SUM(amount_cents),0) FROM injector_internal_credits "
+            " WHERE destination_account_id = ? AND status = 'CREDITED') "
+            "- (SELECT COALESCE(SUM(amount_cents),0) FROM mercury_holds "
+            " WHERE source_account_id = ? AND status = 'SPENT')",
+            (account_id,) * 4)
+        if held != 0:
+            blockers.append(f"a nonzero pool balance ({held} cents held)")
+        if count("SELECT COUNT(*) FROM mercury_transfer_jobs WHERE "
+                 "destination_account_id = ? AND status = 'SETTLED' AND "
+                 "idempotency_key NOT IN (SELECT idempotency_key FROM "
+                 "injector_internal_credits)", (account_id,)):
+            blockers.append("a settled internal transfer not yet "
+                            "credited by the Injector")
+        if blockers:
+            conn.rollback()
+            raise MercuryConfigError(
+                "Refusing to disenroll an account with "
+                + ", ".join(blockers)
+                + "; settle or move the money first. History is never "
+                  "deleted either way.")
+        now = db._now()
+        cur.execute(db.q(
+            "UPDATE mercury_enrolled_accounts SET status = 'DISENROLLED', "
+            "disenrolled_at = ?, updated_at = ? WHERE environment = "
+            "'production' AND account_id = ? AND status = 'ENROLLED'"),
+            (now, now, account_id))
+        conn.commit()
+    finally:
+        conn.close()
+    audit("injector_account_disenrolled", {"account": mask(account_id)})
+    return {**public_enrolled({**row, "status": "DISENROLLED"}),
+            "transfers_enabled": False,
+            "detail": "Disenrolled: no longer polled or spendable. All "
+                      "history is preserved; re-enrolling resumes it."}
+
+
+def create_job(key: str, amount_cents: int, *,
+               source_account_ref: str | None = None,
+               destination_account_ref: str | None = None) -> tuple[dict, bool]:
+    """Queue one job durably. This alone moves nothing; the worker does.
+
+    Production: source/destination are ENROLLED accounts (defaults: the
+    confirmed primary -> confirmed destination, so existing callers are
+    unchanged), recorded on the job and its hold at queue time -- a
+    later registry or pair change can never redirect a queued job, and
+    the hold reserves that one account's pool only. An internal
+    transfer still needs one underlying bank when both routings are
+    known. Sandbox keeps its single dummy pair and takes no refs.
+    """
+    request = {"amount_cents": amount_cents, "currency": db.CURRENCY,
+               "provider": f"mercury-{mercury_env()}"}
+    if source_account_ref or destination_account_ref:
+        # Only when named, so a replay of a pre-registry request (same
+        # key, no refs) still hashes exactly as it did before.
+        request["source_account_ref"] = source_account_ref
+        request["destination_account_ref"] = destination_account_ref
     request_hash = hashlib.sha256(json.dumps(
-        {"amount_cents": amount_cents, "currency": db.CURRENCY,
-         "provider": f"mercury-{mercury_env()}"}, sort_keys=True).encode()).hexdigest()
+        request, sort_keys=True).encode()).hexdigest()
+    if is_production():
+        validate_environment()
+        config = configured_accounts()
+        if config is None:
+            raise MercuryConfigError("Mercury accounts are not configured.")
+        src = resolve_enrolled(source_account_ref)
+        dst = resolve_enrolled(
+            destination_account_ref,
+            default_id=None if destination_account_ref
+            else config["destination_account_id"])
+        if src["account_id"] == dst["account_id"]:
+            raise MercuryConfigError("Source and destination must differ.")
+        if (src.get("routing_ref") and dst.get("routing_ref")
+                and src["routing_ref"] != dst["routing_ref"]):
+            raise MercuryConfigError(
+                "Internal transfers need two enrolled accounts at the "
+                "same underlying bank.")
+        source_id, destination_id = src["account_id"], dst["account_id"]
+    else:
+        if source_account_ref or destination_account_ref:
+            raise MercuryConfigError(
+                "Account refs are production-only; sandbox has one pair.")
+        try:
+            config = configured_accounts()
+        except MercuryConfigError:
+            config = None
+        source_id = config["source_account_id"] if config else None
+        destination_id = config["destination_account_id"] if config else None
     init_mercury_db()
     conn = db.get_conn()
     try:
@@ -824,8 +1233,10 @@ def create_job(key: str, amount_cents: int) -> tuple[dict, bool]:
         cur.execute(
             db.q("INSERT INTO mercury_transfer_jobs (idempotency_key, "
                  "request_hash, amount_cents, currency, status, created_at, "
-                 "updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)"),
-            (key, request_hash, amount_cents, db.CURRENCY, QUEUED, now, now))
+                 "updated_at, source_account_id, destination_account_id) "
+                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"),
+            (key, request_hash, amount_cents, db.CURRENCY, QUEUED, now, now,
+             source_id, destination_id))
         # Negative only, through the single ledger writer: queueing can
         # never credit production (db.insert_ledger_entry authority).
         db.insert_ledger_entry(
@@ -833,9 +1244,10 @@ def create_job(key: str, amount_cents: int) -> tuple[dict, bool]:
              f"MERCURY_{mercury_env().upper()}_QUEUED", f"mercury:{key}", now)
         cur.execute(db.q(
             "INSERT INTO mercury_holds (idempotency_key, environment, "
-            "amount_cents, status, job_status, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)"),
-            (key, mercury_env(), amount_cents, HOLD_ACTIVE, QUEUED, now, now))
+            "amount_cents, status, job_status, created_at, updated_at, "
+            "source_account_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"),
+            (key, mercury_env(), amount_cents, HOLD_ACTIVE, QUEUED, now, now,
+             source_id))
         row = _fetch(cur, key)
         conn.commit()
         return _job(row), True
@@ -891,12 +1303,21 @@ def list_holds(limit=100) -> list[dict]:
         cur = conn.cursor()
         cur.execute(db.q(
             "SELECT idempotency_key, amount_cents, status, job_status, "
-            "created_at, updated_at, released_at FROM mercury_holds "
+            "created_at, updated_at, released_at, source_account_id "
+            "FROM mercury_holds "
             "WHERE environment = ? ORDER BY created_at DESC LIMIT ?"),
             (mercury_env(), min(int(limit), 500)))
         keys = ("idempotency_key", "amount_cents", "status", "job_status",
-                "created_at", "updated_at", "released_at")
-        return [dict(zip(keys, r)) for r in cur.fetchall()]
+                "created_at", "updated_at", "released_at", "source_account_id")
+        out = []
+        for r in cur.fetchall():
+            d = dict(zip(keys, r))
+            account_id = d.pop("source_account_id")
+            d["source_account"] = mask(account_id)
+            d["source_account_ref"] = (account_ref(account_id)
+                                       if account_id else None)
+            out.append(d)
+        return out
     finally:
         conn.close()
 

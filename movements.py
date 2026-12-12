@@ -300,7 +300,7 @@ _COLS = ("idempotency_key, request_hash, environment, rail, amount_cents, "
          "purpose_additional_info, charge_type, note, external_memo, "
          "status, provider_transaction_id, provider_fee_transaction_id, "
          "provider_request_id, failure_reason, approved_at, created_at, "
-         "updated_at")
+         "updated_at, source_account_id, destination_account_id")
 _KEYS = [c.strip() for c in _COLS.split(",")]
 
 
@@ -319,6 +319,11 @@ def public(order: dict | None) -> dict | None:
     for k in ("provider_transaction_id", "provider_fee_transaction_id",
               "provider_request_id"):
         out[k] = mercury.mask(out.get(k))
+    for label in ("source", "destination"):
+        account_id = out.pop(f"{label}_account_id", None)
+        out[f"{label}_account"] = mercury.mask(account_id)
+        out[f"{label}_account_ref"] = (mercury.account_ref(account_id)
+                                       if account_id else None)
     out["total_cents"] = int(order["amount_cents"]) + int(order["fee_cents"])
     if order["status"] == AWAITING_TRANSACTION:
         out["manual_review"] = ("Mercury approved, but the resulting "
@@ -404,10 +409,15 @@ def _validate(rail, amount_cents, recipient_id, purpose_category,
 
 def create_order(key, rail, amount_cents, *, recipient_id=None,
                  purpose_category=None, purpose_additional_info=None,
-                 charge_type=None, note=None, external_memo=None):
+                 charge_type=None, note=None, external_memo=None,
+                 source_account_ref=None, destination_account_ref=None):
     """Local order only: no hold, no Mercury call, allowed while the
     rail is disabled. internal_transfer delegates to the existing job
-    (its own gate, one hold) and creates no movement row."""
+    (its own gate, one hold) and creates no movement row. Every rail
+    names ONE enrolled source account (default the confirmed primary,
+    so existing callers are unchanged); its hold and spend check are
+    against that account's Injector pool only. Only internal rails
+    take an enrolled destination."""
     _production_only()
     if rail == "internal_transfer":
         if recipient_id or purpose_category or charge_type:
@@ -420,11 +430,40 @@ def create_order(key, rail, amount_cents, *, recipient_id=None,
                 "Amount exceeds MERCURY_MAX_TRANSFER_CENTS.")
         if mercury.configured_accounts() is None:
             raise MovementError("Mercury accounts are not configured.")
-        job, created = mercury.create_job(key, int(amount_cents))
+        job, created = mercury.create_job(
+            key, int(amount_cents), source_account_ref=source_account_ref,
+            destination_account_ref=destination_account_ref)
         return {"rail": rail, "delegated": True, **job}, created
     charge_type, fee = _validate(rail, amount_cents, recipient_id,
                                  purpose_category, purpose_additional_info,
                                  charge_type, note, external_memo)
+    config = mercury.configured_accounts()
+    if config is None:
+        raise MovementError("Mercury accounts are not configured.")
+    try:
+        src = mercury.resolve_enrolled(source_account_ref)
+        if rail == "internal_transfer_approval":
+            dst = mercury.resolve_enrolled(
+                destination_account_ref,
+                default_id=None if destination_account_ref
+                else config["destination_account_id"])
+            if src["account_id"] == dst["account_id"]:
+                raise MovementError("Source and destination must differ.")
+            if (src.get("routing_ref") and dst.get("routing_ref")
+                    and src["routing_ref"] != dst["routing_ref"]):
+                raise MovementError(
+                    "Internal transfers need two enrolled accounts at "
+                    "the same underlying bank.")
+            destination_id = dst["account_id"]
+        elif destination_account_ref:
+            raise MovementError(
+                "Only internal rails take a destination account; "
+                "external rails pay a recipient.")
+        else:
+            destination_id = None
+    except mercury.MercuryConfigError as exc:
+        raise MovementError(str(exc))
+    source_id = src["account_id"]
     total = int(amount_cents) + fee
     request = {"rail": rail, "amount_cents": int(amount_cents),
                "fee_cents": fee, "recipient_id": recipient_id,
@@ -432,6 +471,9 @@ def create_order(key, rail, amount_cents, *, recipient_id=None,
                "purpose_additional_info": purpose_additional_info,
                "charge_type": charge_type, "note": note,
                "external_memo": external_memo, "currency": db.CURRENCY}
+    if source_account_ref or destination_account_ref:
+        request["source_account_ref"] = source_account_ref
+        request["destination_account_ref"] = destination_account_ref
     request_hash = hashlib.sha256(json.dumps(
         request, sort_keys=True).encode()).hexdigest()
     mercury.init_mercury_db()
@@ -472,12 +514,13 @@ def create_order(key, rail, amount_cents, *, recipient_id=None,
             "environment, rail, amount_cents, fee_cents, currency, "
             "recipient_id, purpose_category, purpose_additional_info, "
             "charge_type, note, external_memo, status, created_at, "
-            "updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
-            "?, ?, ?)"),
+            "updated_at, source_account_id, destination_account_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"),
             (key, request_hash, mercury.mercury_env(), rail,
              int(amount_cents), fee, db.CURRENCY, recipient_id,
              purpose_category, purpose_additional_info, charge_type,
-             note, external_memo, CREATED, now, now))
+             note, external_memo, CREATED, now, now, source_id,
+             destination_id))
         row = _fetch(cur, key)
         conn.commit()
         return public(_row(row)), True
@@ -529,10 +572,10 @@ def approve_order(key, *, confirm=False):
             "MERCURY_MOVEMENT_APPROVED", f"movement:{key}", now)
         cur.execute(db.q(
             "INSERT INTO mercury_holds (idempotency_key, environment, "
-            "amount_cents, status, job_status, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)"),
+            "amount_cents, status, job_status, created_at, updated_at, "
+            "source_account_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"),
             (key, mercury.mercury_env(), total, mercury.HOLD_ACTIVE,
-             APPROVED, now, now))
+             APPROVED, now, now, order.get("source_account_id")))
         row = _fetch(cur, key)
         conn.commit()
         return public(_row(row))
@@ -648,6 +691,16 @@ def execute_order(key):
     config = mercury.configured_accounts()
     if config is None:
         raise MovementError("Mercury accounts are not configured.")
+    source_id = order.get("source_account_id") or config["source_account_id"]
+    destination_id = (order.get("destination_account_id")
+                      or config["destination_account_id"])
+    enrolled = {r["account_id"] for r in mercury.enrolled_accounts()}
+    if source_id not in enrolled or (
+            RAILS[order["rail"]]["method"] is None
+            and destination_id not in enrolled):
+        raise MovementError(
+            "The order's account is no longer enrolled; nothing claimed, "
+            "no movement attempted.")
     injected = injector.run_once()  # read-only, before any spend check
     if injected.get("skipped") or injected.get("injector_enabled") is False \
             or injected.get("configured") is False:
@@ -669,7 +722,7 @@ def execute_order(key):
         accounts = {a["id"]: a for a in mercury.get_accounts()}
     except Exception:
         return fail("Could not check Mercury balance; no movement attempted.")
-    source = accounts.get(config["source_account_id"])
+    source = accounts.get(source_id)
     if source is None:
         return fail("Configured Mercury source account not found.")
     if RAILS[order["rail"]]["method"] == "realTimePayment" and \
@@ -680,24 +733,25 @@ def execute_order(key):
         return fail("Insufficient Mercury balance.")
     if injector.available_for_movement(key) < total:
         return fail("Insufficient Injector pool source (injected ledger) balance: no credited "
-                    "Mercury deposit covers this movement once every "
-                    "other pool hold is counted.")
+                    "Mercury deposit in THIS account covers this movement "
+                    "once every other hold on it is counted; balances in "
+                    "other enrolled accounts do not fund it.")
     r = RAILS[order["rail"]]
     try:
         if r["method"] is None:
             result = mercury._request("POST", "/request-transfer", {
-                "sourceAccountId": config["source_account_id"],
-                "destinationAccountId": config["destination_account_id"],
+                "sourceAccountId": source_id,
+                "destinationAccountId": destination_id,
                 "amount": mercury.cents_to_dollars(int(order["amount_cents"])),
                 "idempotencyKey": key,
                 "note": (order["note"] or f"Blaze movement {key}")[:280]})
         elif r["approval"]:
             result = mercury._request(
-                "POST", f"/account/{config['source_account_id']}"
+                "POST", f"/account/{source_id}"
                         "/request-send-money", _send_body(order))
         else:
             result = mercury._request(
-                "POST", f"/account/{config['source_account_id']}"
+                "POST", f"/account/{source_id}"
                         "/transactions", _send_body(order))
     except mercury.MercuryRejected as exc:
         return fail(str(exc))
@@ -766,7 +820,7 @@ def sync_order(key):
     config = mercury.configured_accounts()
     if config is None:
         return public(order)
-    source = config["source_account_id"]
+    source = order.get("source_account_id") or config["source_account_id"]
     if order["status"] in (PENDING_APPROVAL,) and order["provider_request_id"]:
         path = ("/request-transfer/" if RAILS[order["rail"]]["method"] is None
                 else "/request-send-money/") + order["provider_request_id"]
@@ -777,6 +831,7 @@ def sync_order(key):
         target = _APPROVAL_STATUS.get(result.get("status"))
         if target and target != order["status"]:
             order, _ = _transition(key, (PENDING_APPROVAL,), target)
+            injector.settle_internal_transfers()
         return public(order)
     if order["status"] == AWAITING_TRANSACTION:
         # Honest match only: a transaction naming our requestId.
@@ -800,6 +855,7 @@ def sync_order(key):
         order, _ = _transition(key, (AWAITING_TRANSACTION,), target,
                                transaction_id=match["id"],
                                fee_transaction_id=match.get("feeId"))
+        injector.settle_internal_transfers()
         return public(order)
     if order["status"] in (SUBMITTED, SETTLED, UNKNOWN) \
             and order["provider_transaction_id"]:
@@ -822,4 +878,65 @@ def sync_order(key):
             failure_reason=(txn.get("reasonForFailure")
                             or f"Mercury status {txn.get('status')}")
             if target in _DEAD else None)
+        injector.settle_internal_transfers()
     return public(order)
+
+
+def source_capabilities() -> dict:
+    """All enrolled accounts, all rails, one Injector source. No
+    provider call. Per-account pools and consolidated come from the
+    Injector; each rail names the accounts it may draw from (spending
+    is still checked per account at execution, on top of the real
+    Mercury balance and every gate)."""
+    _production_only()
+    pool = injector.pool_balance()
+    refs = [a["account_ref"] for a in pool["accounts"]]
+    caps = capabilities()
+    rails = []
+    for row in caps["rails"]:
+        row = dict(row)
+        if row["rail"] in ("recipients", "webhooks"):
+            row["draws_from_account_refs"] = []
+            row["source_rule"] = "Moves no money and credits nothing."
+        elif row["rail"] == "invoices":
+            row["draws_from_account_refs"] = []
+            row["destination_account_refs"] = refs
+            row["source_rule"] = ("Credits nothing; a paid invoice "
+                                  "becomes money only as a settled "
+                                  "deposit the Injector sees in an "
+                                  "enrolled account.")
+        elif row["rail"] in ("internal_transfer",
+                             "internal_transfer_approval"):
+            row["draws_from_account_refs"] = refs
+            row["destination_account_refs"] = refs
+            row["source_rule"] = ("One enrolled source -> a different "
+                                  "enrolled destination at the same "
+                                  "underlying bank; settled held moves, "
+                                  "consolidated unchanged.")
+        else:
+            row["draws_from_account_refs"] = refs
+            row["source_rule"] = ("One named enrolled source (default "
+                                  "primary); only that account's "
+                                  "injected available funds it."
+                                  + (" Real-time capability "
+                                     "(canSendRealTimePayments) is "
+                                     "checked on that account at "
+                                     "execution." if "real_time" in
+                                     row["rail"] else ""))
+        rails.append(row)
+    return {"source": injector.SOURCE, "sole_funding_source": True,
+            "environment": "production",
+            "accounts": pool["accounts"],
+            "consolidated": {k: pool[k] for k in (
+                "held_cents", "available_cents", "reserved_cents",
+                "spent_cents", "injected_net_cents",
+                "internal_credits_cents", "internal_in_transit_cents",
+                "pending_deposits_cents", "pending_outflows_cents",
+                "enrolled_accounts", "holding_limit_cents")},
+            "pool": pool, "rails": rails, "gates": caps["gates"],
+            "transfer_caps": pool["transfer_caps"],
+            "movement_caps": {"max_cents": max_cents(),
+                              "daily_max_cents": daily_max_cents()},
+            "arrival": money_sources.registry(),
+            "restriction": RESTRICTION,
+            "honest_state": caps["honest_state"]}

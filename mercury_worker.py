@@ -53,11 +53,13 @@ def sync_job(key: str) -> dict | None:
     if not config or not (job.get("debit_transaction_id")
                           and job.get("credit_transaction_id")):
         return job  # no provider evidence to poll; manual review
+    # The job's own recorded accounts, never today's defaults.
+    src, dst = mercury.job_accounts(key)
+    src = src or config["source_account_id"]
+    dst = dst or config["destination_account_id"]
     try:
-        debit = mercury.get_transaction(config["source_account_id"],
-                                        job["debit_transaction_id"])
-        credit = mercury.get_transaction(config["destination_account_id"],
-                                         job["credit_transaction_id"])
+        debit = mercury.get_transaction(src, job["debit_transaction_id"])
+        credit = mercury.get_transaction(dst, job["credit_transaction_id"])
     except Exception:
         logger.exception("Mercury sync failed for %s; leaving untouched", key)
         return job
@@ -71,7 +73,7 @@ def sync_job(key: str) -> dict | None:
         return job
     if job["status"] == mercury.SETTLED and target != mercury.REVERSED:
         return job  # never backwards; only a reversal may follow settled
-    return mercury.transition(
+    out = mercury.transition(
         key, (job["status"],), target,
         failure_reason=(debit.get("reasonForFailure")
                         or credit.get("reasonForFailure")
@@ -79,6 +81,11 @@ def sync_job(key: str) -> dict | None:
                             f"{credit.get('status')}"
                             if target in (mercury.FAILED, mercury.REVERSED)
                             else None)))
+    if mercury.is_production():
+        # Settled: held moves to the destination pool now, by the
+        # Injector's once-only credit. Reversed: compensating entry.
+        injector.settle_internal_transfers()
+    return out
 
 
 def run_once() -> dict:
@@ -119,6 +126,9 @@ def run_once() -> dict:
     if job is None:
         return {"transfers_enabled": True, "synced": synced, "processed": None}
     key = job["idempotency_key"]
+    src, dst = mercury.job_accounts(key)
+    src = src or config["source_account_id"]
+    dst = dst or config["destination_account_id"]
 
     def fail(reason):
         return mercury.transition(key, (mercury.SUBMITTING,), mercury.FAILED,
@@ -137,8 +147,13 @@ def run_once() -> dict:
         return {"transfers_enabled": True, "synced": synced,
                 "processed": fail("Could not check Mercury balance; "
                                   "no transfer attempted.")}
-    source = accounts.get(config["source_account_id"])
-    if source is None or config["destination_account_id"] not in accounts:
+    if mercury.is_production() and not {src, dst} <= {
+            r["account_id"] for r in mercury.enrolled_accounts()}:
+        return {"transfers_enabled": True, "synced": synced,
+                "processed": fail("Job account is no longer enrolled; "
+                                  "no transfer attempted.")}
+    source = accounts.get(src)
+    if source is None or dst not in accounts:
         return {"transfers_enabled": True, "synced": synced,
                 "processed": fail("Configured Mercury account not found.")}
     if mercury.dollars_to_cents(source.get("availableBalance", 0)) < job["amount_cents"]:
@@ -150,11 +165,11 @@ def run_once() -> dict:
         return {"transfers_enabled": True, "synced": synced,
                 "injector": injected,
                 "processed": fail("Insufficient Injector pool source (injected ledger) balance: "
-                                  "no credited Mercury deposit covers this "
-                                  "transfer.")}
+                                  "no credited Mercury deposit in THIS "
+                                  "account covers this transfer; other "
+                                  "enrolled balances do not fund it.")}
     try:
-        result = mercury.create_transfer(config["source_account_id"],
-                                         config["destination_account_id"],
+        result = mercury.create_transfer(src, dst,
                                          job["amount_cents"], key)
     except mercury.MercuryRejected as exc:
         return {"transfers_enabled": True, "synced": synced,
@@ -172,6 +187,8 @@ def run_once() -> dict:
     processed = mercury.transition(key, (mercury.SUBMITTING,), target,
                                    debit_id=debit.get("id"),
                                    credit_id=credit.get("id"))
+    if mercury.is_production():
+        injector.settle_internal_transfers()  # already sent? credit dst
     return {"transfers_enabled": True, "synced": synced, "processed": processed}
 
 

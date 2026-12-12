@@ -245,11 +245,19 @@ def create_invoice(body: dict):
     body.setdefault("sendEmailOption", "DontSend")  # omitted sends at once
     if body["sendEmailOption"] not in ("DontSend", "SendNow"):
         raise MovementError("sendEmailOption must be DontSend or SendNow.")
-    if not body.get("destinationAccountId"):
-        config = mercury.configured_accounts()
-        if config is None:
-            raise MovementError("Mercury accounts are not configured.")
-        body["destinationAccountId"] = config["source_account_id"]
+    # Enrolled destination only (default primary): an invoice credits
+    # nothing, and a paid one must land where the Injector can see it.
+    ref = body.pop("destination_account_ref", None)
+    try:
+        if ref or not body.get("destinationAccountId"):
+            body["destinationAccountId"] = mercury.resolve_enrolled(
+                ref)["account_id"]
+        elif body["destinationAccountId"] not in {
+                r["account_id"] for r in mercury.enrolled_accounts()}:
+            raise MovementError(
+                "Invoice destination is not an enrolled account.")
+    except mercury.MercuryConfigError as exc:
+        raise MovementError(str(exc))
     required = ("dueDate", "invoiceDate", "customerId", "ccEmails",
                 "destinationAccountId", "creditCardEnabled",
                 "achDebitEnabled", "useRealAccountNumber", "lineItems")
