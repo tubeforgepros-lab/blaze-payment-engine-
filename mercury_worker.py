@@ -149,7 +149,7 @@ def run_once() -> dict:
         # Injector saw arrive and credited. Sandbox keeps dummy rules.
         return {"transfers_enabled": True, "synced": synced,
                 "injector": injected,
-                "processed": fail("Insufficient injected ledger balance: "
+                "processed": fail("Insufficient Injector pool source (injected ledger) balance: "
                                   "no credited Mercury deposit covers this "
                                   "transfer.")}
     try:

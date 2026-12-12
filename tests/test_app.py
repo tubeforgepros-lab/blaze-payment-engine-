@@ -52,7 +52,9 @@ def test_route_table_unique_and_dead_rails_gone():
     ]
     assert all(count == 1 for count in Counter(pairs).values()), Counter(pairs)
     paths = {path for _, path in pairs}
-    assert not any("stripe" in p for p in paths)
+    # Old dead Stripe rails stay gone; only the gated depositor exists.
+    assert all(p.startswith(("/v1/stripe/depositor", "/v1/stripe/webhooks"))
+               for p in paths if "stripe" in p)
     assert not any("plaid" in p for p in paths)  # no token-returning routes
     assert "/v1/payouts" in paths
 
@@ -199,4 +201,4 @@ def test_deployment_config_matches_root_layout():
         source = open(os.path.join(root, name)).read()
         assert "100000" not in source
         assert "access-sandbox-" not in source
-        assert "import stripe" not in source
+        assert "import stripe\n" not in source  # no SDK; stdlib depositor

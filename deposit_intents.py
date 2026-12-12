@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from datetime import datetime, timedelta, timezone
 
 import db
@@ -121,16 +122,24 @@ def _sweep_own_txn() -> None:
 
 
 def create_intent(key: str, amount_cents: int,
-                  provider: str = "mercury_detection") -> tuple[dict, bool]:
+                  provider: str = "mercury_detection",
+                  ttl_days_override: int | None = None) -> tuple[dict, bool]:
     """Record one deposit order. Credits nothing, moves nothing."""
     _require_production()
     amount_cents = int(amount_cents)
     if amount_cents <= 0:
         raise IntentCapExceeded("amount_cents must be positive.")
     adapter = deposit_providers.PROVIDERS.get(provider)
-    if adapter is None:
+    if provider == "stripe":
+        # stripe_depositor.py owns the rail (it imports this module, so
+        # no adapter here). The intent is the GROSS charge; Mercury
+        # receives payout net, so settle_for_deposit skips these and
+        # only payout reconciliation may settle one, after a credit.
+        if (os.getenv("STRIPE_DEPOSITOR_ENABLED") or "").strip().lower() != "true":
+            raise IntentStateError("Stripe depositor is disabled.")
+    elif adapter is None:
         raise IntentStateError(f"Unknown deposit provider {provider!r}.")
-    if provider != "mercury_detection":
+    if provider not in ("mercury_detection", "stripe"):
         # Raises disabled / not implemented; no row, no credit, no fake
         # success. An order nobody can execute must not look open.
         adapter.initiate_deposit(idempotency_key=key,
@@ -178,7 +187,7 @@ def create_intent(key: str, amount_cents: int,
             (key, request_hash, mercury.mercury_env(), amount_cents,
              db.CURRENCY, CREATED, provider,
              mercury.mask(config["source_account_id"]),
-             (now + timedelta(days=ttl_days())).isoformat(),
+             (now + timedelta(days=ttl_days_override or ttl_days())).isoformat(),
              now.isoformat(), now.isoformat()))
         row = _fetch(cur, key)
         conn.commit()
@@ -269,6 +278,20 @@ def settle_for_deposit(cur, transaction_id: str, amount_cents: int,
         "settled_at = ?, updated_at = ? "
         "WHERE idempotency_key = ? AND status IN (?, ?)"),
         (SETTLED, transaction_id, now, now, row[0], *OPEN))
+    return cur.rowcount == 1
+
+
+def settle_stripe_intent(cur, key: str, transaction_id: str,
+                         now: str) -> bool:
+    """Settle ONE stripe intent against an injection the Injector has
+    ALREADY credited (caller verified the CREDITED row and a unique
+    payout-net match). Gross intent != net deposit by design; the
+    UNIQUE settled_transaction_id still stops double-settling."""
+    cur.execute(db.q(
+        "UPDATE deposit_intents SET status = ?, settled_transaction_id = ?, "
+        "settled_at = ?, updated_at = ? WHERE idempotency_key = ? AND "
+        "provider = 'stripe' AND status IN (?, ?)"),
+        (SETTLED, transaction_id, now, now, key, *OPEN))
     return cur.rowcount == 1
 
 

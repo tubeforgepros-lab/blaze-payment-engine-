@@ -574,3 +574,137 @@ Endpoints (operator key, production only, masked):
 `GET/POST /v1/mercury/invoices[/customers]`, `GET .../invoices/{id}`,
 `POST .../invoices/{id}/cancel`, and the signature-authenticated
 `POST /v1/mercury/webhooks/receiver`.
+
+
+## Stripe depositor — money TO Mercury (gated OFF, Injector still sole credit)
+
+Mercury's API cannot pull from another bank, so the real collection rail
+is: **Stripe hosted Checkout (card + US ACH Direct Debit) -> Stripe
+balance -> Stripe payout to the Mercury account the owner set in the
+Stripe Dashboard -> Mercury Injector sees the settled deposit and
+credits the ledger.** `stripe_depositor.py` writes NO ledger entry,
+ever: not on Checkout creation, PaymentIntent success, a signed
+webhook, or a paid payout (all tested). Only the Injector seeing real
+settled money in the confirmed Mercury source credits, exactly once.
+A payout to a wrong bank therefore shows up as missing, never as
+invented spendable money. Checkout (not raw PaymentIntents) because
+Blaze has no payer frontend and Stripe's hosted page collects the
+card/bank, runs Financial Connections or microdeposit verification,
+and takes the ACH mandate; bank/card numbers never touch Blaze. No
+Stripe SDK: documented form-encoded REST via stdlib, lockfile untouched.
+
+Gates/caps: `STRIPE_DEPOSITOR_ENABLED=false` default (zero Stripe
+calls, webhook 404s, tested); separate
+`STRIPE_MANUAL_PAYOUTS_ENABLED=false`; `STRIPE_ENV=test|live` must
+match the `sk_/rk_test_` vs `sk_/rk_live_` key type, live also requires
+Mercury production; $100 per session / $500 per UTC day / $100 manual
+payout defaults (`STRIPE_MAX_DEPOSIT_CENTS`,
+`STRIPE_DAILY_DEPOSIT_MAX_CENTS`, `STRIPE_MAX_MANUAL_PAYOUT_CENTS`;
+the deposit-intent order caps also apply), $0.50 minimum, 30-day
+intent TTL. Mercury transfers/payouts are untouched and stay false.
+Migration 11 is backward-safe tracking only; no env is required to deploy.
+
+Fees/timing (official Stripe, checked 2026-12-11; your Dashboard rates
+win): domestic cards 2.9% + $0.30, ACH Direct Debit 0.8% capped at
+$5.00 standard settlement (1.2% two-day, $1.50 instant bank validation,
+$4 failed, $15 disputed) — https://stripe.com/payments/pricing and
+https://stripe.com/pricing/local-payment-methods. US card funds are
+typically available 2 business days later, ACH Debit 4 business days,
+and the FIRST live payout typically completes within 7-14 days
+depending on industry/country/risk — https://docs.stripe.com/payments/balances
+and https://docs.stripe.com/payouts. ACH is delayed-notification and
+not guaranteed: up to 4 business days to success/failure, personal
+accounts can generally dispute up to 60 calendar days (business 2
+business days), final through the ACH network —
+https://docs.stripe.com/payments/ach-direct-debit. So $100 by card is
+about $96.80 net and $100 by ACH about $99.20 before any verification
+fee; Blaze never computes this itself, sync reads Stripe's balance
+transaction fee/net. Manual payouts typically arrive 1-4 business
+days after initiation (US same-day conditions in the payouts doc);
+automatic daily payouts are the recommended path and need no Blaze code.
+Webhook HMAC/tolerance: https://docs.stripe.com/webhooks. Idempotency:
+https://docs.stripe.com/docs/api/idempotent_requests.
+
+Matching, honestly: the intent is GROSS, Stripe deducts fees and may
+batch payments minus refunds/disputes into ONE payout, Mercury gets
+that NET — so stripe intents are excluded from the Injector's
+exact-amount matching. `POST /v1/stripe/depositor/reconcile` (local,
+zero calls) matches payout net == CREDITED Mercury injection only
+inside -2..+21 days and unique on both sides, and attributes one
+deposit/intent only when exactly one succeeded deposit's known net
+equals the whole payout. Batched/ambiguous money is already credited
+and spendable; only its label stays unmatched for a human. Test-mode
+records never match real deposits. A later ACH return/dispute can make
+the Stripe balance negative or be debited back; Mercury-side reversal
+is handled by the Injector's existing compensating entries, and money
+already spent downstream is the owner's liability — do not treat fresh
+ACH as final.
+
+Compliance boundary: this collects the owner's OWN business revenue
+into the owner's OWN Mercury account, with the business described to
+Stripe truthfully. It is NOT for pooling/holding/transmitting other
+people's money, personal or peer-to-peer transfers, or cash-advancing
+your own card / self-funding schemes to get around Stripe, card-network
+or bank rules; financial services, money transmission, wallets and
+similar models are restricted/prohibited or need Stripe's explicit
+approval — https://stripe.com/legal/restricted-businesses. Other
+people's money needs the right product (e.g. Connect), licences and
+written approvals, none of which this code pretends to have. Funding
+Mercury from your own other bank is still simplest as a plain bank
+ACH/wire push, which the Injector already credits with no Stripe fee.
+
+Owner setup (nothing here is done by code, no secret goes in chat/repo):
+1. In Stripe, activate the business truthfully; enable Cards and ACH
+   Direct Debit in payment-method settings.
+2. Dashboard payout/bank settings: add the confirmed Mercury Checking
+   (the Injector source) as the USD payout bank yourself; keep automatic
+   daily payouts. Blaze never sends or stores bank details.
+3. Create a restricted key if possible (Checkout Sessions write,
+   PaymentIntents read; Payouts write only if manual payouts are ever
+   wanted) — test key first.
+4. Create a webhook endpoint for
+   `https://<production-host>/v1/stripe/webhooks/receiver` with
+   checkout.session.completed/expired/async_payment_succeeded/
+   async_payment_failed, payment_intent.processing/succeeded/
+   payment_failed/canceled, charge.dispute.created, payout.created/
+   updated/paid/failed/canceled; copy its whsec_ secret.
+5. In Render only, set STRIPE_ENV=test, STRIPE_SECRET_KEY,
+   STRIPE_WEBHOOK_SECRET, STRIPE_CHECKOUT_SUCCESS_URL,
+   STRIPE_CHECKOUT_CANCEL_URL (https pages that say "payment received
+   by Stripe is not yet money in Mercury"), optional STRIPE_PRODUCT_NAME
+   (truthful product/service name), then STRIPE_DEPOSITOR_ENABLED=true.
+   Leave STRIPE_MANUAL_PAYOUTS_ENABLED=false.
+6. Test mode: create a small deposit, pay with Stripe test card/ACH,
+   confirm webhooks + sync fee/net, confirm the ledger did NOT move.
+7. Only then swap to live key + live webhook secret + STRIPE_ENV=live
+   (test and live secrets differ), one small real customer payment,
+   wait out settlement/first-payout delay, run the Injector, then
+   reconcile. Raise caps deliberately, never by default.
+
+Endpoints (operator key unless noted): `GET /v1/stripe/depositor/status`,
+`POST/GET /v1/stripe/depositor/deposits`, `GET .../deposits/{key}`,
+`POST .../deposits/{key}/sync`, `GET /v1/stripe/depositor/payouts`,
+`POST .../payouts/manual` (separate gate + confirm),
+`POST /v1/stripe/depositor/reconcile`, and signature-authenticated
+`POST /v1/stripe/webhooks/receiver` (raw-body HMAC-SHA256 v1,
+5-minute tolerance, event-ID dedupe, livemode check, records only).
+
+### The Injector is the source
+
+`mercury_injector_pool` (`injector.SOURCE`, registry in
+`money_sources.py`) is the ONE named funding source for production
+Blaze money. Stripe, a direct Mercury deposit and a Mercury AR invoice
+are arrival rails only — none is a spendable balance, none credits the
+ledger, and no seed/manual/pending source exists. Internal transfers
+(worker, `available_for_job`) and every movement rail
+(`execute_order`, `available_for_movement`) run an Injector cycle then
+draw only on that pool on top of the real Mercury balance, so an
+un-injected Mercury balance (drift/pending/older than lookback) is
+refused with no provider write — tested for both. `GET
+/v1/mercury/injector/sources` and `funding_source` in movements
+capabilities show per-rail enabled/configured/settled: Stripe settled
+is only payouts uniquely matched to Injector credits, the rest is one
+unattributed Mercury-deposit total, and invoices report
+`settled_cents: null` because stored Mercury fields cannot split them
+out honestly. Stripe matched + unattributed always equals credited
+deposits.

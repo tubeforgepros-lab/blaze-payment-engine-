@@ -122,4 +122,4 @@ def test_rate_limit(client,monkeypatch):
 def test_migrations_idempotent():
     mercury.init_mercury_db(); mercury.init_mercury_db()
     conn=db.get_conn(); cur=conn.cursor(); cur.execute("SELECT version FROM schema_migrations ORDER BY version")
-    assert [r[0] for r in cur.fetchall()]==[1,2,3,4,5,6,7,8,9,10]; conn.close()
+    assert [r[0] for r in cur.fetchall()]==[1,2,3,4,5,6,7,8,9,10,11]; conn.close()

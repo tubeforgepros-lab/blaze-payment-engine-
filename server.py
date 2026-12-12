@@ -34,8 +34,10 @@ import injector
 import mercury
 import mercury_services
 import mercury_worker
+import money_sources
 import movements
 import reconciliation
+import stripe_depositor
 import tasks
 
 logger = logging.getLogger("blaze")
@@ -933,3 +935,158 @@ async def invoices_update(invoice_id: str, payload: dict):
     _mercury_guard()
     return _movement_errors(
         lambda: mercury_services.update_invoice(invoice_id, payload))
+
+
+# --- Stripe depositor: collect -> Stripe payout -> Mercury Injector ----
+# OFF by default (zero Stripe calls, webhook 404). Nothing here credits
+# the ledger; only the Injector seeing the settled Mercury deposit does.
+# Payout bank is Dashboard-only. Design/compliance: stripe_depositor.py.
+
+class StripeDepositRequest(BaseModel):
+    idempotency_key: str = Field(min_length=8, max_length=128)
+    amount_cents: int = Field(gt=0, strict=True)
+    payment_method_types: list[str] | None = None
+
+
+class StripeManualPayoutRequest(BaseModel):
+    idempotency_key: str = Field(min_length=8, max_length=128)
+    amount_cents: int = Field(gt=0, strict=True)
+    confirm: bool = False
+
+
+def _stripe_errors(fn):
+    try:
+        return fn()
+    except db.IdempotencyConflict:
+        raise HTTPException(status_code=409, detail=(
+            "Idempotency key was already used with a different request."))
+    except stripe_depositor.StripeCapExceeded as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except stripe_depositor.StripeDisabled as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except deposit_intents.IntentCapExceeded as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except deposit_intents.IntentStateError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    except (stripe_depositor.StripeRejected,
+            stripe_depositor.StripeUnknown) as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+    except stripe_depositor.StripeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    except mercury.MercuryConfigError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+
+
+@app.get("/v1/stripe/depositor/status", dependencies=[Depends(require_operator)])
+async def stripe_status():
+    """Gates, mode, caps. No Stripe call, no secrets."""
+    return _stripe_errors(stripe_depositor.status)
+
+
+@app.post("/v1/stripe/depositor/deposits",
+          dependencies=[Depends(require_operator)])
+async def stripe_create_deposit(payload: StripeDepositRequest):
+    """Hosted Checkout link (card + US ACH) for one gross deposit
+    intent. Credits nothing; success at Stripe is not money in Mercury."""
+    _mercury_guard()
+    if not _KEY_RE.match(payload.idempotency_key):
+        raise HTTPException(status_code=422, detail="Invalid idempotency_key.")
+    deposit, created = _stripe_errors(lambda: stripe_depositor.create_deposit(
+        payload.idempotency_key, payload.amount_cents,
+        payload.payment_method_types))
+    if created:
+        mercury.audit("stripe_checkout_created",
+                      {"idempotency_key": payload.idempotency_key,
+                       "amount_cents": payload.amount_cents,
+                       "stripe_env": deposit["stripe_env"]})
+    return {**deposit, "created": created,
+            "mercury_transfers_enabled": mercury.transfers_enabled()}
+
+
+@app.get("/v1/stripe/depositor/deposits",
+         dependencies=[Depends(require_operator)])
+async def stripe_list_deposits():
+    _mercury_guard()
+    return {"deposits": stripe_depositor.list_deposits(),
+            "credits_ledger": False}
+
+
+@app.get("/v1/stripe/depositor/deposits/{idempotency_key}",
+         dependencies=[Depends(require_operator)])
+async def stripe_get_deposit(idempotency_key: str):
+    _mercury_guard()
+    deposit = stripe_depositor.get_deposit(idempotency_key)
+    if deposit is None:
+        raise HTTPException(status_code=404, detail="Stripe deposit not found.")
+    return deposit
+
+
+@app.post("/v1/stripe/depositor/deposits/{idempotency_key}/sync",
+          dependencies=[Depends(require_operator)])
+async def stripe_sync_deposit(idempotency_key: str):
+    """Read-only Stripe status + balance-transaction fee/net."""
+    _mercury_guard()
+    deposit = _stripe_errors(
+        lambda: stripe_depositor.sync_deposit(idempotency_key))
+    if deposit is None:
+        raise HTTPException(status_code=404, detail="Stripe deposit not found.")
+    return deposit
+
+
+@app.get("/v1/stripe/depositor/payouts",
+         dependencies=[Depends(require_operator)])
+async def stripe_list_payouts():
+    _mercury_guard()
+    return {"payouts": stripe_depositor.list_payouts(),
+            "credits_ledger": False}
+
+
+@app.post("/v1/stripe/depositor/payouts/manual",
+          dependencies=[Depends(require_operator)])
+async def stripe_manual_payout(payload: StripeManualPayoutRequest):
+    """Optional manual payout to the Dashboard bank: separate gate,
+    confirm=true, small cap. Automatic payouts need no endpoint."""
+    _mercury_guard()
+    if not _KEY_RE.match(payload.idempotency_key):
+        raise HTTPException(status_code=422, detail="Invalid idempotency_key.")
+    payout, created = _stripe_errors(
+        lambda: stripe_depositor.create_manual_payout(
+            payload.idempotency_key, payload.amount_cents, payload.confirm))
+    if created:
+        mercury.audit("stripe_manual_payout_created",
+                      {"idempotency_key": payload.idempotency_key,
+                       "amount_cents": payload.amount_cents,
+                       "stripe_env": payout["stripe_env"]})
+    return {**payout, "created": created}
+
+
+@app.post("/v1/stripe/depositor/reconcile",
+          dependencies=[Depends(require_operator)])
+async def stripe_reconcile():
+    """Local only: match payout NET to Injector credits, unique both
+    sides; batches stay honestly unmatched. Zero provider calls."""
+    _mercury_guard()
+    return _stripe_errors(stripe_depositor.reconcile)
+
+
+@app.post("/v1/stripe/webhooks/receiver")
+async def stripe_webhook_receiver(request: Request):
+    """Stripe calls this: Stripe-Signature is the auth. 404 unless the
+    depositor is enabled with a whsec_ secret. Records tracking only;
+    never credits, never calls Stripe or Mercury."""
+    if not stripe_depositor.webhooks_configured():
+        raise HTTPException(status_code=404, detail="Not found.")
+    try:
+        return stripe_depositor.receive_webhook(
+            await request.body(), request.headers.get("Stripe-Signature"))
+    except stripe_depositor.StripeError as exc:
+        raise HTTPException(status_code=401, detail=str(exc))
+
+
+@app.get("/v1/mercury/injector/sources", dependencies=[Depends(require_operator)])
+async def injector_sources():
+    """The Injector pool as sole source of Blaze money, plus per-arrival
+    -rail status (Stripe / direct deposit / invoice). No provider call,
+    no credit; see money_sources.py for attribution limits."""
+    _mercury_guard()
+    return money_sources.registry()

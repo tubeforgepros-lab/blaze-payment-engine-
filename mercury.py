@@ -493,6 +493,49 @@ def init_mercury_db() -> None:
                    event_type TEXT NOT NULL,
                    resource_id_masked TEXT,
                    received_at TEXT NOT NULL)"""],
+            # Stripe depositor (stripe_depositor.py): collection and
+            # payout TRACKING only -- no row here credits the ledger.
+            # Gross/fee/net are BIGINT cents; payout amount is net and
+            # mercury_transaction_id is UNIQUE so one Injector credit
+            # can never match two payouts. Bank/card details are never
+            # stored (Checkout + Dashboard hold them); provider IDs
+            # are internal and masked in APIs, checkout_url is the
+            # operator's pay link and single-record only.
+            11: ["""CREATE TABLE IF NOT EXISTS stripe_deposits (
+                   idempotency_key TEXT PRIMARY KEY,
+                   request_hash TEXT NOT NULL,
+                   stripe_env TEXT NOT NULL,
+                   amount_cents BIGINT NOT NULL CHECK (amount_cents > 0),
+                   currency TEXT NOT NULL,
+                   payment_method_types TEXT NOT NULL,
+                   status TEXT NOT NULL,
+                   checkout_session_id TEXT UNIQUE,
+                   checkout_url TEXT,
+                   payment_intent_id TEXT,
+                   fee_cents BIGINT,
+                   net_cents BIGINT,
+                   failure_reason TEXT,
+                   created_at TEXT NOT NULL,
+                   updated_at TEXT NOT NULL)""",
+                 """CREATE TABLE IF NOT EXISTS stripe_payouts (
+                   payout_id TEXT PRIMARY KEY,
+                   idempotency_key TEXT UNIQUE,
+                   stripe_env TEXT NOT NULL,
+                   amount_cents BIGINT NOT NULL,
+                   currency TEXT NOT NULL,
+                   status TEXT NOT NULL,
+                   automatic INTEGER,
+                   provider_created_at TEXT,
+                   arrival_date TEXT,
+                   mercury_transaction_id TEXT UNIQUE,
+                   matched_at TEXT,
+                   created_at TEXT NOT NULL,
+                   updated_at TEXT NOT NULL)""",
+                 """CREATE TABLE IF NOT EXISTS stripe_webhook_events (
+                   event_id TEXT PRIMARY KEY,
+                   event_type TEXT NOT NULL,
+                   resource_id_masked TEXT,
+                   received_at TEXT NOT NULL)"""],
         }
         for version in sorted(migrations):
             if version not in applied:

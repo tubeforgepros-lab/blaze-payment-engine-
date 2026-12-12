@@ -97,6 +97,7 @@ from datetime import datetime, timedelta, timezone
 import db
 import injector
 import mercury
+import money_sources
 
 CREATED = "CREATED"            # local order only: no hold, no call
 APPROVED = "APPROVED"          # local operator approval: hold ACTIVE
@@ -287,6 +288,7 @@ def capabilities() -> dict:
             "daily_max_cents": daily_max_cents(),
             "caps_apply_to": "amount_cents + fee_cents",
             "rails": rows,
+            "funding_source": money_sources.registry(),
             "honest_state": "All external movement is disabled by default "
                             "and no code creates dollars; at a $0 balance "
                             "there is nothing to move."}
@@ -677,7 +679,7 @@ def execute_order(key):
     if mercury.dollars_to_cents(source.get("availableBalance", 0)) < total:
         return fail("Insufficient Mercury balance.")
     if injector.available_for_movement(key) < total:
-        return fail("Insufficient injected ledger balance: no credited "
+        return fail("Insufficient Injector pool source (injected ledger) balance: no credited "
                     "Mercury deposit covers this movement once every "
                     "other pool hold is counted.")
     r = RAILS[order["rail"]]

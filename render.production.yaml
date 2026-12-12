@@ -28,6 +28,10 @@ services:
       - {key: WEBHOOKS_ENABLED, value: "false"}
       - {key: MOVEMENT_MAX_CENTS, value: "100"}
       - {key: MOVEMENT_DAILY_MAX_CENTS, value: "100"}
+      # Stripe depositor off; owner adds keys in Render only (README).
+      - {key: STRIPE_DEPOSITOR_ENABLED, value: "false"}
+      - {key: STRIPE_MANUAL_PAYOUTS_ENABLED, value: "false"}
+      - {key: STRIPE_ENV, value: test}
       - {key: DATABASE_URL, sync: false}
       - {key: BLAZE_API_KEY, sync: false}
       - {key: MERCURY_PRODUCTION_TOKEN, sync: false}

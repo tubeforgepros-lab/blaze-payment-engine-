@@ -74,6 +74,11 @@ import mercury
 
 logger = logging.getLogger("blaze.injector")
 
+# The one named funding source for all production Blaze money
+# (money_sources.py registry). Arrival rails -- Stripe, direct
+# deposit, invoice -- credit nothing; transfers and movements draw
+# only on this pool.
+SOURCE = "mercury_injector_pool"
 PENDING = "PENDING"    # seen at Mercury, not credited
 CREDITED = "CREDITED"  # sent deposit, in the ledger exactly once
 RECORDED = "RECORDED"  # sent external outflow, in the ledger exactly once
@@ -517,7 +522,8 @@ def pool_balance() -> dict:
     cents = lambda status: totals.get(status, {}).get("amount_cents", 0)
     reserved, spent = cents(mercury.HOLD_ACTIVE), cents(mercury.HOLD_SPENT)
     held = deposits + outflows - spent
-    return {"currency": db.CURRENCY, "environment": "production",
+    return {"source": SOURCE, "sole_funding_source": True,
+            "currency": db.CURRENCY, "environment": "production",
             "holding_limit_cents": None,
             "held_cents": held,
             "available_cents": held - reserved,
