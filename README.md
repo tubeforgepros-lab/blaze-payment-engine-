@@ -783,3 +783,121 @@ deploys and with transfers/gates off: `GET /v1/mercury/accounts`, take
 that account's `account_ref`, `POST .../accounts/enroll` with
 `confirm: true`, then run one Injector cycle and check its per-account
 drift is zero before trusting its pool.
+
+### Injector Automation: self-contained engine, real dollars only
+
+**The engine runs by itself; dollars must be real.** The rules, trigger
+claims, queueing and background cycle all live inside Blaze
+(`injector_automation.py`, migration 13) — no external deposit service,
+scheduler or provider is needed to run it. Every Injector cycle evaluates
+automation behind the scenes after crediting, and the worker injects
+first, so a queued internal job can be sent by the same worker cycle.
+What no code can self-contain is money: production sending still requires
+a real Mercury balance **and** real injected available money in that one
+account. There is no seed, no fake credit and no simulation endpoint;
+automation writes no ledger entry at all and the Injector stays the sole
+credit authority. At $0 every rule does nothing (tested). Dry-run records
+what a rule *would* do with real credited money and queues/moves nothing;
+it invents no balance. Sandbox is refused (dummy money, production pool
+only).
+
+Automation makes **no provider call, ever**. A live firing only queues
+locally through the existing paths: `internal_transfer` creates the
+existing durable job + pool hold (and needs
+`MERCURY_TRANSFERS_ENABLED=true`, exactly like the operator endpoint; the
+worker re-checks the real Mercury balance and the Injector pool before
+sending). Every external/approval rail (ACH, domestic/international wire,
+RTP, check, approval variants) fires only while its existing master +
+rail + approval gates are all on, and even then only creates a `CREATED`
+movement order — no hold, no Mercury call, **never auto-approved or
+auto-executed**. A human still approves with `confirm: true` and execution
+re-checks every gate, cap, real balance and pool. No gate or approval can
+be bypassed (tested).
+
+Safety, exactly:
+
+- `INJECTOR_AUTOMATION_ENABLED=false` by default — a hard kill switch:
+  zero queueing, zero events, zero provider writes. Rules are created
+  **disabled and immutable** (a change is a new rule, so dry-run can never
+  quietly become live); create/enable/disable each need `confirm: true`.
+  Note: turning the kill switch or a rail gate on later can fire triggers
+  that were blocked while it was off — disable the rule itself if you do
+  not want that. Enabling a rule re-arms it from now: an injection rule
+  never fires on history or on deposits that landed while disabled.
+- Triggers: `injection` (one newly credited settled deposit in the source
+  account) or `threshold` (that account's available at/above
+  `threshold_cents`, durable hysteresis — firing disarms it, it rearms
+  only after available is seen below the threshold, so a parked balance
+  cannot loop; a threshold rule may fire on the current balance when
+  enabled). Blaze's own settled internal credits and manual
+  `internalTransfer` credits never trigger unless the rule explicitly sets
+  `allow_internal_credits: true`.
+- Exactly once: a database claim (`UNIQUE(rule_id, trigger_key)`, stored
+  amount, deterministic action idempotency key) commits before queueing; a
+  crash in between resumes the same claim through the idempotent job/order
+  create. Transient blocks (gate off, cooldown, cap, keep-balance,
+  unenrolled) claim and consume nothing. One firing per rule per
+  evaluation, `cooldown_seconds` defers rather than drops, one
+  cross-process lock, and one rule's error never stops the others or the
+  Injector crediting before it. Rule changes, firings and blocks are
+  audited, masked.
+- Amounts are integer cents, per account, holds already reserved (two
+  rules cannot spend the same injected dollar). Fixed is never silently
+  changed — above the effective cap or spendable balance it blocks.
+  Percent (`percent_basis_points`, 5000 = 50% of the injection, or of
+  available for a threshold) is clamped to the cap and spendable.
+  Spendable is available − `min_keep_cents` − fee. Effective caps are the
+  **minimum** of the automation caps and the existing transfer/movement
+  caps, and the existing daily caps are enforced again at queue time.
+
+Exact env (all optional; these are the code defaults):
+
+```text
+INJECTOR_AUTOMATION_ENABLED=false
+INJECTOR_AUTOMATION_MAX_CENTS=100
+INJECTOR_AUTOMATION_DAILY_MAX_CENTS=100
+```
+
+Plus the existing gates, unchanged and still off by default:
+`MERCURY_TRANSFERS_ENABLED=false`, `MERCURY_MAX_TRANSFER_CENTS=100`,
+`MERCURY_DAILY_MAX_CENTS=100`, all `MOVEMENT*_ENABLED=false`,
+`MOVEMENT_MAX_CENTS=100`, `MOVEMENT_DAILY_MAX_CENTS=100`.
+
+Endpoints (operator key, masked, no provider call): `GET
+/v1/mercury/injector/automation/status`, `POST/GET .../automation/rules`,
+`GET .../automation/rules/{rule_id}`, `POST .../rules/{rule_id}/enable` /
+`.../disable` (`{confirm: true}`), `GET .../automation/events`, and `POST
+.../automation/run-once` (evaluate the current pool now; the Injector
+cycle already does this). Also `python injector_automation.py --once`.
+
+Example — when Checking ••9147 gets a real settled deposit, move $1 to
+Savings ••5041 (refs from `GET /v1/mercury/injector/accounts`; start with
+`"dry_run": true` in a first rule, watch `.../automation/events`, then
+make a separate live rule):
+
+```json
+POST /v1/mercury/injector/automation/rules
+{"rule_id": "checking-to-savings-1", "trigger_type": "injection",
+ "source_account_ref": "<9147 account_ref>",
+ "destination_account_ref": "<5041 account_ref>",
+ "action_rail": "internal_transfer", "fixed_amount_cents": 100,
+ "min_keep_cents": 0, "cooldown_seconds": 0, "dry_run": true,
+ "confirm": true}
+POST /v1/mercury/injector/automation/rules/checking-to-savings-1/enable
+{"confirm": true}
+```
+
+Live enabling is an owner decision, not a deploy: it requires a **funded
+account** (real settled money the Injector has credited) and Gelgem's
+**explicit approval of the specific rule and amount**, then
+`INJECTOR_AUTOMATION_ENABLED=true` plus the rail's own gate (for internal,
+`MERCURY_TRANSFERS_ENABLED=true`) for the window — and turning gates back
+off after. Nothing here enables anything live.
+
+Free Render limitation, unchanged: the free web service has no always-on
+background process, so "behind the scenes" runs when a cycle is triggered
+— `POST /v1/mercury/injector/run-once` (credit + evaluate),
+`POST /v1/mercury/worker/run-once` (credit + evaluate + send at most one
+queued job), or `POST .../automation/run-once`. A Render cron/worker would
+make it truly periodic; both are paid, neither is created here, and the
+owner approves any purchase first.

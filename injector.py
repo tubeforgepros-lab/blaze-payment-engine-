@@ -677,6 +677,14 @@ def available_for_job(job: dict) -> int:
     return _account_base(account_id) - reserved
 
 
+def available_cents(account_id: str) -> int | None:
+    """One enrolled account's available (held - reserved) cents, or
+    None if it is not enrolled. Never pooled across accounts."""
+    row = next((r for r in _enrolled()
+                if r["account_id"] == account_id), None)
+    return _account_pool(row)["available_cents"] if row else None
+
+
 def _account_pool(row: dict) -> dict:
     account_id = row["account_id"]
     deposits = injected_deposits_cents(account_id)
@@ -841,14 +849,14 @@ class _CycleLock:
     idempotent credits make a skipped cycle harmless.
     """
 
-    def __init__(self, conn=None, handle=None):
-        self.conn, self.handle = conn, handle
+    def __init__(self, conn=None, handle=None, key=_CYCLE_LOCK):
+        self.conn, self.handle, self.key = conn, handle, key
 
     def release(self) -> None:
         try:
             if self.conn is not None:
                 self.conn.cursor().execute(
-                    db.q("SELECT pg_advisory_unlock(?)"), (_CYCLE_LOCK,))
+                    db.q("SELECT pg_advisory_unlock(?)"), (self.key,))
                 self.conn.commit()
                 self.conn.close()
             if self.handle is not None:
@@ -857,20 +865,20 @@ class _CycleLock:
             pass
 
 
-def _acquire_cycle_lock() -> _CycleLock | None:
+def _acquire_cycle_lock(key=_CYCLE_LOCK, name="injector") -> _CycleLock | None:
     if db.database_url():
         conn = db.get_conn()
         cur = conn.cursor()
-        cur.execute(db.q("SELECT pg_try_advisory_lock(?)"), (_CYCLE_LOCK,))
+        cur.execute(db.q("SELECT pg_try_advisory_lock(?)"), (key,))
         if not cur.fetchone()[0]:
             conn.close()
             return None
         conn.commit()  # session lock survives; do not idle in a txn
-        return _CycleLock(conn=conn)
+        return _CycleLock(conn=conn, key=key)
     import fcntl
     path = db.sqlite_path()
-    handle = open("/tmp/blaze-injector.lock" if path == ":memory:"
-                  else path + ".injector.lock", "a+")
+    handle = open(f"/tmp/blaze-{name}.lock" if path == ":memory:"
+                  else path + f".{name}.lock", "a+")
     try:
         fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
@@ -1078,6 +1086,20 @@ def _cycle(provider, config) -> dict:
                                    "outcomes": a_counts}
         seen += a_seen; pages_read += a_pages; truncated |= a_truncated
     internal = settle_internal_transfers()
+    # Self-contained automation (injector_automation.py), after every
+    # credit and internal settlement, before reconciliation so holds
+    # it queues are in the figures. Off by default; it makes no
+    # provider call and credits nothing. Any automation failure is
+    # reported by class and can never break or undo Injector crediting.
+    try:
+        import injector_automation
+        automation = injector_automation.evaluate()
+    except Exception as exc:
+        logger.exception("Injector automation failed; credits stand")
+        automation = {"enabled": None, "error_class": type(exc).__name__,
+                      "detail": "Automation failed; Injector credits "
+                                "are unaffected and nothing was retried "
+                                "blindly (claims resume next cycle)."}
     recon = reconciliation(balances=balances)
     for row, account in zip(rows, recon["accounts"]):
         account.update(per_account[row["account_id"]])
@@ -1089,7 +1111,7 @@ def _cycle(provider, config) -> dict:
                "transactions_seen": seen, "pages_read": pages_read,
                "truncated": truncated, "outcomes": counts,
                "intents_settled": settled,
-               "internal_transfers": internal,
+               "internal_transfers": internal, "automation": automation,
                "transfers_enabled": mercury.transfers_enabled(),
                **recon}
     mercury.audit("injector_run_once",

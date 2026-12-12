@@ -623,6 +623,56 @@ def init_mercury_db() -> None:
                      WHERE environment='production')
                     WHERE destination_account_id IS NULL
                       AND environment='production'"""],
+            # Injector Automation (injector_automation.py): durable
+            # operator rules (disabled on creation, immutable) and
+            # exactly-once claims. UNIQUE(rule_id, trigger_key) is the
+            # database guarantee that one injection / threshold
+            # crossing fires a rule at most once; action_key is the
+            # deterministic job/order idempotency key, so a crash
+            # between claim and queue resumes the same action, never a
+            # second one. No money is stored or created here: amounts
+            # are instructions against the Injector pool only.
+            13: ["""CREATE TABLE IF NOT EXISTS injector_automation_rules (
+                   rule_id TEXT PRIMARY KEY,
+                   request_hash TEXT NOT NULL,
+                   environment TEXT NOT NULL,
+                   enabled INTEGER NOT NULL DEFAULT 0,
+                   dry_run INTEGER NOT NULL DEFAULT 0,
+                   trigger_type TEXT NOT NULL,
+                   source_account_id TEXT NOT NULL,
+                   action_rail TEXT NOT NULL,
+                   destination_account_id TEXT,
+                   recipient_id TEXT,
+                   purpose_category TEXT,
+                   purpose_additional_info TEXT,
+                   charge_type TEXT,
+                   fixed_amount_cents BIGINT,
+                   percent_basis_points INTEGER,
+                   min_keep_cents BIGINT NOT NULL DEFAULT 0,
+                   threshold_cents BIGINT,
+                   threshold_armed INTEGER NOT NULL DEFAULT 1,
+                   threshold_epoch BIGINT NOT NULL DEFAULT 0,
+                   cooldown_seconds BIGINT NOT NULL DEFAULT 0,
+                   allow_internal_credits INTEGER NOT NULL DEFAULT 0,
+                   armed_at TEXT NOT NULL,
+                   last_fired_at TEXT,
+                   created_at TEXT NOT NULL,
+                   updated_at TEXT NOT NULL)""",
+                 """CREATE TABLE IF NOT EXISTS injector_automation_events (
+                   event_id TEXT PRIMARY KEY,
+                   rule_id TEXT NOT NULL,
+                   trigger_key TEXT NOT NULL,
+                   trigger_type TEXT NOT NULL,
+                   status TEXT NOT NULL,
+                   amount_cents BIGINT NOT NULL CHECK (amount_cents > 0),
+                   available_cents BIGINT NOT NULL,
+                   action_key TEXT NOT NULL UNIQUE,
+                   detail TEXT NOT NULL,
+                   created_at TEXT NOT NULL,
+                   updated_at TEXT NOT NULL,
+                   UNIQUE (rule_id, trigger_key))""",
+                 """CREATE INDEX IF NOT EXISTS injector_automation_events_rule
+                    ON injector_automation_events (rule_id, created_at)"""],
         }
         for version in sorted(migrations):
             if version not in applied:

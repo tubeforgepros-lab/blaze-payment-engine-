@@ -31,6 +31,7 @@ import db
 import deposit_intents
 import deposit_providers
 import injector
+import injector_automation
 import mercury
 import mercury_services
 import mercury_worker
@@ -1178,3 +1179,130 @@ async def injector_source_capabilities():
         return movements.source_capabilities()
     except mercury.MercuryConfigError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
+
+
+# --- Injector Automation: self-contained rules, real money only ----------
+# Kill switch INJECTOR_AUTOMATION_ENABLED=false by default; rules are
+# created disabled and immutable, confirm=true to create/enable/disable.
+# Automation calls no provider and credits nothing: internal firings
+# queue the existing job+hold, external firings create a CREATED order
+# a human must still approve. See injector_automation.py.
+
+class AutomationRuleRequest(BaseModel):
+    rule_id: str = Field(min_length=8, max_length=64)
+    trigger_type: str
+    source_account_ref: str = Field(min_length=16, max_length=16)
+    action_rail: str = "internal_transfer"
+    destination_account_ref: str | None = Field(default=None, min_length=16,
+                                                max_length=16)
+    recipient_id: str | None = None
+    purpose_category: str | None = None
+    purpose_additional_info: str | None = Field(default=None, max_length=280)
+    charge_type: str | None = None
+    fixed_amount_cents: int | None = Field(default=None, gt=0, strict=True)
+    percent_basis_points: int | None = Field(default=None, strict=True)
+    min_keep_cents: int = Field(default=0, ge=0, strict=True)
+    threshold_cents: int | None = Field(default=None, gt=0, strict=True)
+    cooldown_seconds: int = Field(default=0, ge=0, strict=True)
+    allow_internal_credits: bool = False
+    dry_run: bool = False
+    confirm: bool = False
+
+
+def _automation_errors(fn):
+    try:
+        return fn()
+    except db.IdempotencyConflict:
+        raise HTTPException(status_code=409, detail=(
+            "rule_id was already used with a different rule. Rules are "
+            "immutable; create a new rule_id."))
+    except injector_automation.AutomationError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    except movements.MovementError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    except mercury.MercuryConfigError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+
+
+@app.get("/v1/mercury/injector/automation/status",
+         dependencies=[Depends(require_operator)])
+async def automation_status():
+    """Kill switch, caps, gates, rule counts. No provider call."""
+    _mercury_guard()
+    return _automation_errors(injector_automation.status)
+
+
+@app.post("/v1/mercury/injector/automation/rules",
+          dependencies=[Depends(require_operator)])
+async def automation_create_rule(payload: AutomationRuleRequest):
+    """Create one DISABLED rule (confirm=true). Queues/moves nothing."""
+    _mercury_guard()
+    fields = payload.model_dump()
+    rule, created = _automation_errors(
+        lambda: injector_automation.create_rule(**fields))
+    return {**rule, "created": created,
+            "automation_enabled": injector_automation.automation_enabled(),
+            "detail": "Disabled. Enable it explicitly; the kill switch, "
+                      "rail gates, caps and real injected money still "
+                      "all apply."}
+
+
+@app.get("/v1/mercury/injector/automation/rules",
+         dependencies=[Depends(require_operator)])
+async def automation_list_rules():
+    _mercury_guard()
+    return {"rules": _automation_errors(injector_automation.list_rules),
+            "automation_enabled": injector_automation.automation_enabled()}
+
+
+@app.get("/v1/mercury/injector/automation/rules/{rule_id}",
+         dependencies=[Depends(require_operator)])
+async def automation_get_rule(rule_id: str):
+    _mercury_guard()
+    rule = _automation_errors(
+        lambda: injector_automation.get_rule(rule_id))
+    if rule is None:
+        raise HTTPException(status_code=404, detail="Automation rule not found.")
+    return rule
+
+
+@app.post("/v1/mercury/injector/automation/rules/{rule_id}/enable",
+          dependencies=[Depends(require_operator)])
+async def automation_enable_rule(rule_id: str, payload: ConfirmRequest):
+    """Enable (confirm=true). Injection rules re-arm from now, never
+    on history; nothing moves until every gate and real money align."""
+    _mercury_guard()
+    rule = _automation_errors(lambda: injector_automation.enable_rule(
+        rule_id, confirm=payload.confirm))
+    if rule is None:
+        raise HTTPException(status_code=404, detail="Automation rule not found.")
+    return rule
+
+
+@app.post("/v1/mercury/injector/automation/rules/{rule_id}/disable",
+          dependencies=[Depends(require_operator)])
+async def automation_disable_rule(rule_id: str, payload: ConfirmRequest):
+    _mercury_guard()
+    rule = _automation_errors(lambda: injector_automation.disable_rule(
+        rule_id, confirm=payload.confirm))
+    if rule is None:
+        raise HTTPException(status_code=404, detail="Automation rule not found.")
+    return rule
+
+
+@app.get("/v1/mercury/injector/automation/events",
+         dependencies=[Depends(require_operator)])
+async def automation_events(rule_id: str | None = None):
+    """Masked exactly-once claims/firings/dry-runs. No provider call."""
+    _mercury_guard()
+    return {"events": _automation_errors(
+        lambda: injector_automation.list_events(rule_id=rule_id))}
+
+
+@app.post("/v1/mercury/injector/automation/run-once",
+          dependencies=[Depends(require_operator)])
+async def automation_run_once():
+    """Evaluate enabled rules against the current pool now. No provider
+    call; the Injector cycle already does this behind the scenes."""
+    _mercury_guard()
+    return _automation_errors(injector_automation.evaluate)
