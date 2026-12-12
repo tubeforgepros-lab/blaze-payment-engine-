@@ -1,7 +1,7 @@
-"""Blaze background worker: Mercury sandbox internal transfers.
+"""Blaze background worker: Mercury internal transfers.
 
 One cycle: reconcile open jobs, then claim at most one QUEUED job,
-check the real Mercury sandbox balance and cap, call POST /transfer
+check the Mercury balance and cap, call POST /transfer
 exactly once with the job's idempotency key, and record both legs.
 Ambiguous outcomes become UNKNOWN and are never retried automatically;
 only provider evidence (sync) or a human may resolve them.
@@ -12,7 +12,8 @@ Run forever:     python mercury_worker.py [--interval 30]
 A separate Render background worker has no free plan (smallest listed
 about $7/month, recheck before buying); until Gelgem approves that,
 POST /v1/mercury/worker/run-once runs the same cycle from Swagger.
-Sandbox only; MERCURY_TRANSFERS_ENABLED=false stops all transfers.
+Sandbox by default; production needs every gate in mercury.py.
+MERCURY_TRANSFERS_ENABLED=false stops all transfers.
 """
 
 from __future__ import annotations
@@ -81,7 +82,7 @@ def sync_job(key: str) -> dict | None:
 
 def run_once() -> dict:
     """One worker cycle. Returns a summary with no secrets."""
-    mercury.ensure_sandbox()
+    mercury.validate_environment()
     synced = [sync_job(j["idempotency_key"])["idempotency_key"]
               for j in mercury.list_jobs((mercury.SUBMITTED, mercury.UNKNOWN))]
     if not mercury.transfers_enabled():
@@ -90,7 +91,7 @@ def run_once() -> dict:
     config = mercury.configured_accounts()
     if config is None:
         raise mercury.MercuryConfigError(
-            "Mercury sandbox is not set up; run POST /v1/mercury/sandbox/setup.")
+            "Mercury accounts are not configured for this environment.")
     job = mercury.claim_next_queued()
     if job is None:
         return {"transfers_enabled": True, "synced": synced, "processed": None}
@@ -119,7 +120,7 @@ def run_once() -> dict:
                 "processed": fail("Configured Mercury account not found.")}
     if mercury.dollars_to_cents(source.get("availableBalance", 0)) < job["amount_cents"]:
         return {"transfers_enabled": True, "synced": synced,
-                "processed": fail("Insufficient Mercury sandbox balance.")}
+                "processed": fail("Insufficient Mercury balance.")}
     try:
         result = mercury.create_transfer(config["source_account_id"],
                                          config["destination_account_id"],
@@ -158,3 +159,12 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+
+def reconcile() -> dict:
+    """Sync open jobs only; creates no transfer, safe with transfers off."""
+    mercury.validate_environment()
+    synced = [sync_job(j["idempotency_key"]) for j in
+              mercury.list_jobs((mercury.SUBMITTED, mercury.UNKNOWN))]
+    mercury.audit("reconciliation_run", {"jobs": len(synced)})
+    return {"synced": synced, "summary": mercury.reconciliation_summary()}

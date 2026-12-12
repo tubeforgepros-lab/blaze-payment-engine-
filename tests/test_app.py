@@ -58,7 +58,7 @@ def test_route_table_unique_and_dead_rails_gone():
 
 
 def test_health_public_and_fresh_db_is_zero(client):
-    assert client.get("/health").json() == {"status": "ok", "payouts_enabled": False}
+    assert client.get("/health").json() == {"status": "ok", "payouts_enabled": False, "mercury_environment": "sandbox", "mercury_transfers_enabled": False}
     assert balance_cents() == 0
 
 

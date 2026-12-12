@@ -317,3 +317,45 @@ Caveats: sandbox account count/balances, IP-whitelist enforcement,
 replay response, leg status timing and debit sign are all to be
 observed in the first sandbox run; the code defends against each
 (masked responses, absolute amount check, UNKNOWN on ambiguity).
+
+## Mercury production code (NOT deployed, no money moved)
+
+Default remains sandbox, transfers off. Production requires a separate
+service and paid Postgres (plan estimate about $6.30/month; **not purchased**,
+confirm in Render first), `MERCURY_ENV=production`,
+`MERCURY_PRODUCTION_ENABLED=true`, distinct `MERCURY_PRODUCTION_TOKEN`
+(type-checked), no sandbox/Plaid secrets, and `PAYOUTS_ENABLED=false`.
+Base URL is fixed to `https://api.mercury.com/api/v1`. Plaid/sandbox routes
+and docs are disabled in production (`DOCS_ENABLED=true` only for a short,
+deliberate operator window; API key still required). Defaults: $1 per
+transfer and $1/day UTC, transfers off, 60 requests/minute/path/IP.
+
+Exact later sequence, each gate separately approved:
+1. Create separate production service + paid Postgres from
+   `render.production.yaml`, transfers off, no token. Verify backups and a
+   tested restore (not done in code tranche).
+2. Owner creates least-privilege Custom Mercury token (SendMoney + account/
+   transaction read, Render CIDRs) and enters it only in Render.
+3. `GET /v1/mercury/diagnostic`, then `GET /v1/mercury/accounts` (masked;
+   opaque `account_ref`). Owner chooses source/destination and calls
+   `POST /v1/mercury/production/confirm-accounts` with both refs and
+   `confirm:true`, transfers off. Same routing/active checks freeze pair.
+4. Only after explicit approval of one real $1: transfers on, queue
+   `mercury-prod-1` (100 cents), worker run-once once, sync, repeat queue to
+   prove no double-pay, transfers off, verify Mercury dashboard.
+5. `POST /v1/mercury/reconciliation/sync` never creates transfers.
+   Audit: `GET /v1/mercury/audit`.
+
+UNKNOWN drill: turn transfers off, check Mercury dashboard for the Blaze
+note/idempotency key before any new job. If absent, resolve
+`not_executed`; if present, resolve `executed` with both transaction IDs,
+then sync. Endpoint: `POST /v1/mercury/transfers/{key}/resolve-unknown`
+with `confirm:true`. Never auto-retry.
+
+Env: `DATABASE_URL`, `BLAZE_API_KEY`, `MERCURY_PRODUCTION_TOKEN`,
+`MERCURY_MAX_TRANSFER_CENTS=100`, `MERCURY_DAILY_MAX_CENTS=100`,
+`DOCS_ENABLED=false`, `BLAZE_RATE_LIMIT_PER_MINUTE=60`.
+Dependencies: `pip install --require-hashes -r requirements.lock`.
+CI workflow exists locally but GitHub App workflows permission was previously
+refused, so CI is not claimed enabled. Alerts/cron and backup-restore drill
+belong to deployment tranche.

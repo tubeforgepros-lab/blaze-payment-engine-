@@ -20,8 +20,11 @@ import json
 import logging
 import os
 import re
+import time
+from collections import defaultdict, deque
 
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 import db
@@ -32,6 +35,33 @@ import tasks
 
 logger = logging.getLogger("blaze")
 app = FastAPI(title="Blaze Payment Engine")
+_rate_hits = defaultdict(deque)
+
+def reset_rate_limits():
+    _rate_hits.clear()
+
+@app.middleware("http")
+async def safety_middleware(request: Request, call_next):
+    # Docs advertise the surface: off in production unless explicitly on
+    # for a short operator window. Endpoints still require the API key.
+    if (mercury.is_production() and request.url.path in ("/docs", "/redoc", "/openapi.json")
+            and (os.getenv("DOCS_ENABLED") or "").lower() != "true"):
+        return JSONResponse({"detail": "Not found."}, status_code=404)
+    if request.url.path != "/health":
+        try: limit = int(os.getenv("BLAZE_RATE_LIMIT_PER_MINUTE", "60"))
+        except ValueError: limit = 60
+        now = time.monotonic(); key = (request.client.host if request.client else "?", request.url.path)
+        hits = _rate_hits[key]
+        while hits and hits[0] <= now - 60: hits.popleft()
+        if len(hits) >= max(limit, 1):
+            return JSONResponse({"detail": "Rate limit exceeded."}, status_code=429)
+        hits.append(now)
+    return await call_next(request)
+
+def _refuse_production():
+    if mercury.is_production():
+        raise HTTPException(status_code=403, detail="Plaid/sandbox routes are disabled in Mercury production.")
+
 
 # Indirection so tests can substitute a mock; never a live provider.
 payout_executor = tasks.execute_plaid_payout
@@ -82,7 +112,9 @@ class SandboxFundRequest(BaseModel):
 
 @app.get("/health")
 async def health():
-    return {"status": "ok", "payouts_enabled": payouts_enabled()}
+    return {"status": "ok", "payouts_enabled": payouts_enabled(),
+            "mercury_environment": mercury.mercury_env(),
+            "mercury_transfers_enabled": mercury.transfers_enabled()}
 
 
 @app.get("/ready", dependencies=[Depends(require_operator)])
@@ -93,11 +125,13 @@ async def ready():
 
 @app.get("/v1/ledger/balances", dependencies=[Depends(require_operator)])
 async def get_ledger_balances():
+    _refuse_production()
     return db.balances()
 
 
 @app.get("/v1/payouts/{idempotency_key}", dependencies=[Depends(require_operator)])
 async def get_payout(idempotency_key: str):
+    _refuse_production()
     db.init_db()
     job = db.get_job(idempotency_key)
     if job is None:
@@ -107,6 +141,7 @@ async def get_payout(idempotency_key: str):
 
 @app.post("/v1/payouts", dependencies=[Depends(require_operator)])
 async def create_payout(payload: PayoutRequest):
+    _refuse_production()
     if not _KEY_RE.match(payload.idempotency_key):
         raise HTTPException(status_code=422, detail="Invalid idempotency_key.")
     if payload.amount_cents > max_payout_cents():
@@ -175,6 +210,7 @@ async def create_payout(payload: PayoutRequest):
 
 @app.post("/v1/payouts/{idempotency_key}/sync", dependencies=[Depends(require_operator)])
 async def sync_payout(idempotency_key: str):
+    _refuse_production()
     """Read provider status and reconcile one job. Never creates a transfer."""
     db.init_db()
     job = reconciliation.sync_job(idempotency_key)
@@ -185,16 +221,19 @@ async def sync_payout(idempotency_key: str):
 
 @app.post("/v1/reconciliation/sync", dependencies=[Depends(require_operator)])
 async def sync_reconciliation():
+    _refuse_production()
     return reconciliation.sync_open_jobs()
 
 
 @app.get("/v1/reconciliation", dependencies=[Depends(require_operator)])
 async def get_reconciliation():
+    _refuse_production()
     return db.reconciliation_summary()
 
 
 @app.post("/v1/sandbox/setup", dependencies=[Depends(require_operator)])
 async def sandbox_setup():
+    _refuse_production()
     """One-time sandbox test-item setup. Idempotent; never returns a token.
 
     Refused outside PLAID_ENV=sandbox. If a destination is already
@@ -226,6 +265,7 @@ async def sandbox_setup():
 
 @app.post("/v1/sandbox/fund", dependencies=[Depends(require_operator)])
 async def sandbox_fund(payload: SandboxFundRequest):
+    _refuse_production()
     """Fund the pool with fake sandbox money. Never touches Plaid.
 
     Same audited, idempotent-by-reference ledger entry as
@@ -263,6 +303,7 @@ async def sandbox_fund(payload: SandboxFundRequest):
 @app.post("/v1/sandbox/payouts/{idempotency_key}/simulate-settled",
           dependencies=[Depends(require_operator)])
 async def sandbox_simulate_settled(idempotency_key: str):
+    _refuse_production()
     """Simulate Plaid sandbox settlement for one existing payout.
 
     Operator only, refused outside PLAID_ENV=sandbox, and deliberately
@@ -309,7 +350,7 @@ async def sandbox_simulate_settled(idempotency_key: str):
 
 def _mercury_guard():
     try:
-        mercury.ensure_sandbox()
+        mercury.validate_environment()
     except mercury.MercuryConfigError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
 
@@ -317,6 +358,7 @@ def _mercury_guard():
 @app.get("/v1/mercury/status", dependencies=[Depends(require_operator)])
 async def mercury_status():
     """Setup check. No provider call, no secrets, account IDs masked."""
+    _mercury_guard()
     config = None
     try:
         config = mercury.configured_accounts()
@@ -324,11 +366,12 @@ async def mercury_status():
         raise HTTPException(status_code=503, detail=str(exc))
     return {"environment": mercury.mercury_env(),
             "transfers_enabled": mercury.transfers_enabled(),
-            "token_configured": bool(os.getenv("MERCURY_SANDBOX_TOKEN")),
+            "token_configured": mercury.token_configured(),
             "accounts_configured": config is not None,
             "source_account": mercury.mask(config["source_account_id"]) if config else None,
             "destination_account": mercury.mask(config["destination_account_id"]) if config else None,
-            "max_transfer_cents": mercury.max_transfer_cents()}
+            "max_transfer_cents": mercury.max_transfer_cents(),
+            "daily_max_cents": mercury.daily_max_cents()}
 
 
 @app.get("/v1/mercury/diagnostic", dependencies=[Depends(require_operator)])
@@ -336,12 +379,12 @@ async def mercury_diagnostic():
     """Safe 403 check: token type only, then one read-only accounts call."""
     _mercury_guard()
     out = {"environment": mercury.mercury_env(),
-           "token_configured": bool(os.getenv("MERCURY_SANDBOX_TOKEN")),
+           "token_configured": mercury.token_configured(),
            "token_type": mercury.token_type(),
            "transfers_enabled": mercury.transfers_enabled(),
            "accounts_ok": False, "accounts_count": None, "detail": None}
     if not out["token_configured"]:
-        out["detail"] = "MERCURY_SANDBOX_TOKEN is not configured."
+        out["detail"] = f"{mercury.token_var()} is not configured."
         return out
     try:
         accounts = mercury.get_accounts()
@@ -354,7 +397,10 @@ async def mercury_diagnostic():
 @app.post("/v1/mercury/sandbox/setup", dependencies=[Depends(require_operator)])
 async def mercury_sandbox_setup():
     """Sandbox setup: same-bank dummy pair, transfers off. No transfer."""
-    _mercury_guard()
+    try:
+        mercury.ensure_sandbox()
+    except mercury.MercuryConfigError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
     try:
         return mercury.setup_sandbox()
     except mercury.MercuryConfigError as exc:
@@ -387,12 +433,19 @@ async def mercury_create_transfer(payload: PayoutRequest):
                             detail="Amount exceeds MERCURY_MAX_TRANSFER_CENTS.")
     if not mercury.transfers_enabled():
         raise HTTPException(status_code=403, detail="Mercury transfers are disabled.")
+    if mercury.configured_accounts() is None:
+        raise HTTPException(status_code=503, detail="Mercury accounts are not configured.")
     try:
         job, _created = mercury.create_job(payload.idempotency_key,
                                            payload.amount_cents)
+    except mercury.DailyCapExceeded as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
     except db.IdempotencyConflict:
         raise HTTPException(status_code=409, detail=(
             "Idempotency key was already used with a different request."))
+    if _created:
+        mercury.audit("transfer_queued", {"idempotency_key": payload.idempotency_key,
+                                          "amount_cents": payload.amount_cents})
     return job
 
 
@@ -421,6 +474,74 @@ async def mercury_worker_run_once():
     """Run one background-worker cycle now (no paid worker service needed)."""
     _mercury_guard()
     try:
-        return mercury_worker.run_once()
+        out = mercury_worker.run_once()
+        mercury.audit("worker_run_once", {"transfers_enabled": out.get("transfers_enabled"),
+            "processed": (out.get("processed") or {}).get("idempotency_key")})
+        return out
     except mercury.MercuryConfigError as exc:
         raise HTTPException(status_code=503, detail=str(exc))
+
+
+class ProductionConfirmRequest(BaseModel):
+    source_account_ref: str = Field(min_length=16, max_length=16)
+    destination_account_ref: str = Field(min_length=16, max_length=16)
+    confirm: bool = False
+
+
+class UnknownResolveRequest(BaseModel):
+    resolution: str
+    confirm: bool = False
+    debit_transaction_id: str | None = None
+    credit_transaction_id: str | None = None
+    note: str = Field(default="", max_length=200)
+
+
+@app.post("/v1/mercury/production/confirm-accounts",
+          dependencies=[Depends(require_operator)])
+async def mercury_production_confirm(payload: ProductionConfirmRequest):
+    """Freeze human-chosen masked real accounts. Transfers must be off."""
+    _mercury_guard()
+    try:
+        return mercury.confirm_production_accounts(
+            payload.source_account_ref, payload.destination_account_ref,
+            confirm=payload.confirm)
+    except mercury.MercuryConfigError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+    except (mercury.MercuryRejected, mercury.MercuryUnknown) as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+
+
+@app.get("/v1/mercury/audit", dependencies=[Depends(require_operator)])
+async def mercury_audit():
+    _mercury_guard()
+    return {"audit": mercury.list_audit()}
+
+
+@app.post("/v1/mercury/reconciliation/sync", dependencies=[Depends(require_operator)])
+async def mercury_reconciliation_sync():
+    """Sync open Mercury jobs. Never creates a transfer."""
+    _mercury_guard()
+    return mercury_worker.reconcile()
+
+
+@app.get("/v1/mercury/reconciliation", dependencies=[Depends(require_operator)])
+async def mercury_reconciliation():
+    _mercury_guard()
+    return mercury.reconciliation_summary()
+
+
+@app.post("/v1/mercury/transfers/{idempotency_key}/resolve-unknown",
+          dependencies=[Depends(require_operator)])
+async def mercury_resolve_unknown(idempotency_key: str, payload: UnknownResolveRequest):
+    """Manual UNKNOWN drill after checking Mercury dashboard; transfers off."""
+    _mercury_guard()
+    try:
+        job = mercury.resolve_unknown(
+            idempotency_key, payload.resolution, confirm=payload.confirm,
+            debit_id=payload.debit_transaction_id,
+            credit_id=payload.credit_transaction_id, note=payload.note)
+    except mercury.MercuryConfigError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    if job is None:
+        raise HTTPException(status_code=404, detail="Mercury transfer not found.")
+    return job

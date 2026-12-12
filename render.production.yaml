@@ -1,0 +1,19 @@
+# TEMPLATE ONLY - not deployed/purchased. Separate production service + paid Postgres.
+services:
+  - type: web
+    name: blaze-mercury-production
+    env: python
+    buildCommand: pip install --require-hashes -r requirements.lock
+    startCommand: uvicorn server:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - {key: MERCURY_ENV, value: production}
+      - {key: MERCURY_PRODUCTION_ENABLED, value: "true"}
+      - {key: MERCURY_TRANSFERS_ENABLED, value: "false"}
+      - {key: PAYOUTS_ENABLED, value: "false"}
+      - {key: MERCURY_MAX_TRANSFER_CENTS, value: "100"}
+      - {key: MERCURY_DAILY_MAX_CENTS, value: "100"}
+      - {key: DOCS_ENABLED, value: "false"}
+      - {key: DATABASE_URL, sync: false}
+      - {key: BLAZE_API_KEY, sync: false}
+      - {key: MERCURY_PRODUCTION_TOKEN, sync: false}
