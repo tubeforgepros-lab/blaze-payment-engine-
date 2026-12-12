@@ -77,10 +77,10 @@ Safety shape:
   that ran before it. Every rule change, firing and block is audited
   (mercury_audit_log, masked).
 
-Run one evaluation:  python injector_automation.py --once
-That evaluates the durable rules against the current Injector pool
-and calls no provider. The normal background path needs no extra
-service: injector.run_once() already evaluates after each cycle, and
+Run one cycle:  python injector_automation.py --once
+That is the full flow above (real Mercury reads, rules, worker), not
+a dead wrapper. The normal background path needs no extra service:
+injector.run_once() already evaluates after each read cycle, and
 mercury_worker injects first, so a queued internal job can be sent
 by the same worker cycle when transfers are on.
 """
@@ -99,6 +99,7 @@ from datetime import datetime, timezone
 import db
 import injector
 import mercury
+import mercury_worker
 import movements
 
 logger = logging.getLogger("blaze.injector_automation")
@@ -233,9 +234,12 @@ def status() -> dict:
     return {"automation_enabled": automation_enabled(),
             "environment": "production",
             "self_contained": True,
-            "provider_calls": "none: automation only queues local "
-                              "jobs/orders; the existing worker and "
-                              "movement execution talk to Mercury",
+            "provider_calls": "cycle: direct Mercury reads (GET "
+                              "transactions/accounts) via the Injector, "
+                              "then rules, then the existing worker "
+                              "(POST /transfer only when every gate, "
+                              "cap and balance check passes); "
+                              "evaluation itself calls no provider",
             "real_money_required": True,
             "detail": "The engine runs by itself inside Blaze; dollars "
                       "must be real. No seed, fake credit or simulation "
@@ -783,17 +787,52 @@ def evaluate() -> dict:
         lock.release()
 
 
+def cycle() -> dict:
+    """One full automation cycle, direct Mercury API end to end.
+
+    1. Real Injector reads (mercury_worker runs injector.run_once
+       first): GET /account/{id}/transactions per enrolled account and
+       GET /accounts, no Plaid/provider in between; settled deposits
+       credited, automation evaluated behind the scenes.
+    2. Rules queue through the existing holds (internal job, or a
+       CREATED external order a human must still approve).
+    3. The existing worker syncs open jobs (reads) and sends at most
+       one queued internal job (POST /transfer) ONLY when
+       MERCURY_TRANSFERS_ENABLED, caps, enrollment, the real Mercury
+       balance and the Injector pool all pass; an automation job only
+       exists if the kill switch, rule and gates already passed.
+    Gates off: step 1 reads run per existing Injector behaviour, zero
+    writes. External execution stays its own approved, gated path.
+    Note the worker sends the oldest queued internal job, automation
+    or manual, exactly like POST /v1/mercury/worker/run-once.
+    """
+    _production_only()
+    out = mercury_worker.run_once()
+    injected = out.get("injector") or {}
+    return {"automation_enabled": automation_enabled(),
+            "transfers_enabled": out.get("transfers_enabled"),
+            "injector": out.get("injector"),
+            "automation": injected.get("automation"),
+            "synced": out.get("synced", []),
+            "processed": out.get("processed"),
+            "detail": out.get("detail"),
+            "api_flow": "Mercury reads (transactions/accounts) -> "
+                        "Injector credits -> automation rules/holds -> "
+                        "worker sync/send (write only if every gate, "
+                        "cap and real/injected balance check passes)"}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--once", action="store_true",
-                        help="one evaluation, then exit")
+                        help="one full cycle (Mercury reads, rules, worker), then exit")
     parser.add_argument("--interval", type=int, default=300,
                         help="evaluate the durable pool on this interval "
                              "(the Injector cycle is the normal trigger)")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
     while True:
-        print(json.dumps(evaluate(), default=str))
+        print(json.dumps(cycle(), default=str))
         if args.once:
             return
         time.sleep(max(args.interval, 30))

@@ -124,7 +124,7 @@ def run_once() -> dict:
             "Mercury accounts are not configured for this environment.")
     job = mercury.claim_next_queued()
     if job is None:
-        return {"transfers_enabled": True, "synced": synced, "processed": None}
+        return {"transfers_enabled": True, "synced": synced, "injector": injected, "processed": None}
     key = job["idempotency_key"]
     src, dst = mercury.job_accounts(key)
     src = src or config["source_account_id"]
@@ -135,35 +135,34 @@ def run_once() -> dict:
                                   failure_reason=reason)
 
     if job["amount_cents"] > mercury.max_transfer_cents():
-        return {"transfers_enabled": True, "synced": synced,
+        return {"transfers_enabled": True, "synced": synced, "injector": injected,
                 "processed": fail("Amount exceeds MERCURY_MAX_TRANSFER_CENTS.")}
     try:
         accounts = {a["id"]: a for a in mercury.get_accounts()}
     except mercury.MercuryRejected as exc:
-        return {"transfers_enabled": True, "synced": synced,
+        return {"transfers_enabled": True, "synced": synced, "injector": injected,
                 "processed": fail(str(exc))}
     except Exception:
         # No transfer was attempted yet, so failing is safe and definite.
-        return {"transfers_enabled": True, "synced": synced,
+        return {"transfers_enabled": True, "synced": synced, "injector": injected,
                 "processed": fail("Could not check Mercury balance; "
                                   "no transfer attempted.")}
     if mercury.is_production() and not {src, dst} <= {
             r["account_id"] for r in mercury.enrolled_accounts()}:
-        return {"transfers_enabled": True, "synced": synced,
+        return {"transfers_enabled": True, "synced": synced, "injector": injected,
                 "processed": fail("Job account is no longer enrolled; "
                                   "no transfer attempted.")}
     source = accounts.get(src)
     if source is None or dst not in accounts:
-        return {"transfers_enabled": True, "synced": synced,
+        return {"transfers_enabled": True, "synced": synced, "injector": injected,
                 "processed": fail("Configured Mercury account not found.")}
     if mercury.dollars_to_cents(source.get("availableBalance", 0)) < job["amount_cents"]:
-        return {"transfers_enabled": True, "synced": synced,
+        return {"transfers_enabled": True, "synced": synced, "injector": injected,
                 "processed": fail("Insufficient Mercury balance.")}
     if mercury.is_production() and injector.available_for_job(job) < job["amount_cents"]:
         # Real balance is not enough: Blaze spends only money the
         # Injector saw arrive and credited. Sandbox keeps dummy rules.
-        return {"transfers_enabled": True, "synced": synced,
-                "injector": injected,
+        return {"transfers_enabled": True, "synced": synced, "injector": injected,
                 "processed": fail("Insufficient Injector pool source (injected ledger) balance: "
                                   "no credited Mercury deposit in THIS "
                                   "account covers this transfer; other "
@@ -172,11 +171,11 @@ def run_once() -> dict:
         result = mercury.create_transfer(src, dst,
                                          job["amount_cents"], key)
     except mercury.MercuryRejected as exc:
-        return {"transfers_enabled": True, "synced": synced,
+        return {"transfers_enabled": True, "synced": synced, "injector": injected,
                 "processed": fail(str(exc))}
     except Exception:
         logger.exception("Mercury transfer %s outcome unknown", key)
-        return {"transfers_enabled": True, "synced": synced, "processed":
+        return {"transfers_enabled": True, "synced": synced, "injector": injected, "processed":
                 mercury.transition(key, (mercury.SUBMITTING,), mercury.UNKNOWN,
                                    failure_reason="Provider outcome unknown; "
                                                   "reconciliation required.")}
@@ -189,7 +188,7 @@ def run_once() -> dict:
                                    credit_id=credit.get("id"))
     if mercury.is_production():
         injector.settle_internal_transfers()  # already sent? credit dst
-    return {"transfers_enabled": True, "synced": synced, "processed": processed}
+    return {"transfers_enabled": True, "synced": synced, "injector": injected, "processed": processed}
 
 
 def main() -> None:

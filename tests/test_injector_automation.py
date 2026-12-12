@@ -321,3 +321,52 @@ def test_one_rule_error_and_automation_failure_never_break_credits(client, feed,
     out = injector.run_once()  # whole automation down: crediting still works
     assert out["injected_net_cents"] == 600
     assert out["automation"]["error_class"] == "RuntimeError"
+
+def test_cycle_real_mercury_reads_gates_off_zero_writes_then_worker_write(client, feed, monkeypatch):
+    setup(client, monkeypatch)
+    assert rule(client).status_code == 200 and enable(client).status_code == 200
+    account_reads = []
+    real_accounts = feed.fake.accounts
+    monkeypatch.setattr(mercury, "get_accounts",
+                        lambda: (account_reads.append(1), real_accounts())[1])
+    deposit(feed, "deposit-auto-0022", 5.00)
+    # Kill switch + transfers off: direct Mercury reads still run
+    # (transactions per enrolled account + accounts), zero writes.
+    r = client.post(f"{BASE}/run-once", headers=KEY)
+    assert r.status_code == 200, r.text
+    assert r.json()["injector"]["injected_net_cents"] == 500
+    assert r.json()["automation"]["enabled"] is False
+    assert len(feed.reads) >= 2 and account_reads  # mock GETs happened
+    assert feed.fake.calls == [] and feed.requests == [] and events() == []
+    # Automation on, transfer gate off: reads again, rule blocked, no write.
+    monkeypatch.setenv("INJECTOR_AUTOMATION_ENABLED", "true")
+    reads_before = len(feed.reads)
+    r = client.post(f"{BASE}/run-once", headers=KEY).json()
+    assert len(feed.reads) > reads_before
+    assert r["automation"]["results"][0]["outcome"] == "blocked"
+    assert r["processed"] is None and feed.fake.calls == [] and feed.requests == []
+    # Every gate on: reads -> rule -> hold -> existing worker POST /transfer
+    # (mock), exactly one write, caps and real/injected balances checked.
+    monkeypatch.setenv("MERCURY_TRANSFERS_ENABLED", "true")
+    r = client.post(f"{BASE}/run-once", headers=KEY).json()
+    assert r["automation"]["results"][0]["outcome"] == "queued"
+    assert r["processed"]["status"] == "SUBMITTED"
+    assert len(feed.fake.calls) == 1 and feed.fake.calls[0][2] == 100
+    assert feed.requests == []  # internal rail only; no other provider call
+    r = client.post(f"{BASE}/run-once", headers=KEY).json()
+    assert len(feed.fake.calls) == 1  # exactly once, cycle after cycle
+
+def test_can_send_real_time_payments_masked_or_null(client, feed, monkeypatch):
+    setup(client, monkeypatch)
+    base = feed.fake.accounts
+    monkeypatch.setattr(mercury, "get_accounts", lambda: [
+        {**base()[0], "canSendRealTimePayments": True,
+         "canReceiveTransactions": True},
+        base()[1]])  # Mercury omits it here: null, never guessed
+    r = client.get("/v1/mercury/accounts", headers=KEY)
+    accounts = {a["account_ref"]: a for a in r.json()["accounts"]}
+    assert accounts[ref(SRC)]["can_send_real_time_payments"] is True
+    assert accounts[ref(SRC)]["can_receive_transactions"] is True
+    assert accounts[ref(DST)]["can_send_real_time_payments"] is None
+    for secret in (SRC, DST, "999888777", "021000021", "TESTONLY"):
+        assert secret not in r.text

@@ -319,7 +319,15 @@ def public_account(a: dict) -> dict:
             "status": a.get("status"), "type": a.get("type"),
             "account_last4": mask(str(a.get("accountNumber") or "")) or None,
             "routing_last4": mask(routing),
-            "can_receive_transactions": a.get("canReceiveTransactions"),
+            # Capability booleans exactly as Mercury returns them;
+            # absent/non-boolean is null (unknown), never guessed.
+            "can_receive_transactions": (a.get("canReceiveTransactions")
+                if isinstance(a.get("canReceiveTransactions"), bool)
+                else None),
+            "can_send_real_time_payments": (
+                a.get("canSendRealTimePayments")
+                if isinstance(a.get("canSendRealTimePayments"), bool)
+                else None),
             "available_balance_cents": dollars_to_cents(a.get("availableBalance", 0)),
             "current_balance_cents": dollars_to_cents(a.get("currentBalance", 0))}
 

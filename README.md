@@ -801,8 +801,19 @@ what a rule *would* do with real credited money and queues/moves nothing;
 it invents no balance. Sandbox is refused (dummy money, production pool
 only).
 
-Automation makes **no provider call, ever**. A live firing only queues
-locally through the existing paths: `internal_transfer` creates the
+API call flow, direct Mercury API with no Plaid or other provider in
+between: one automation cycle (`POST .../automation/run-once`, the CLI, or
+any Injector/worker cycle) first runs the real Injector reads —
+`GET /account/{id}/transactions` for every enrolled account plus
+`GET /accounts` for balances, through `mercury.py` — credits settled
+deposits, evaluates rules, syncs open jobs (reads), then the existing
+worker sends at most one queued internal job (`POST /transfer`) **only**
+when the kill switch, rule, transfer gate, caps, enrollment, real Mercury
+balance and Injector pool all pass (the worker sends the oldest queued
+internal job, automation or manual, exactly like worker run-once). Gates
+off = the existing Injector reads still run, **zero writes** (mock tests
+count the calls). Rule evaluation itself calls no provider; a live firing
+only queues locally through the existing paths: `internal_transfer` creates the
 existing durable job + pool hold (and needs
 `MERCURY_TRANSFERS_ENABLED=true`, exactly like the operator endpoint; the
 worker re-checks the real Mercury balance and the Injector pool before
@@ -863,12 +874,17 @@ Plus the existing gates, unchanged and still off by default:
 `MERCURY_DAILY_MAX_CENTS=100`, all `MOVEMENT*_ENABLED=false`,
 `MOVEMENT_MAX_CENTS=100`, `MOVEMENT_DAILY_MAX_CENTS=100`.
 
-Endpoints (operator key, masked, no provider call): `GET
+Endpoints (operator key, masked; only run-once calls Mercury): `GET
 /v1/mercury/injector/automation/status`, `POST/GET .../automation/rules`,
 `GET .../automation/rules/{rule_id}`, `POST .../rules/{rule_id}/enable` /
 `.../disable` (`{confirm: true}`), `GET .../automation/events`, and `POST
-.../automation/run-once` (evaluate the current pool now; the Injector
-cycle already does this). Also `python injector_automation.py --once`.
+.../automation/run-once` (the full cycle above: Mercury reads, rules,
+worker). Also `python injector_automation.py --once`. Live account
+capability booleans are on `GET /v1/mercury/accounts`, masked:
+`can_send_real_time_payments` / `can_receive_transactions` exactly as
+Mercury returns them, `null` when absent (unknown, never guessed); no full
+account/routing number or token is ever exposed. Source-capabilities stays
+a no-provider-call pool view, so check accounts for live capability.
 
 Example — when Checking ••9147 gets a real settled deposit, move $1 to
 Savings ••5041 (refs from `GET /v1/mercury/injector/accounts`; start with
@@ -897,7 +913,59 @@ off after. Nothing here enables anything live.
 Free Render limitation, unchanged: the free web service has no always-on
 background process, so "behind the scenes" runs when a cycle is triggered
 — `POST /v1/mercury/injector/run-once` (credit + evaluate),
-`POST /v1/mercury/worker/run-once` (credit + evaluate + send at most one
-queued job), or `POST .../automation/run-once`. A Render cron/worker would
+`POST /v1/mercury/worker/run-once` or `POST .../automation/run-once`
+(both: Mercury reads + credit + evaluate + send at most one queued job
+when every gate passes). A Render cron/worker would
 make it truly periodic; both are paid, neither is created here, and the
 owner approves any purchase first.
+
+#### Exact live dry-run setup: $1 Checking ••9147 → Savings ••5041
+
+Dry-run only, transfers/payouts/movement gates OFF the whole time. Not
+executed by this build; the owner/operator runs it after deploy.
+
+1. In Render set only `INJECTOR_AUTOMATION_ENABLED=true` (the kill switch
+   must be on even for dry-run; caps may stay unset = $1/$1-day, or set
+   `INJECTOR_AUTOMATION_MAX_CENTS=100` and
+   `INJECTOR_AUTOMATION_DAILY_MAX_CENTS=100`). Confirm
+   `MERCURY_TRANSFERS_ENABLED=false`, `PAYOUTS_ENABLED=false` and every
+   `MOVEMENT*_ENABLED=false`. There is no global dry-run env: `dry_run` is
+   per rule, below. Redeploy/restart, then `GET
+   /v1/mercury/injector/automation/status` (operator `X-API-Key`) should
+   show `automation_enabled: true`, `transfers_enabled: false`, caps 100.
+2. Create the rule (created disabled):
+
+```json
+POST /v1/mercury/injector/automation/rules
+{"rule_id": "checking-to-savings-dry-1", "trigger_type": "injection",
+ "source_account_ref": "be4946ed7e3c05e4",
+ "destination_account_ref": "6c4e80e6c2d05328",
+ "action_rail": "internal_transfer", "fixed_amount_cents": 100,
+ "min_keep_cents": 0, "cooldown_seconds": 0,
+ "allow_internal_credits": false, "dry_run": true, "confirm": true}
+```
+
+3. Enable it (still dry-run only; re-arms from now, so only deposits
+   credited after this count):
+
+```json
+POST /v1/mercury/injector/automation/rules/checking-to-savings-dry-1/enable
+{"confirm": true}
+```
+
+4. Run one cycle: `POST /v1/mercury/injector/automation/run-once` (no
+   body). This does real direct Mercury reads (transactions/accounts),
+   evaluates the rule, and with transfers off makes zero writes.
+5. Expected at $0, honestly: the trigger will **not** fire — no fake
+   credit or preview invents one. Expect `automation_enabled: true`,
+   `transfers_enabled: false`, `automation: {enabled: true, evaluated: 1,
+   results: []}`, `processed: null`, Injector pool $0, and no event, job,
+   hold or move. A `DRY_RUN` would-do event appears only after a real
+   settled deposit is credited to ••9147 and its available covers $1;
+   even then nothing is queued or moved.
+6. Verify: `GET .../automation/rules` (one enabled `dry_run: true` rule,
+   masked), `GET .../automation/events` (empty at $0),
+   `GET /v1/mercury/audit` (`injector_automation_rule_created` +
+   `..._rule_enabled`), `GET .../automation/status`. To stop entirely:
+   disable the rule (`POST .../rules/checking-to-savings-dry-1/disable`,
+   `{"confirm": true}`) and/or set `INJECTOR_AUTOMATION_ENABLED=false`.

@@ -1222,6 +1222,8 @@ def _automation_errors(fn):
         raise HTTPException(status_code=409, detail=str(exc))
     except mercury.MercuryConfigError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
+    except (mercury.MercuryRejected, mercury.MercuryUnknown) as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
 
 
 @app.get("/v1/mercury/injector/automation/status",
@@ -1302,7 +1304,9 @@ async def automation_events(rule_id: str | None = None):
 @app.post("/v1/mercury/injector/automation/run-once",
           dependencies=[Depends(require_operator)])
 async def automation_run_once():
-    """Evaluate enabled rules against the current pool now. No provider
-    call; the Injector cycle already does this behind the scenes."""
+    """One full cycle: real direct Mercury reads (transactions/accounts
+    via the Injector), rules/holds, then the existing worker. Gates off
+    = reads only, zero writes; a write needs every gate, cap and
+    real/injected balance check."""
     _mercury_guard()
-    return _automation_errors(injector_automation.evaluate)
+    return _automation_errors(injector_automation.cycle)
