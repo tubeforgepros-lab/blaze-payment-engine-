@@ -317,3 +317,785 @@ Caveats: sandbox account count/balances, IP-whitelist enforcement,
 replay response, leg status timing and debit sign are all to be
 observed in the first sandbox run; the code defends against each
 (masked responses, absolute amount check, UNKNOWN on ambiguity).
+
+## Mercury production code (NOT deployed, no money moved)
+
+Default remains sandbox, transfers off. Production requires a separate
+service and paid Postgres (plan estimate about $6.30/month; **not purchased**,
+confirm in Render first), `MERCURY_ENV=production`,
+`MERCURY_PRODUCTION_ENABLED=true`, distinct `MERCURY_PRODUCTION_TOKEN`
+(type-checked), no sandbox/Plaid secrets, and `PAYOUTS_ENABLED=false`.
+Base URL is fixed to `https://api.mercury.com/api/v1`. Plaid/sandbox routes
+and docs are disabled in production (`DOCS_ENABLED=true` only for a short,
+deliberate operator window; API key still required). Defaults: $1 per
+transfer and $1/day UTC, transfers off, 60 requests/minute/path/IP.
+
+Exact later sequence, each gate separately approved:
+1. Create separate production service + paid Postgres from
+   `render.production.yaml`, transfers off, no token. Verify backups and a
+   tested restore (not done in code tranche).
+2. Owner creates least-privilege Custom Mercury token (SendMoney + account/
+   transaction read, Render CIDRs) and enters it only in Render.
+3. `GET /v1/mercury/diagnostic`, then `GET /v1/mercury/accounts` (masked;
+   opaque `account_ref`). Owner chooses source/destination and calls
+   `POST /v1/mercury/production/confirm-accounts` with both refs and
+   `confirm:true`, transfers off. Same routing/active checks freeze pair.
+4. Only after explicit approval of one real $1: transfers on, queue
+   `mercury-prod-1` (100 cents), worker run-once once, sync, repeat queue to
+   prove no double-pay, transfers off, verify Mercury dashboard.
+5. `POST /v1/mercury/reconciliation/sync` never creates transfers.
+   Audit: `GET /v1/mercury/audit`.
+
+UNKNOWN drill: turn transfers off, check Mercury dashboard for the Blaze
+note/idempotency key before any new job. If absent, resolve
+`not_executed`; if present, resolve `executed` with both transaction IDs,
+then sync. Endpoint: `POST /v1/mercury/transfers/{key}/resolve-unknown`
+with `confirm:true`. Never auto-retry.
+
+Env: `DATABASE_URL`, `BLAZE_API_KEY`, `MERCURY_PRODUCTION_TOKEN`,
+`MERCURY_MAX_TRANSFER_CENTS=100`, `MERCURY_DAILY_MAX_CENTS=100`,
+`DOCS_ENABLED=false`, `BLAZE_RATE_LIMIT_PER_MINUTE=60`.
+Dependencies: `pip install --require-hashes -r requirements.lock`.
+CI workflow exists locally but GitHub App workflows permission was previously
+refused, so CI is not claimed enabled. Alerts/cron and backup-restore drill
+belong to deployment tranche.
+
+## Injector: real deposits behind the scenes (read-only)
+
+No code creates dollars, and no seed balance exists. `injector.py`
+polls the confirmed Mercury source account
+(`GET /account/{id}/transactions`, explicit `INJECTOR_LOOKBACK_DAYS`
+window, default 365, paginated) and credits the Blaze ledger only when
+real money actually arrives: positive amount, Mercury status `sent`,
+never Blaze's own transfer legs (either direction). Sent NEGATIVE
+transactions Blaze never made are recorded the same way in
+`mercury_external_outflows` (migration 5, negative cents) and reduce
+injected net -- deposits alone would lie: $26 received and $26 spent
+before Blaze first looked is $0 spendable, and the live first run
+proved it ($26 credited, $0 at Mercury, -$26 drift). `pending` is
+recorded, not counted either way. `transaction_id` is the primary key
+in both tables and the row plus ledger entry commit atomically, so
+re-polling never double-counts; a same-ID sign flip is flagged, never
+applied twice. A later reversal/failure writes one compensating entry
+of the opposite sign. History is append-only. Mercury balance vs
+injected-net-minus-Blaze-spent drift is still flagged, never
+auto-fixed (pre-lookback money or unseen movements surface there).
+
+Production only; sandbox dummy money is refused and the sandbox worker
+is untouched. `INJECTOR_ENABLED` defaults true because it only reads;
+`MERCURY_TRANSFERS_ENABLED` still defaults false. The worker runs one
+injector cycle first (even with transfers off), and a production
+transfer requires BOTH real Mercury balance and injected ledger
+balance. If the injector read fails, the worker claims nothing.
+
+Endpoints (operator key, masked): `POST /v1/mercury/injector/run-once`,
+`GET /v1/mercury/injections`. Standalone: `python injector.py --once`
+(Render cron command) or `--interval 300`. A Render cron/worker is a
+paid resource and was NOT created; until the owner approves one, the
+worker run-once cycle and the injector endpoint are the free triggers.
+Note: the first real deposit still has to come from outside Blaze
+(ACH push, wire, instant payment, check or customer revenue) -- the
+Injector detects and credits it, it cannot pull it from another bank.
+
+## Authoritative Injector at scale, deposit orders, and the pool
+
+Scaling does not create dollars. "Authoritative depositor" means two
+exact things: the Injector is the **only** code allowed to credit the
+production ledger, and it owns deposit orders. Every ledger writer in
+the repo was audited (the list is in `db.py`): Plaid reservation/release
+and sandbox funding are sandbox-only and now refused at runtime in
+production, Mercury queueing writes a negative entry only (a failed job
+is released by status/hold, never by a positive entry), and the legacy
+scripts are disabled or deleted. All writers go through
+`db.insert_ledger_entry`, which refuses any positive production entry
+that is not an Injector kind (sent deposit, outflow reversal, own-leg
+correction) from `injector.py` — including sandbox funding spoofing an
+Injector kind. That stops accidents and stray call paths; it is not a
+security boundary against code already running in the process.
+
+**Deposit intents** (`deposit_intents.py`, migration 6) are orders:
+"expect $X into the confirmed Mercury account." Creating one credits
+nothing and is never spendable. Idempotent by key (different request =
+conflict), order caps `INJECTOR_MAX_INTENT_CENTS` (default $100) and
+`INJECTOR_DAILY_INTENT_MAX_CENTS` (default $500/UTC day), expiry
+`INJECTOR_INTENT_TTL_DAYS` (default 7), lifecycle
+CREATED → AWAITING_SETTLEMENT → SETTLED/EXPIRED/CANCELLED, and
+SETTLED → FAILED if the settling deposit reverses. Matching is exact
+amount, oldest open order first, only when a deposit is first credited,
+in the same transaction as the credit; one deposit can never settle two
+orders. Its limits, plainly: Mercury fields Blaze can rely on carry no
+operator reference we control, so same-amount orders settle in creation
+order whatever the payer intended, and a different-amount, earlier, or
+post-expiry deposit credits the ledger unmatched — real money is real
+money, order or no order.
+
+**Providers** (`deposit_providers.py`): `MercuryDetectionProvider` is
+the real, read-only settlement source, and the only provider. The
+Mercury API has no external-bank pull (no ACH debit from another
+bank), so money must be **pushed in** — ACH push, wire, instant
+payment, check, or revenue such as the gated Stripe depositor.
+Pulling from someone else's bank would be a separate project with a
+contracted third-party ACH provider, the account holder's
+authorization to debit their account, credentials, and compliance
+review; the old external-pull stub was removed rather than kept as a
+promise (it always refused before writing a row, and `provider` is a
+plain text column, so existing rows read back unchanged).
+
+**Scale**: one cycle at a time across processes (Postgres nonblocking
+advisory lock; SQLite flock for local dev — a second cycle skips, and
+the transfer worker claims nothing on a skipped cycle), pages streamed
+and processed one at a time (`INJECTOR_PAGE_SIZE` default 1000, Mercury's
+documented max; `INJECTOR_MAX_PAGES` default 20, truncation flagged),
+bounded exponential-backoff-with-jitter retries for transient read
+failures only (network/409/429/5xx; auth/config errors surface at once;
+transfers are never retried), an interval loop that survives cycle
+errors with capped backoff, and per-cycle metrics in `injector_cycles`
+(migration 7: timing, counts, drift, error class — no secrets or IDs).
+
+**Pool/vault**: Blaze was built to hold money, and the accounting now
+says so explicitly. Held dollars sit in Gelgem's confirmed Mercury
+account — Blaze is not a bank and holds no dollars itself; it is the
+authoritative ledger/vault view of them. There is **no holding limit**:
+every money column is `BIGINT` cents (signed 64-bit in Postgres and
+SQLite; verified, no migration needed), cent conversion is Decimal, and
+a $50,000,000.01 mock deposit is held exactly in tests while transfer
+caps stay $1. The $1 defaults are configurable per-transfer/daily
+**transfer** caps, separate from deposit-order caps and from holding.
+Durable per-job holds (`mercury_holds`, migration 8, legacy jobs
+backfilled) move ACTIVE (QUEUED/SUBMITTING) → SPENT
+(SUBMITTED/SETTLED/UNKNOWN) or RELEASED (FAILED/REVERSED) in the same
+transaction as the job. `pool_balance()`: held = credited deposits +
+external outflows − spent; available = held − reserved (may go negative
+if jobs were queued ahead of deposits; shown, not clamped); pending
+deposits/outflows are visible and never spendable. Capacity to account
+for a large balance is not money present, and holding **other people's**
+money would need a provider and compliance this code does not claim.
+
+Endpoints (operator key, production only, masked, no provider call
+except run-once): `POST/GET /v1/mercury/injector/deposit-intents`,
+`GET .../deposit-intents/{key}`, `POST .../deposit-intents/{key}/cancel`,
+`GET /v1/mercury/injector/pool`, `GET /v1/mercury/injector/health`.
+Background: `python injector.py --once` (cron) or `--interval 300`
+(worker); both paid Render options are commented in
+`render.production.yaml`, neither created. `MERCURY_TRANSFERS_ENABLED`
+still defaults false, and nothing here moves money.
+
+## Unified Movement layer (all external gates OFF)
+
+**Mercury restriction first** (official docs checked 2026-12-11,
+https://docs.mercury.com/reference/createtransaction.md): the Mercury
+API may not be used, without Mercury's advance approval, for
+licence-requiring activity including money services business / money
+transmission. Unacceptable uses named there include cash advances,
+currency conversion, escrow and payment-facilitating marketplaces;
+acceptable use is the company's **own** invoices and bills. Contact
+api@mercury.com. That is one reason every external gate below defaults
+false: enabling a rail is an owner + Mercury decision, not a deploy.
+And plainly: no code creates dollars, the confirmed account was $0
+when this was built, and at $0 there is nothing to move. Nothing here
+was exercised against real Mercury; tests are mocks only.
+
+Rails (`movements.py`, `GET /v1/mercury/movements/capabilities` for the
+live table; amounts to Mercury are JSON dollars, Blaze stores cents):
+
+| Rail | Documented endpoint | Scope needed | Current token |
+|---|---|---|---|
+| internal_transfer | POST /transfer (delegated to existing jobs/worker) | Send Money + IP whitelist | yes |
+| ach / domestic_wire / real_time_payment / check | POST /account/{id}/transactions | Send Money + IP whitelist | yes |
+| same four + international_wire, `_approval` | POST /account/{id}/request-send-money | Send Money with Approval | **no** |
+| internal_transfer_approval | POST /request-transfer | not documented | unknown |
+| recipients | GET/POST /recipients, GET/POST/DELETE /recipient/{id}, POST/GET /recipients/invites, GET/DELETE /recipients/invites/{id} | exact write scope not documented | unknown |
+| invoices | GET/POST /ar/customers, /ar/invoices | exact scopes not documented | unknown |
+| webhooks | signed receiver only; management not exposed | exact scopes not documented | unknown |
+
+Current token scopes are only Fetch Depository Accounts, Fetch
+Transactions and Send Money. Custom scopes cannot be edited, so later
+work needs a NEW token (e.g. Send Money with Approval, whose approver
+must differ from the token creator; recipients/invoice scopes to
+confirm with Mercury); unused tokens are deleted after 45 days.
+Documented limits kept honest: real-time payments max $10,000,000,
+Column N.A. accounts only, `canSendRealTimePayments`, generally
+irrevocable; international wire is approval-only, USD, `ours` = $15
+fee; ACH/check/wire limits and fees are not documented; wire purpose
+categories/additionalInfo rules are validated; `duplicateCheckOverride`
+is never exposed or sent; a replayed direct-send idempotency key is 409
+in prose but absent from the OpenAPI, so 409 stays UNKNOWN + manual
+drill, never a second create. An approval's resulting transaction ID
+is not documented: approved orders are AWAITING_TRANSACTION until a
+transaction naming the requestId is found, else flagged for a human.
+
+Gates, all default false and false in `render.production.yaml`:
+`MOVEMENTS_EXTERNAL_ENABLED` (master), `MOVEMENT_ACH_ENABLED`,
+`MOVEMENT_DOMESTIC_WIRE_ENABLED`, `MOVEMENT_REAL_TIME_PAYMENT_ENABLED`,
+`MOVEMENT_CHECK_ENABLED`, `MOVEMENT_INTERNATIONAL_WIRE_ENABLED`,
+`MOVEMENT_INTERNAL_TRANSFER_APPROVAL_ENABLED`,
+`MOVEMENT_APPROVAL_ENABLED`, `RECIPIENTS_ENABLED`, `INVOICES_ENABLED`,
+`WEBHOOKS_ENABLED`. Caps `MOVEMENT_MAX_CENTS` / `MOVEMENT_DAILY_MAX_CENTS`
+default $1 each, on amount+fee (so a $15-fee international wire needs a
+deliberate cap raise). Migrations 9-10 are backward-safe, no env is
+required, and gates-off run-once makes zero Mercury calls (tested).
+
+Accounting is one pool, not a second system. Creating an order makes no
+hold and no call (safe while disabled); local operator approval
+(confirm=true) writes a shared `mercury_holds` row for amount+fee plus
+a negative ledger entry, so pool held/available, transfer-job
+availability and movement availability all count it — an ACH and an
+internal transfer cannot spend the same injected dollar in either
+direction (both tested), and key collisions across jobs/orders/holds
+are clean conflicts. Execution runs an injector cycle first, requires
+injected availability AND real Mercury balance, claims atomically, and
+makes one write attempt ever: rejected = FAILED + release, ambiguous =
+UNKNOWN + hold spent, never auto-retried. FAILED/REVERSED/CANCELLED/
+REJECTED release exactly once with no positive ledger entry; the
+injector stays sole credit authority, movement/fee transaction IDs are
+its own legs (late-learned IDs get the existing correction), and
+reconciliation spent includes spent movements. Reversal: same
+transaction flips to reversed = hold released; money back as a separate
+transaction = injector deposit against a spent hold; both at once (no
+documented link field) surfaces as drift for a human, never auto-fixed.
+Sync is read-only polling and works with execution gates off.
+
+`mercury_services.py`: recipients are gated pass-through — bank
+numbers, addresses and emails are never stored, logged or returned
+(last-4 only; the recipient ID stays), and there is no international
+routing in create. **Recipient invites** are real (official docs,
+https://docs.mercury.com/reference/createrecipientinvite, rechecked
+2026-12-11), behind the same `RECIPIENTS_ENABLED=false` gate: create
+requires `contactEmail`, `paymentMethods` (at least one of `ach`,
+`check`, `domesticWire`, `internationalWire`, `realTimePayment`),
+`requireTaxDocument` and `sendEmail`, with `name` required when
+`recipientId` is absent and optional `notes` /
+`organizationNameOnRequest`; list takes `status`/`limit`/`order`/
+`start_after`/`end_before`, plus get and delete by invite ID. The
+recipient enters their own bank details at Mercury, so Blaze never
+handles them. The returned `onboardingUrl` is a sensitive live link
+to that form, so it is **omitted from every Blaze response** (the
+email is dropped too) and never stored or logged — with
+`sendEmail=false` Blaze cannot deliver the link, so use Mercury's
+dashboard to share an invite by hand. An invite moves no money and
+credits nothing. AR invoices are Mercury's
+request-money (no generic payment-request API), default `DontSend`
+(omitted sends immediately), and credit NOTHING — only a settled
+deposit the injector sees credits. The webhook receiver 404s unless
+`WEBHOOKS_ENABLED` + `MERCURY_WEBHOOK_SECRET`, verifies
+`Mercury-Signature` HMAC-SHA256 over `<timestamp>.<raw body>`
+constant-time with a 5-minute window, dedupes event IDs, stores
+ID/type/masked resource only, never credits and never calls Mercury
+(the injector cycle does the crediting; approval polling still runs).
+
+Endpoints (operator key, production only, masked):
+`GET /v1/mercury/movements/capabilities`, `POST/GET /v1/mercury/movements`,
+`GET .../movements/{key}`, `POST .../{key}/approve|cancel|execute|sync`,
+`POST .../movements/run-once`, `GET/POST /v1/mercury/recipients`,
+`GET/DELETE .../recipients/{id}`, `POST/GET .../recipients/invites`,
+`GET/DELETE .../recipients/invites/{id}`,
+`GET/POST /v1/mercury/invoices[/customers]`, `GET .../invoices/{id}`,
+`POST .../invoices/{id}/cancel`, and the signature-authenticated
+`POST /v1/mercury/webhooks/receiver`.
+
+**Owner/dashboard actions (deliberately not in Blaze):**
+
+- **Webhook management.** Creating, listing or deleting Mercury
+  webhooks is not exposed. The owner creates the webhook in Mercury,
+  copies the secret (shown only on creation), and sets
+  `MERCURY_WEBHOOK_SECRET` directly in the host's environment; a
+  secret must never travel through Blaze responses or logs. Blaze
+  only runs the signature-verified receiver above.
+- **Invoice PDF/attachments.** Not exposed: downloading an invoice
+  PDF or adding/viewing attachments is done in Mercury's dashboard.
+  No Blaze route fetches or stores those files.
+- **Sharing an invite by hand** (see above), token creation and
+  scopes, IP whitelist, and payout-bank settings are likewise owner
+  actions in the provider dashboard.
+
+
+## Stripe depositor — money TO Mercury (gated OFF, Injector still sole credit)
+
+Mercury's API cannot pull from another bank, so the real collection rail
+is: **Stripe hosted Checkout (card + US ACH Direct Debit) -> Stripe
+balance -> Stripe payout to the Mercury account the owner set in the
+Stripe Dashboard -> Mercury Injector sees the settled deposit and
+credits the ledger.** `stripe_depositor.py` writes NO ledger entry,
+ever: not on Checkout creation, PaymentIntent success, a signed
+webhook, or a paid payout (all tested). Only the Injector seeing real
+settled money in the confirmed Mercury source credits, exactly once.
+A payout to a wrong bank therefore shows up as missing, never as
+invented spendable money. Checkout (not raw PaymentIntents) because
+Blaze has no payer frontend and Stripe's hosted page collects the
+card/bank, runs Financial Connections or microdeposit verification,
+and takes the ACH mandate; bank/card numbers never touch Blaze. No
+Stripe SDK: documented form-encoded REST via stdlib, lockfile untouched.
+
+Gates/caps: `STRIPE_DEPOSITOR_ENABLED=false` default (zero Stripe
+calls, webhook 404s, tested); separate
+`STRIPE_MANUAL_PAYOUTS_ENABLED=false`; `STRIPE_ENV=test|live` must
+match the `sk_/rk_test_` vs `sk_/rk_live_` key type, live also requires
+Mercury production; $100 per session / $500 per UTC day / $100 manual
+payout defaults (`STRIPE_MAX_DEPOSIT_CENTS`,
+`STRIPE_DAILY_DEPOSIT_MAX_CENTS`, `STRIPE_MAX_MANUAL_PAYOUT_CENTS`;
+the deposit-intent order caps also apply), $0.50 minimum, 30-day
+intent TTL. Mercury transfers/payouts are untouched and stay false.
+Migration 11 is backward-safe tracking only; no env is required to deploy.
+
+Fees/timing (official Stripe, checked 2026-12-11; your Dashboard rates
+win): domestic cards 2.9% + $0.30, ACH Direct Debit 0.8% capped at
+$5.00 standard settlement (1.2% two-day, $1.50 instant bank validation,
+$4 failed, $15 disputed) — https://stripe.com/payments/pricing and
+https://stripe.com/pricing/local-payment-methods. US card funds are
+typically available 2 business days later, ACH Debit 4 business days,
+and the FIRST live payout typically completes within 7-14 days
+depending on industry/country/risk — https://docs.stripe.com/payments/balances
+and https://docs.stripe.com/payouts. ACH is delayed-notification and
+not guaranteed: up to 4 business days to success/failure, personal
+accounts can generally dispute up to 60 calendar days (business 2
+business days), final through the ACH network —
+https://docs.stripe.com/payments/ach-direct-debit. So $100 by card is
+about $96.80 net and $100 by ACH about $99.20 before any verification
+fee; Blaze never computes this itself, sync reads Stripe's balance
+transaction fee/net. Manual payouts typically arrive 1-4 business
+days after initiation (US same-day conditions in the payouts doc);
+automatic daily payouts are the recommended path and need no Blaze code.
+Webhook HMAC/tolerance: https://docs.stripe.com/webhooks. Idempotency:
+https://docs.stripe.com/docs/api/idempotent_requests.
+
+Matching, honestly: the intent is GROSS, Stripe deducts fees and may
+batch payments minus refunds/disputes into ONE payout, Mercury gets
+that NET — so stripe intents are excluded from the Injector's
+exact-amount matching. `POST /v1/stripe/depositor/reconcile` (local,
+zero calls) matches payout net == CREDITED Mercury injection only
+inside -2..+21 days and unique on both sides, and attributes one
+deposit/intent only when exactly one succeeded deposit's known net
+equals the whole payout. Batched/ambiguous money is already credited
+and spendable; only its label stays unmatched for a human. Test-mode
+records never match real deposits. A later ACH return/dispute can make
+the Stripe balance negative or be debited back; Mercury-side reversal
+is handled by the Injector's existing compensating entries, and money
+already spent downstream is the owner's liability — do not treat fresh
+ACH as final.
+
+Compliance boundary: this collects the owner's OWN business revenue
+into the owner's OWN Mercury account, with the business described to
+Stripe truthfully. It is NOT for pooling/holding/transmitting other
+people's money, personal or peer-to-peer transfers, or cash-advancing
+your own card / self-funding schemes to get around Stripe, card-network
+or bank rules; financial services, money transmission, wallets and
+similar models are restricted/prohibited or need Stripe's explicit
+approval — https://stripe.com/legal/restricted-businesses. Other
+people's money needs the right product (e.g. Connect), licences and
+written approvals, none of which this code pretends to have. Funding
+Mercury from your own other bank is still simplest as a plain bank
+ACH/wire push, which the Injector already credits with no Stripe fee.
+
+Owner setup (nothing here is done by code, no secret goes in chat/repo):
+1. In Stripe, activate the business truthfully; enable Cards and ACH
+   Direct Debit in payment-method settings.
+2. Dashboard payout/bank settings: add the confirmed Mercury Checking
+   (the Injector source) as the USD payout bank yourself; keep automatic
+   daily payouts. Blaze never sends or stores bank details.
+3. Create a restricted key if possible (Checkout Sessions write,
+   PaymentIntents read; Payouts write only if manual payouts are ever
+   wanted) — test key first.
+4. Create a webhook endpoint for
+   `https://<production-host>/v1/stripe/webhooks/receiver` with
+   checkout.session.completed/expired/async_payment_succeeded/
+   async_payment_failed, payment_intent.processing/succeeded/
+   payment_failed/canceled, charge.dispute.created, payout.created/
+   updated/paid/failed/canceled; copy its whsec_ secret.
+5. In Render only, set STRIPE_ENV=test, STRIPE_SECRET_KEY,
+   STRIPE_WEBHOOK_SECRET, STRIPE_CHECKOUT_SUCCESS_URL,
+   STRIPE_CHECKOUT_CANCEL_URL (https pages that say "payment received
+   by Stripe is not yet money in Mercury"), optional STRIPE_PRODUCT_NAME
+   (truthful product/service name), then STRIPE_DEPOSITOR_ENABLED=true.
+   Leave STRIPE_MANUAL_PAYOUTS_ENABLED=false.
+6. Test mode: create a small deposit, pay with Stripe test card/ACH,
+   confirm webhooks + sync fee/net, confirm the ledger did NOT move.
+7. Only then swap to live key + live webhook secret + STRIPE_ENV=live
+   (test and live secrets differ), one small real customer payment,
+   wait out settlement/first-payout delay, run the Injector, then
+   reconcile. Raise caps deliberately, never by default.
+
+Endpoints (operator key unless noted): `GET /v1/stripe/depositor/status`,
+`POST/GET /v1/stripe/depositor/deposits`, `GET .../deposits/{key}`,
+`POST .../deposits/{key}/sync`, `GET /v1/stripe/depositor/payouts`,
+`POST .../payouts/manual` (separate gate + confirm),
+`POST /v1/stripe/depositor/reconcile`, and signature-authenticated
+`POST /v1/stripe/webhooks/receiver` (raw-body HMAC-SHA256 v1,
+5-minute tolerance, event-ID dedupe, livemode check, records only).
+
+### The Injector is the source
+
+`mercury_injector_pool` (`injector.SOURCE`, registry in
+`money_sources.py`) is the ONE named funding source for production
+Blaze money. Stripe, a direct Mercury deposit and a Mercury AR invoice
+are arrival rails only — none is a spendable balance, none credits the
+ledger, and no seed/manual/pending source exists. Internal transfers
+(worker, `available_for_job`) and every movement rail
+(`execute_order`, `available_for_movement`) run an Injector cycle then
+draw only on that pool on top of the real Mercury balance, so an
+un-injected Mercury balance (drift/pending/older than lookback) is
+refused with no provider write — tested for both. `GET
+/v1/mercury/injector/sources` and `funding_source` in movements
+capabilities show per-rail enabled/configured/settled: Stripe settled
+is only payouts uniquely matched to Injector credits, the rest is one
+unattributed Mercury-deposit total, and invoices report
+`settled_cents: null` because stored Mercury fields cannot split them
+out honestly. Stripe matched + unattributed always equals credited
+deposits.
+
+### Multi-account Injector: all enrolled accounts, all rails
+
+The Injector is now the source for **every enrolled Mercury account**,
+not just the primary. The registry (`mercury_enrolled_accounts`,
+migration 12) defaults to exactly the already-confirmed pair; any other
+active Mercury account enrolls only by operator `confirm: true` while
+**every** movement gate (transfers and all `MOVEMENT*_ENABLED`) is off.
+Enrollment is one read-only `GET /accounts`, moves and credits nothing —
+the next cycle polls the account and credits only settled deposits (and
+outflows) it actually sees, drift-flagged like any other. Disenrollment
+is refused for the confirmed pair and for any account with active holds,
+pending transactions, open jobs/orders, an uncredited settled internal
+transfer, or a nonzero pool; it is a status, never a delete, and
+re-enrolling resumes the same history.
+
+Accounting is **per account, plus consolidated**. Per account: held =
+credited deposits + external outflows (negative) + settled internal
+credits in − spent holds; available = held − reserved; pending is never
+spendable. One global cycle lock polls all enrolled accounts (own-leg
+exclusion spans accounts; cycles are idempotent), with per-account
+pages/outcomes/drift and masked per-account cycle metrics. Offsetting
+per-account drift never reads as clean.
+
+Internal money, truthfully: Blaze's own legs are excluded on whichever
+account they sit. A **settled** Blaze internal transfer (job credit leg,
+or matched internal-approval transaction) between enrolled accounts gets
+one once-only Injector destination credit
+(`injector_internal_credits` / `MERCURY_INTERNAL_CREDIT`) — the source
+hold is already spent, so held moves source → destination and
+consolidated changes by exactly nothing. Pending/unknown/awaiting
+internal money is `internal_in_transit_cents`: spent at the source,
+credited nowhere, spendable nowhere. A reversal releases the hold and
+writes one compensating entry. Legacy jobs without a credit leg are not
+guessed at. **Manual** internal transfers need no invented pairing:
+the debit leg is an outflow on its account and the credit leg a deposit
+on the other, so once both are sent consolidated nets to exactly zero
+(gross deposit/outflow totals do include them; an `internalTransfer`
+credit settles no deposit order and matches no Stripe payout; a leg
+still pending shows as pending/drift). A transfer to an **unenrolled**
+own account is simply an outflow — the other leg is never polled.
+Limitation, plainly: stored Mercury fields carry no link between manual
+legs, so Blaze does not pair them by amount/date; a guessed pair could
+hide a real deposit.
+
+Every rail names **one enrolled source** (`source_account_ref`, default
+the confirmed primary, so existing callers are unchanged; internal rails
+also take `destination_account_ref`, default the confirmed destination,
+same underlying bank required). Internal, ACH, domestic wire, RTP
+(`canSendRealTimePayments` checked on that account), check, all approval
+rails and international hold and spend-check against that account only:
+**a balance in account B never funds a movement from account A**, and a
+hold on B never blocks A (both tested). Deposit orders name an enrolled
+destination. Stripe credits nothing — a payout matches only an
+Injector-credited, non-internal deposit in an enrolled account. Invoices
+take an enrolled destination and credit nothing until the Injector sees
+the deposit. All gates still default off, $1 caps unchanged, no fake
+money. Migration 12 is backward-safe (nullable columns backfilled from
+the confirmed pair — the only accounts that existed — and the $26 in /
+$26 out history untouched); a migration-seeded pair has no name/last4
+until idempotently re-enrolled or re-confirmed.
+
+Endpoints (operator key): `GET /v1/mercury/injector/accounts`,
+`POST /v1/mercury/injector/accounts/enroll` / `.../disenroll`
+(`{account_ref, confirm: true}`; refs from `GET /v1/mercury/accounts`),
+and `GET /v1/mercury/injector/source-capabilities` — all enrolled
+accounts (masked), per-account and consolidated pools, and every rail
+with its gates and the account refs it may draw from. Pool, health,
+injections and cycle responses now include per-account detail.
+
+Owner next step for the third account (Checking ••2472), after this
+deploys and with transfers/gates off: `GET /v1/mercury/accounts`, take
+that account's `account_ref`, `POST .../accounts/enroll` with
+`confirm: true`, then run one Injector cycle and check its per-account
+drift is zero before trusting its pool.
+
+### Injector Automation: self-contained engine, real dollars only
+
+**The engine runs by itself; dollars must be real.** The rules, trigger
+claims, queueing and background cycle all live inside Blaze
+(`injector_automation.py`, migration 13) — no external deposit service,
+scheduler or provider is needed to run it. Every Injector cycle evaluates
+automation behind the scenes after crediting, and the worker injects
+first, so a queued internal job can be sent by the same worker cycle.
+What no code can self-contain is money: production sending still requires
+a real Mercury balance **and** real injected available money in that one
+account. There is no seed, no fake credit and no simulation endpoint;
+automation writes no ledger entry at all and the Injector stays the sole
+credit authority. At $0 every rule does nothing (tested). Dry-run records
+what a rule *would* do with real credited money and queues/moves nothing;
+it invents no balance. Sandbox is refused (dummy money, production pool
+only).
+
+API call flow, direct Mercury API with no Plaid or other provider in
+between: one automation cycle (`POST .../automation/run-once`, the CLI, or
+any Injector/worker cycle) first runs the real Injector reads —
+`GET /account/{id}/transactions` for every enrolled account plus
+`GET /accounts` for balances, through `mercury.py` — credits settled
+deposits, evaluates rules, syncs open jobs (reads), then the existing
+worker sends at most one queued internal job (`POST /transfer`) **only**
+when the kill switch, rule, transfer gate, caps, enrollment, real Mercury
+balance and Injector pool all pass (the worker sends the oldest queued
+internal job, automation or manual, exactly like worker run-once). Gates
+off = the existing Injector reads still run, **zero writes** (mock tests
+count the calls). Rule evaluation itself calls no provider; a live firing
+only queues locally through the existing paths: `internal_transfer` creates the
+existing durable job + pool hold (and needs
+`MERCURY_TRANSFERS_ENABLED=true`, exactly like the operator endpoint; the
+worker re-checks the real Mercury balance and the Injector pool before
+sending). Every external/approval rail (ACH, domestic/international wire,
+RTP, check, approval variants) fires only while its existing master +
+rail + approval gates are all on, and even then only creates a `CREATED`
+movement order — no hold, no Mercury call, **never auto-approved or
+auto-executed**. A human still approves with `confirm: true` and execution
+re-checks every gate, cap, real balance and pool. No gate or approval can
+be bypassed (tested).
+
+Safety, exactly:
+
+- `INJECTOR_AUTOMATION_ENABLED=false` by default — a hard kill switch:
+  zero queueing, zero events, zero provider writes. Rules are created
+  **disabled and immutable** (a change is a new rule, so dry-run can never
+  quietly become live); create/enable/disable each need `confirm: true`.
+  Note: turning the kill switch or a rail gate on later can fire triggers
+  that were blocked while it was off — disable the rule itself if you do
+  not want that. Enabling a rule re-arms it from now: an injection rule
+  never fires on history or on deposits that landed while disabled.
+- Triggers: `injection` (one newly credited settled deposit in the source
+  account) or `threshold` (that account's available at/above
+  `threshold_cents`, durable hysteresis — firing disarms it, it rearms
+  only after available is seen below the threshold, so a parked balance
+  cannot loop; a threshold rule may fire on the current balance when
+  enabled). Blaze's own settled internal credits and manual
+  `internalTransfer` credits never trigger unless the rule explicitly sets
+  `allow_internal_credits: true`.
+- Exactly once: a database claim (`UNIQUE(rule_id, trigger_key)`, stored
+  amount, deterministic action idempotency key) commits before queueing; a
+  crash in between resumes the same claim through the idempotent job/order
+  create. Transient blocks (gate off, cooldown, cap, keep-balance,
+  unenrolled) claim and consume nothing. One firing per rule per
+  evaluation, `cooldown_seconds` defers rather than drops, one
+  cross-process lock, and one rule's error never stops the others or the
+  Injector crediting before it. Rule changes, firings and blocks are
+  audited, masked.
+- Amounts are integer cents, per account, holds already reserved (two
+  rules cannot spend the same injected dollar). Fixed is never silently
+  changed — above the effective cap or spendable balance it blocks.
+  Percent (`percent_basis_points`, 5000 = 50% of the injection, or of
+  available for a threshold) is clamped to the cap and spendable.
+  Spendable is available − `min_keep_cents` − fee. Effective caps are the
+  **minimum** of the automation caps and the existing transfer/movement
+  caps, and the existing daily caps are enforced again at queue time.
+
+Exact env (all optional; these are the code defaults):
+
+```text
+INJECTOR_AUTOMATION_ENABLED=false
+INJECTOR_AUTOMATION_MAX_CENTS=100
+INJECTOR_AUTOMATION_DAILY_MAX_CENTS=100
+```
+
+Plus the existing gates, unchanged and still off by default:
+`MERCURY_TRANSFERS_ENABLED=false`, `MERCURY_MAX_TRANSFER_CENTS=100`,
+`MERCURY_DAILY_MAX_CENTS=100`, all `MOVEMENT*_ENABLED=false`,
+`MOVEMENT_MAX_CENTS=100`, `MOVEMENT_DAILY_MAX_CENTS=100`.
+
+Endpoints (operator key, masked; only run-once calls Mercury): `GET
+/v1/mercury/injector/automation/status`, `POST/GET .../automation/rules`,
+`GET .../automation/rules/{rule_id}`, `POST .../rules/{rule_id}/enable` /
+`.../disable` (`{confirm: true}`), `GET .../automation/events`, and `POST
+.../automation/run-once` (the full cycle above: Mercury reads, rules,
+worker). Also `python injector_automation.py --once`. Live account
+capability booleans are on `GET /v1/mercury/accounts`, masked:
+`can_send_real_time_payments` / `can_receive_transactions` exactly as
+Mercury returns them, `null` when absent (unknown, never guessed); no full
+account/routing number or token is ever exposed. Source-capabilities stays
+a no-provider-call pool view, so check accounts for live capability.
+
+Example — when Checking ••9147 gets a real settled deposit, move $1 to
+Savings ••5041 (refs from `GET /v1/mercury/injector/accounts`; start with
+`"dry_run": true` in a first rule, watch `.../automation/events`, then
+make a separate live rule):
+
+```json
+POST /v1/mercury/injector/automation/rules
+{"rule_id": "checking-to-savings-1", "trigger_type": "injection",
+ "source_account_ref": "<9147 account_ref>",
+ "destination_account_ref": "<5041 account_ref>",
+ "action_rail": "internal_transfer", "fixed_amount_cents": 100,
+ "min_keep_cents": 0, "cooldown_seconds": 0, "dry_run": true,
+ "confirm": true}
+POST /v1/mercury/injector/automation/rules/checking-to-savings-1/enable
+{"confirm": true}
+```
+
+Live enabling is an owner decision, not a deploy: it requires a **funded
+account** (real settled money the Injector has credited) and Gelgem's
+**explicit approval of the specific rule and amount**, then
+`INJECTOR_AUTOMATION_ENABLED=true` plus the rail's own gate (for internal,
+`MERCURY_TRANSFERS_ENABLED=true`) for the window — and turning gates back
+off after. Nothing here enables anything live.
+
+Free Render limitation, unchanged: the free web service has no always-on
+background process, so "behind the scenes" runs when a cycle is triggered
+— `POST /v1/mercury/injector/run-once` (credit + evaluate),
+`POST /v1/mercury/worker/run-once` or `POST .../automation/run-once`
+(both: Mercury reads + credit + evaluate + send at most one queued job
+when every gate passes). A Render cron/worker would
+make it truly periodic; both are paid, neither is created here, and the
+owner approves any purchase first.
+
+#### Exact live dry-run setup: $1 Checking ••9147 → Savings ••5041
+
+Dry-run only, transfers/payouts/movement gates OFF the whole time. Not
+executed by this build; the owner/operator runs it after deploy.
+
+1. In Render set only `INJECTOR_AUTOMATION_ENABLED=true` (the kill switch
+   must be on even for dry-run; caps may stay unset = $1/$1-day, or set
+   `INJECTOR_AUTOMATION_MAX_CENTS=100` and
+   `INJECTOR_AUTOMATION_DAILY_MAX_CENTS=100`). Confirm
+   `MERCURY_TRANSFERS_ENABLED=false`, `PAYOUTS_ENABLED=false` and every
+   `MOVEMENT*_ENABLED=false`. There is no global dry-run env: `dry_run` is
+   per rule, below. Redeploy/restart, then `GET
+   /v1/mercury/injector/automation/status` (operator `X-API-Key`) should
+   show `automation_enabled: true`, `transfers_enabled: false`, caps 100.
+2. Create the rule (created disabled):
+
+```json
+POST /v1/mercury/injector/automation/rules
+{"rule_id": "checking-to-savings-dry-1", "trigger_type": "injection",
+ "source_account_ref": "be4946ed7e3c05e4",
+ "destination_account_ref": "6c4e80e6c2d05328",
+ "action_rail": "internal_transfer", "fixed_amount_cents": 100,
+ "min_keep_cents": 0, "cooldown_seconds": 0,
+ "allow_internal_credits": false, "dry_run": true, "confirm": true}
+```
+
+3. Enable it (still dry-run only; re-arms from now, so only deposits
+   credited after this count):
+
+```json
+POST /v1/mercury/injector/automation/rules/checking-to-savings-dry-1/enable
+{"confirm": true}
+```
+
+4. Run one cycle: `POST /v1/mercury/injector/automation/run-once` (no
+   body). This does real direct Mercury reads (transactions/accounts),
+   evaluates the rule, and with transfers off makes zero writes.
+5. Expected at $0, honestly: the trigger will **not** fire — no fake
+   credit or preview invents one. Expect `automation_enabled: true`,
+   `transfers_enabled: false`, `automation: {enabled: true, evaluated: 1,
+   results: []}`, `processed: null`, Injector pool $0, and no event, job,
+   hold or move. A `DRY_RUN` would-do event appears only after a real
+   settled deposit is credited to ••9147 and its available covers $1;
+   even then nothing is queued or moved.
+6. Verify: `GET .../automation/rules` (one enabled `dry_run: true` rule,
+   masked), `GET .../automation/events` (empty at $0),
+   `GET /v1/mercury/audit` (`injector_automation_rule_created` +
+   `..._rule_enabled`), `GET .../automation/status`. To stop entirely:
+   disable the rule (`POST .../rules/checking-to-savings-dry-1/disable`,
+   `{"confirm": true}`) and/or set `INJECTOR_AUTOMATION_ENABLED=false`.
+
+### Reconciliation loop: poll Mercury back, settle only on "sent"
+
+The Injector cannot trigger a real dollar into existence, and neither
+can this loop. What it does is the honest version of "go back before
+the transaction is finished": when a gated write has been made, the
+background worker returns to Mercury in the **same cycle** and polls
+the transaction status with bounded backoff, so a transaction Mercury
+finishes quickly is recorded finished in that cycle instead of waiting
+for the next trigger. It never marks anything settled before Mercury
+finishes it — there is no pre-settlement, no seed, and no fake dollar
+anywhere in this path, and at $0 there is still nothing to move.
+
+State machine (existing status mapping, unchanged):
+
+- Internal transfer: `SUBMITTED -> SETTLED` only when **both** legs say
+  `sent`; `failed`/`cancelled`/`blocked -> FAILED`, `reversed ->
+  REVERSED`, each releasing the hold exactly once in the same DB
+  transaction as the transition. One leg pending is pending.
+- Direct movement orders (ACH, domestic wire, RTP, check) with a known
+  Mercury transaction ID: `sent -> SETTLED`, `failed`/`blocked ->
+  FAILED`, `cancelled -> CANCELLED`, `reversed -> REVERSED`, hold
+  released exactly once, no positive ledger entry (the Injector stays
+  sole credit authority; a settled internal transfer's destination
+  credit is still the Injector's once-only entry).
+- Still `pending` when the bounds run out stays `SUBMITTED` for the
+  next cycle. An ACH or check takes days, so the in-cycle loop is only
+  a quick re-check for those; later cycles do the real waiting.
+- A read error, an unrecognised status, or an amount mismatch changes
+  **nothing**. `UNKNOWN` (ambiguous write: 409/429/5xx/network) is
+  never auto-retried and is not even auto-polled — a human checks
+  Mercury, and `resolve-unknown` either fails it or returns it to
+  `SUBMITTED` with both leg IDs, after which the loop may settle it on
+  provider evidence. Every write is attempted at most once, ever; the
+  loop only repeats reads.
+- Approval rails (`PENDING_APPROVAL` / `AWAITING_TRANSACTION`) get
+  exactly one sync per reconciliation cycle, deliberately: a human
+  approver and a search of up to 1000 transactions for an undocumented
+  transaction ID do not resolve in seconds. `SETTLED` history is not
+  re-swept either; a later reversal is caught by the per-job/order sync
+  or flagged as Injector drift for a human.
+
+Where it runs: after the one gated write in `mercury_worker.run_once`
+(and therefore in the automation cycle, which calls the worker) and in
+`movements.execute_order`; for already-open jobs at the start of a
+worker cycle; and as a full sweep in `POST
+/v1/mercury/reconciliation/sync` (operator key, reads only, zero
+writes, safe with every gate off — a submitted transaction must always
+be reconcilable). `GET /v1/mercury/reconciliation` is the no-provider-
+call status: open/pending/unknown/settled counts for internal
+transfers and movements, the poll bounds in force, and the last cycle's
+metrics from the append-only audit log (no new table or migration).
+Per-job/order `.../sync` endpoints stay a single quick read. Responses
+are masked as before; poll metrics carry attempts, read errors, delays
+and why polling stopped.
+
+Env (all optional, clamped, invalid values fall back; these are the
+defaults, sized for the free HTTP run-once triggers — at most about
+1+2+4+5 = 12s of sleeping after one write, and a sweep stops starting
+new sleeps after 20s; one read already in flight can still take its own
+HTTP time). Lower the elapsed bounds if a timeout in front of the app
+is tighter:
+
+```text
+RECONCILIATION_POLL_ATTEMPTS=5
+RECONCILIATION_POLL_INITIAL_SECONDS=1
+RECONCILIATION_POLL_MAX_INTERVAL_SECONDS=5
+RECONCILIATION_POLL_MAX_ELAPSED_SECONDS=15
+RECONCILIATION_POLL_BACKOFF_MULTIPLIER=2
+RECONCILIATION_POLL_JITTER=0.2
+RECONCILIATION_CYCLE_MAX_ITEMS=20
+RECONCILIATION_CYCLE_MAX_ELAPSED_SECONDS=20
+```
+
+Gates and caps are unchanged and still off/$1 by default. This loop
+adds no way to move money: with gates off it makes zero writes, and a
+write still needs every gate, cap, enrollment, real Mercury balance
+and Injector-credited pool check. Next live step is unchanged too —
+real settled money in Mercury plus Gelgem's explicit approval of a
+specific amount; then one gated cycle will write once and poll Mercury
+back, recording `SETTLED` only if Mercury says `sent`.
+
+## Fiat proof report (read-only)
+
+`GET /v1/mercury/fiat-proof` (operator `X-API-Key`, production only)
+answers "what is ready, and what is exactly missing?" from state Blaze
+already owns: one read-only Mercury `GET /accounts`, masked accounts
+with the capabilities Mercury itself reports, the Injector pool
+(held/available/reserved/pending) and drift to the cent, caps, gates,
+automation rule count, the exact missing piece per rail (funded
+balance, gate off, token scope, recipient in Mercury, Gelgem's
+specific amount and destination), and a bounded reconciliation record
+with the Mercury transaction IDs the Injector stored. No full
+account/routing numbers, tokens or recipient PII. It enables no rail,
+creates no rule, changes no cap or gate, and moves no money. Only
+settled Mercury dollars are fiat; USDS/BTEST tokens are never counted.
+A failed Mercury read is reported as unknown, never as $0.

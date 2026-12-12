@@ -20,6 +20,7 @@ SRC, DST = "11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-2222
 class FakeMercury:
     def __init__(self, balance=500.00, status="pending"):
         self.balance, self.status, self.calls, self.legs = balance, status, [], {}
+        self.dst_balance = 10.00
 
     def accounts(self):
         base = {"status": "active", "kind": "checking",
@@ -27,7 +28,8 @@ class FakeMercury:
         return [{**base, "id": SRC, "name": "Operating",
                  "availableBalance": self.balance, "currentBalance": self.balance},
                 {**base, "id": DST, "name": "Main",
-                 "availableBalance": 10.00, "currentBalance": 10.00}]
+                 "availableBalance": self.dst_balance,
+                 "currentBalance": self.dst_balance}]
 
     def transfer(self, source, destination, cents, key):
         self.calls.append((source, destination, cents, key))

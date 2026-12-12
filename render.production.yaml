@@ -1,0 +1,70 @@
+# Multi-account Injector: no new env; registry defaults to the
+# confirmed pair, enrollment is an operator API call with gates off.
+# TEMPLATE ONLY - not deployed/purchased. Separate production service + paid Postgres.
+services:
+  - type: web
+    name: blaze-mercury-production
+    env: python
+    buildCommand: pip install --require-hashes -r requirements.lock
+    startCommand: uvicorn server:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - {key: MERCURY_ENV, value: production}
+      - {key: MERCURY_PRODUCTION_ENABLED, value: "true"}
+      - {key: MERCURY_TRANSFERS_ENABLED, value: "false"}
+      - {key: PAYOUTS_ENABLED, value: "false"}
+      - {key: MERCURY_MAX_TRANSFER_CENTS, value: "100"}
+      - {key: MERCURY_DAILY_MAX_CENTS, value: "100"}
+      - {key: DOCS_ENABLED, value: "false"}
+      # Movement layer: all external gates false, $1 caps (README).
+      - {key: MOVEMENTS_EXTERNAL_ENABLED, value: "false"}
+      - {key: MOVEMENT_APPROVAL_ENABLED, value: "false"}
+      - {key: MOVEMENT_ACH_ENABLED, value: "false"}
+      - {key: MOVEMENT_DOMESTIC_WIRE_ENABLED, value: "false"}
+      - {key: MOVEMENT_REAL_TIME_PAYMENT_ENABLED, value: "false"}
+      - {key: MOVEMENT_CHECK_ENABLED, value: "false"}
+      - {key: MOVEMENT_INTERNATIONAL_WIRE_ENABLED, value: "false"}
+      - {key: MOVEMENT_INTERNAL_TRANSFER_APPROVAL_ENABLED, value: "false"}
+      - {key: RECIPIENTS_ENABLED, value: "false"}
+      - {key: INVOICES_ENABLED, value: "false"}
+      - {key: WEBHOOKS_ENABLED, value: "false"}
+      - {key: MOVEMENT_MAX_CENTS, value: "100"}
+      - {key: MOVEMENT_DAILY_MAX_CENTS, value: "100"}
+      # Stripe depositor off; owner adds keys in Render only (README).
+      - {key: STRIPE_DEPOSITOR_ENABLED, value: "false"}
+      - {key: STRIPE_MANUAL_PAYOUTS_ENABLED, value: "false"}
+      - {key: STRIPE_ENV, value: test}
+      # Bounded reconciliation READ polling; settles only on Mercury
+      # "sent", retries no write, gates above unchanged/off (README).
+      - {key: RECONCILIATION_POLL_ATTEMPTS, value: "5"}
+      - {key: RECONCILIATION_POLL_INITIAL_SECONDS, value: "1"}
+      - {key: RECONCILIATION_POLL_MAX_INTERVAL_SECONDS, value: "5"}
+      - {key: RECONCILIATION_POLL_MAX_ELAPSED_SECONDS, value: "15"}
+      - {key: RECONCILIATION_POLL_BACKOFF_MULTIPLIER, value: "2"}
+      - {key: RECONCILIATION_POLL_JITTER, value: "0.2"}
+      - {key: RECONCILIATION_CYCLE_MAX_ITEMS, value: "20"}
+      - {key: RECONCILIATION_CYCLE_MAX_ELAPSED_SECONDS, value: "20"}
+      - {key: DATABASE_URL, sync: false}
+      - {key: BLAZE_API_KEY, sync: false}
+      - {key: MERCURY_PRODUCTION_TOKEN, sync: false}
+# Background Injector options are PAID Render resources - NOT created,
+# owner approves any purchase first. Pick ONE (the cycle lock makes an
+# accidental overlap safe, but paying for both is waste). Same repo,
+# branch and env as the web service above, transfers stay "false";
+# INJECTOR_ENABLED defaults true because the Injector only reads.
+# Option A, cron (cheapest, one cycle per run):
+#  - type: cron
+#    name: blaze-injector-cron
+#    env: python
+#    schedule: "*/15 * * * *"
+#    buildCommand: pip install --require-hashes -r requirements.lock
+#    startCommand: python injector.py --once
+# Option B, always-on worker (loop survives cycle errors with backoff;
+# also consider mercury_worker.py, whose cycle injects first):
+#  - type: worker
+#    name: blaze-injector-worker
+#    env: python
+#    buildCommand: pip install --require-hashes -r requirements.lock
+#    startCommand: python injector.py --interval 300
+# Until one is approved, free triggers remain POST
+# /v1/mercury/injector/run-once and the worker run-once cycle.
