@@ -28,6 +28,8 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 import db
+import deposit_intents
+import deposit_providers
 import injector
 import mercury
 import mercury_worker
@@ -570,3 +572,103 @@ async def mercury_injections():
             "injections": injector.list_injections(),
             "external_outflows": injector.list_external_outflows(),
             **injector.reconciliation()}
+
+
+# --- Authoritative Injector: deposit orders, pool, health ----------------
+# Orders credit nothing; only a real settled Mercury deposit does.
+# Production only, operator key, masked, transfers untouched.
+
+class DepositIntentRequest(BaseModel):
+    idempotency_key: str = Field(min_length=8, max_length=128)
+    amount_cents: int = Field(gt=0, strict=True)
+    provider: str = "mercury_detection"
+
+
+def _intent_errors(fn):
+    try:
+        return fn()
+    except db.IdempotencyConflict:
+        raise HTTPException(status_code=409, detail=(
+            "Idempotency key was already used with a different request."))
+    except deposit_intents.IntentCapExceeded as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except deposit_intents.IntentStateError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    except deposit_providers.DepositProviderNotImplemented as exc:
+        raise HTTPException(status_code=501, detail=str(exc))
+    except deposit_providers.DepositProviderError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except mercury.MercuryConfigError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+
+
+@app.post("/v1/mercury/injector/deposit-intents",
+          dependencies=[Depends(require_operator)])
+async def injector_create_intent(payload: DepositIntentRequest):
+    """Record a deposit order. Credits nothing, moves nothing, and is
+    never spendable; a real settled deposit may settle it later."""
+    _mercury_guard()
+    if not _KEY_RE.match(payload.idempotency_key):
+        raise HTTPException(status_code=422, detail="Invalid idempotency_key.")
+    intent, created = _intent_errors(lambda: deposit_intents.create_intent(
+        payload.idempotency_key, payload.amount_cents, payload.provider))
+    if created:
+        mercury.audit("deposit_intent_created",
+                      {"idempotency_key": payload.idempotency_key,
+                       "amount_cents": payload.amount_cents,
+                       "provider": payload.provider})
+    return {**intent, "created": created,
+            "transfers_enabled": mercury.transfers_enabled()}
+
+
+@app.get("/v1/mercury/injector/deposit-intents",
+         dependencies=[Depends(require_operator)])
+async def injector_list_intents():
+    _mercury_guard()
+    return {"deposit_intents": _intent_errors(deposit_intents.list_intents),
+            "by_status": deposit_intents.counts_by_status(),
+            "max_intent_cents": deposit_intents.max_intent_cents(),
+            "daily_intent_max_cents": deposit_intents.daily_intent_cents()}
+
+
+@app.get("/v1/mercury/injector/deposit-intents/{idempotency_key}",
+         dependencies=[Depends(require_operator)])
+async def injector_get_intent(idempotency_key: str):
+    _mercury_guard()
+    intent = _intent_errors(lambda: deposit_intents.get_intent(idempotency_key))
+    if intent is None:
+        raise HTTPException(status_code=404, detail="Deposit intent not found.")
+    return intent
+
+
+@app.post("/v1/mercury/injector/deposit-intents/{idempotency_key}/cancel",
+          dependencies=[Depends(require_operator)])
+async def injector_cancel_intent(idempotency_key: str):
+    _mercury_guard()
+    intent = _intent_errors(
+        lambda: deposit_intents.cancel_intent(idempotency_key))
+    if intent is None:
+        raise HTTPException(status_code=404, detail="Deposit intent not found.")
+    return intent
+
+
+@app.get("/v1/mercury/injector/pool", dependencies=[Depends(require_operator)])
+async def injector_pool():
+    """Pool/vault balance: held/available/reserved/pending/spent plus
+    per-job holds. Accounting over the owner's Mercury account, no
+    holding limit, no provider call. Pending is never spendable."""
+    _mercury_guard()
+    try:
+        return {**injector.pool_balance(), "holds": mercury.list_holds()}
+    except mercury.MercuryConfigError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+
+
+@app.get("/v1/mercury/injector/health", dependencies=[Depends(require_operator)])
+async def injector_health():
+    """Cycle metrics, provider state, intents, pool. No provider call."""
+    _mercury_guard()
+    try:
+        return injector.health()
+    except mercury.MercuryConfigError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))

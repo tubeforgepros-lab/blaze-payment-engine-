@@ -66,6 +66,18 @@ FAILED = "FAILED"         # definite rejection / failed|cancelled|blocked
 REVERSED = "REVERSED"
 UNKNOWN = "UNKNOWN"
 
+# Pool holds (one durable row per job, mercury_holds): ACTIVE while
+# QUEUED/SUBMITTING, SPENT once money may have moved
+# (SUBMITTED/SETTLED/UNKNOWN -- UNKNOWN is spent until proven otherwise),
+# RELEASED on FAILED/REVERSED. A hold is accounting, not a bank hold.
+HOLD_ACTIVE = "ACTIVE"
+HOLD_SPENT = "SPENT"
+HOLD_RELEASED = "RELEASED"
+_HOLD_FOR = {QUEUED: HOLD_ACTIVE, SUBMITTING: HOLD_ACTIVE,
+             SUBMITTED: HOLD_SPENT, SETTLED: HOLD_SPENT,
+             UNKNOWN: HOLD_SPENT, FAILED: HOLD_RELEASED,
+             REVERSED: HOLD_RELEASED}
+
 
 class MercuryConfigError(Exception):
     pass
@@ -190,7 +202,12 @@ def cents_to_dollars(cents: int) -> float:
 
 
 def dollars_to_cents(value) -> int:
-    return int(round(float(value) * 100))
+    # Decimal, not float * 100: cent-exact well past 32-bit cents, so a
+    # very large balance is held exactly (all money columns are BIGINT;
+    # SQLite gives BIGINT integer affinity, i.e. signed 64-bit).
+    from decimal import Decimal, ROUND_HALF_UP
+    return int((Decimal(str(value)) * 100).quantize(
+        Decimal("1"), rounding=ROUND_HALF_UP))
 
 
 def _redact(text: str) -> str:
@@ -382,6 +399,61 @@ def init_mercury_db() -> None:
                    first_seen_at TEXT NOT NULL,
                    updated_at TEXT NOT NULL,
                    recorded_at TEXT)"""],
+            # Deposit intents (deposit_intents.py): ORDERS, never money.
+            # An intent credits nothing; only a real settled deposit the
+            # Injector sees at Mercury can settle one, exactly once
+            # (settled_transaction_id is UNIQUE). Full transaction ID is
+            # internal only; API responses mask it.
+            6: ["""CREATE TABLE IF NOT EXISTS deposit_intents (
+                   idempotency_key TEXT PRIMARY KEY,
+                   request_hash TEXT NOT NULL,
+                   environment TEXT NOT NULL,
+                   amount_cents BIGINT NOT NULL CHECK (amount_cents > 0),
+                   currency TEXT NOT NULL,
+                   status TEXT NOT NULL,
+                   provider TEXT NOT NULL,
+                   destination_account TEXT,
+                   settled_transaction_id TEXT UNIQUE,
+                   failure_reason TEXT,
+                   expires_at TEXT NOT NULL,
+                   created_at TEXT NOT NULL,
+                   updated_at TEXT NOT NULL,
+                   settled_at TEXT)""",
+                """CREATE INDEX IF NOT EXISTS deposit_intents_open
+                   ON deposit_intents (environment, status, amount_cents,
+                                       created_at)"""],
+            # Injector cycle metrics: one row per attempted cycle.
+            # Counts, timings and an error CLASS only -- no secrets, no
+            # account/transaction IDs, no provider error text.
+            7: ["""CREATE TABLE IF NOT EXISTS injector_cycles (
+                   cycle_id TEXT PRIMARY KEY,
+                   environment TEXT NOT NULL,
+                   status TEXT NOT NULL,
+                   started_at TEXT NOT NULL,
+                   finished_at TEXT NOT NULL,
+                   duration_ms BIGINT NOT NULL,
+                   transactions_seen BIGINT NOT NULL DEFAULT 0,
+                   intents_settled BIGINT NOT NULL DEFAULT 0,
+                   drift_cents BIGINT,
+                   outcomes TEXT NOT NULL DEFAULT '{}',
+                   error_class TEXT)""",
+                """CREATE INDEX IF NOT EXISTS injector_cycles_recent
+                   ON injector_cycles (environment, started_at)"""],
+            # Durable pool holds: one per transfer job, written in the
+            # same transaction as the queue/transition that changes it.
+            # BIGINT cents like every money column here -- there is no
+            # holding limit in the schema; $1 defaults are transfer caps.
+            8: ["""CREATE TABLE IF NOT EXISTS mercury_holds (
+                   idempotency_key TEXT PRIMARY KEY,
+                   environment TEXT NOT NULL,
+                   amount_cents BIGINT NOT NULL CHECK (amount_cents > 0),
+                   status TEXT NOT NULL,
+                   job_status TEXT NOT NULL,
+                   created_at TEXT NOT NULL,
+                   updated_at TEXT NOT NULL,
+                   released_at TEXT)""",
+                """CREATE INDEX IF NOT EXISTS mercury_holds_status
+                   ON mercury_holds (environment, status)"""],
         }
         for version in sorted(migrations):
             if version not in applied:
@@ -390,6 +462,16 @@ def init_mercury_db() -> None:
                 cur.execute(db.q("INSERT INTO schema_migrations (version, applied_at) "
                                  "VALUES (?, ?) ON CONFLICT (version) DO NOTHING"),
                             (version, db._now()))
+        cur.execute(db.q(
+            "INSERT INTO mercury_holds (idempotency_key, environment, "
+            "amount_cents, status, job_status, created_at, updated_at, "
+            "released_at) SELECT idempotency_key, ?, amount_cents, "
+            "CASE WHEN status IN ('FAILED','REVERSED') THEN 'RELEASED' "
+            "WHEN status IN ('SUBMITTED','SETTLED','UNKNOWN') THEN 'SPENT' "
+            "ELSE 'ACTIVE' END, status, created_at, updated_at, "
+            "CASE WHEN status IN ('FAILED','REVERSED') THEN updated_at END "
+            "FROM mercury_transfer_jobs WHERE 1 = 1 "
+            "ON CONFLICT (idempotency_key) DO NOTHING"), (mercury_env(),))
         conn.commit()
     finally:
         conn.close()
@@ -653,13 +735,16 @@ def create_job(key: str, amount_cents: int) -> tuple[dict, bool]:
                  "request_hash, amount_cents, currency, status, created_at, "
                  "updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)"),
             (key, request_hash, amount_cents, db.CURRENCY, QUEUED, now, now))
-        cur.execute(
-            db.q("INSERT INTO ledger_entries (entry_id, account_id, "
-                 "amount_cents, kind, reference, created_at) "
-                 "VALUES (?, ?, ?, ?, ?, ?)"),
-            (str(uuid.uuid4()), f"mercury_{mercury_env()}", -amount_cents,
-             f"MERCURY_{mercury_env().upper()}_QUEUED",
-             f"mercury:{key}", now))
+        # Negative only, through the single ledger writer: queueing can
+        # never credit production (db.insert_ledger_entry authority).
+        db.insert_ledger_entry(
+            cur, f"mercury_{mercury_env()}", -amount_cents,
+             f"MERCURY_{mercury_env().upper()}_QUEUED", f"mercury:{key}", now)
+        cur.execute(db.q(
+            "INSERT INTO mercury_holds (idempotency_key, environment, "
+            "amount_cents, status, job_status, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)"),
+            (key, mercury_env(), amount_cents, HOLD_ACTIVE, QUEUED, now, now))
         row = _fetch(cur, key)
         conn.commit()
         return _job(row), True
@@ -675,6 +760,7 @@ def create_job(key: str, amount_cents: int) -> tuple[dict, bool]:
 
 def transition(key, from_statuses, to_status, *, debit_id=None,
                credit_id=None, failure_reason=None) -> dict | None:
+    init_mercury_db()
     conn = db.get_conn()
     try:
         cur = conn.cursor()
@@ -689,9 +775,52 @@ def transition(key, from_statuses, to_status, *, debit_id=None,
             (to_status, db._now(), debit_id, credit_id,
              (failure_reason or None) and failure_reason[:300],
              key, *from_statuses))
+        won = cur.rowcount == 1
         row = _fetch(cur, key)
+        if won and row is not None:
+            # Hold follows the job in the SAME transaction, only for the
+            # caller that won the transition: FAILED/REVERSED releases
+            # exactly once, and no positive ledger entry is needed.
+            hold, now = _HOLD_FOR[to_status], db._now()
+            cur.execute(db.q(
+                "UPDATE mercury_holds SET status = ?, job_status = ?, "
+                "updated_at = ?, released_at = ? WHERE idempotency_key = ?"),
+                (hold, to_status, now,
+                 now if hold == HOLD_RELEASED else None, key))
         conn.commit()
         return _job(row) if row else None
+    finally:
+        conn.close()
+
+
+def list_holds(limit=100) -> list[dict]:
+    init_mercury_db()
+    conn = db.get_conn()
+    try:
+        cur = conn.cursor()
+        cur.execute(db.q(
+            "SELECT idempotency_key, amount_cents, status, job_status, "
+            "created_at, updated_at, released_at FROM mercury_holds "
+            "WHERE environment = ? ORDER BY created_at DESC LIMIT ?"),
+            (mercury_env(), min(int(limit), 500)))
+        keys = ("idempotency_key", "amount_cents", "status", "job_status",
+                "created_at", "updated_at", "released_at")
+        return [dict(zip(keys, r)) for r in cur.fetchall()]
+    finally:
+        conn.close()
+
+
+def hold_totals() -> dict:
+    init_mercury_db()
+    conn = db.get_conn()
+    try:
+        cur = conn.cursor()
+        cur.execute(db.q(
+            "SELECT status, COALESCE(SUM(amount_cents),0), COUNT(*) "
+            "FROM mercury_holds WHERE environment = ? GROUP BY status"),
+            (mercury_env(),))
+        return {r[0]: {"amount_cents": int(r[1]), "holds": r[2]}
+                for r in cur.fetchall()}
     finally:
         conn.close()
 
@@ -715,6 +844,10 @@ def claim_next_queued() -> dict | None:
                          "updated_at = ? WHERE idempotency_key = ? AND status = ?"),
                     (SUBMITTING, db._now(), row[0], QUEUED))
         won = cur.rowcount == 1
+        if won:  # hold stays ACTIVE; keep its job_status truthful
+            cur.execute(db.q("UPDATE mercury_holds SET job_status = ?, "
+                             "updated_at = ? WHERE idempotency_key = ?"),
+                        (SUBMITTING, db._now(), row[0]))
         row = _fetch(cur, row[0])
         conn.commit()
         return _job(row) if won else None

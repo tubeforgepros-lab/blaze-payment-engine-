@@ -17,8 +17,24 @@ services:
       - {key: DATABASE_URL, sync: false}
       - {key: BLAZE_API_KEY, sync: false}
       - {key: MERCURY_PRODUCTION_TOKEN, sync: false}
-# Injector cron is a PAID Render resource - not created, owner approves first.
-# When approved: type cron, same repo/branch/env, schedule e.g. "*/15 * * * *",
-# buildCommand: pip install --require-hashes -r requirements.lock
-# startCommand: python injector.py --once
-# INJECTOR_ENABLED defaults true (read-only); transfers stay "false".
+# Background Injector options are PAID Render resources - NOT created,
+# owner approves any purchase first. Pick ONE (the cycle lock makes an
+# accidental overlap safe, but paying for both is waste). Same repo,
+# branch and env as the web service above, transfers stay "false";
+# INJECTOR_ENABLED defaults true because the Injector only reads.
+# Option A, cron (cheapest, one cycle per run):
+#  - type: cron
+#    name: blaze-injector-cron
+#    env: python
+#    schedule: "*/15 * * * *"
+#    buildCommand: pip install --require-hashes -r requirements.lock
+#    startCommand: python injector.py --once
+# Option B, always-on worker (loop survives cycle errors with backoff;
+# also consider mercury_worker.py, whose cycle injects first):
+#  - type: worker
+#    name: blaze-injector-worker
+#    env: python
+#    buildCommand: pip install --require-hashes -r requirements.lock
+#    startCommand: python injector.py --interval 300
+# Until one is approved, free triggers remain POST
+# /v1/mercury/injector/run-once and the worker run-once cycle.

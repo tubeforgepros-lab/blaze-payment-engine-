@@ -1,4 +1,4 @@
-"""Blaze Injector: real deposits in, ledger credits out. Read-only.
+"""Blaze Injector: the authoritative depositor. Read-only.
 
 The honest limit first: no code creates dollars. This module does not
 mint, seed or invent a balance (the original fake $100,000 seed stays
@@ -35,6 +35,16 @@ Spend rule (enforced by mercury_worker in production): a transfer needs
 BOTH enough real Mercury balance AND enough injected ledger balance.
 Money Blaze never saw arrive is money Blaze will not spend.
 
+Authoritative depositor, at scale: this module is the ONLY production
+ledger credit path (enforced in db.insert_ledger_entry, audit there),
+deposit orders live in deposit_intents.py (orders, never money),
+providers in deposit_providers.py (Mercury detection real and
+read-only; external pull an honest disabled stub), and pool_balance()
+is the vault view -- held/available/reserved/pending/spent, BIGINT
+cents, no holding limit, dollars in the owner's Mercury account.
+Cycles take a cross-process lock, stream pages, retry bounded
+transient read failures, and record metrics (injector_cycles).
+
 INJECTOR_ENABLED defaults to true because reading is safe; it gates
 only this poller, never transfers (MERCURY_TRANSFERS_ENABLED stays off
 by default and unchanged). Set INJECTOR_ENABLED=false to stop polling.
@@ -52,11 +62,14 @@ import argparse
 import json
 import logging
 import os
+import random
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
 
 import db
+import deposit_intents
+import deposit_providers
 import mercury
 
 logger = logging.getLogger("blaze.injector")
@@ -72,8 +85,11 @@ _DEAD = ("reversed", "failed", "cancelled", "blocked")
 _ACTIVE = (mercury.SUBMITTING, mercury.SUBMITTED, mercury.SETTLED,
            mercury.UNKNOWN)
 _SPENT = (mercury.SUBMITTED, mercury.SETTLED, mercury.UNKNOWN)
-_PAGE = 1000
-_MAX_PAGES = 20
+# Mercury documents limit 1-1000; pages are processed as they arrive,
+# so memory is one page however large the account history grows.
+_DEFAULT_PAGE = 1000
+_DEFAULT_MAX_PAGES = 20
+_CYCLE_LOCK = 727273  # Postgres advisory lock key, one cycle at a time
 
 
 def injector_enabled() -> bool:
@@ -87,6 +103,56 @@ def injector_enabled() -> bool:
 
 def lookback_days() -> int:
     return mercury._positive_env("INJECTOR_LOOKBACK_DAYS", 365)
+
+
+def page_size() -> int:
+    size = mercury._positive_env("INJECTOR_PAGE_SIZE", _DEFAULT_PAGE)
+    if size > 1000:
+        raise mercury.MercuryConfigError(
+            "INJECTOR_PAGE_SIZE must be 1-1000 (Mercury's documented limit).")
+    return size
+
+
+def max_pages() -> int:
+    return mercury._positive_env("INJECTOR_MAX_PAGES", _DEFAULT_MAX_PAGES)
+
+
+def _nonnegative_env(name, default):
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        raise mercury.MercuryConfigError(f"{name} is not an integer.")
+    if value < 0:
+        raise mercury.MercuryConfigError(f"{name} must not be negative.")
+    return value
+
+
+def read_attempts() -> int:
+    return mercury._positive_env("INJECTOR_READ_MAX_ATTEMPTS", 3)
+
+
+def _with_retries(read, *, sleep=time.sleep, jitter=random.uniform):
+    """Bounded retry for idempotent provider READS only.
+
+    MercuryUnknown (network, 409, 429, 5xx) is transient for a read;
+    MercuryRejected (400/401/403/404/422) and config errors will not
+    heal by asking again, so they surface at once. Exponential backoff
+    with jitter, capped. Transfers are never retried anywhere.
+    """
+    base = _nonnegative_env("INJECTOR_READ_BACKOFF_BASE_MS", 500) / 1000
+    cap = _nonnegative_env("INJECTOR_READ_BACKOFF_MAX_MS", 8000) / 1000
+    attempts = read_attempts()
+    for attempt in range(1, attempts + 1):
+        try:
+            return read()
+        except mercury.MercuryUnknown:
+            if attempt == attempts:
+                raise
+            delay = min(base * 2 ** (attempt - 1), cap)
+            sleep(delay + jitter(0, delay / 4))
 
 
 def _ledger_account() -> str:
@@ -116,11 +182,10 @@ def _own_leg_ids(cur) -> set:
 
 
 def _ledger(cur, amount_cents, kind, reference, now) -> None:
-    cur.execute(db.q(
-        "INSERT INTO ledger_entries (entry_id, account_id, amount_cents, "
-        "kind, reference, created_at) VALUES (?, ?, ?, ?, ?, ?)"),
-        (str(uuid.uuid4()), _ledger_account(), amount_cents, kind,
-         reference, now))
+    # The only via_injector=True caller in the repo: production credits
+    # exist only here (db.insert_ledger_entry authority note).
+    db.insert_ledger_entry(cur, _ledger_account(), amount_cents, kind,
+                           reference, now, via_injector=True)
 
 
 # One state machine, two directions. Table/column/kind names below are
@@ -144,7 +209,7 @@ _DIRECTIONS = {
 }
 
 
-def _apply(txn: dict, source_id: str) -> str:
+def _apply(txn: dict, source_id: str) -> tuple[str, bool]:
     """One deposit or external outflow, one DB transaction.
 
     Amount keeps Mercury's sign: deposits positive, outflows negative,
@@ -170,15 +235,15 @@ def _apply(txn: dict, source_id: str) -> str:
             conn.commit()
             logger.warning("Injector: transaction %s changed direction",
                            mercury.mask(txn_id))
-            return "direction_mismatch"
+            return "direction_mismatch", False
         cur.execute(db.q(f"SELECT {cols} FROM {table} "
                          "WHERE transaction_id = ?"), (txn_id,))
         row = cur.fetchone()
-        outcome = "unchanged"
+        outcome, settled = "unchanged", False
         if row is None:
             if status not in ("pending", "sent"):
                 conn.commit()
-                return "ignored"  # dead on arrival: never moved money
+                return "ignored", False  # dead on arrival: no money moved
             applied = status == "sent"
             cur.execute(db.q(
                 f"INSERT INTO {table} ({cols}) "
@@ -189,6 +254,9 @@ def _apply(txn: dict, source_id: str) -> str:
                  now, now, now if applied else None))
             if applied:
                 _ledger(cur, amount, d["kind"], f"{d['ref']}:{txn_id}", now)
+                if amount > 0:  # same txn: order settles iff credit does
+                    settled = deposit_intents.settle_for_deposit(
+                        cur, txn_id, amount, now)
             outcome = d["outcome"] if applied else d["pending"]
         else:
             stored_amount, stored_status = int(row[3]), row[4]
@@ -204,6 +272,9 @@ def _apply(txn: dict, source_id: str) -> str:
                 if cur.rowcount == 1:
                     _ledger(cur, amount, d["kind"],
                             f"{d['ref']}:{txn_id}", now)
+                    if amount > 0:
+                        settled = deposit_intents.settle_for_deposit(
+                            cur, txn_id, amount, now)
                     outcome = d["outcome"]
             elif stored_status == PENDING and status == "pending":
                 cur.execute(db.q(
@@ -228,6 +299,10 @@ def _apply(txn: dict, source_id: str) -> str:
                     # outflow reversal credits the money back.
                     _ledger(cur, -stored_amount, d["reversal_kind"],
                             f"{d['reversal_ref']}:{txn_id}", now)
+                    if stored_amount > 0:
+                        deposit_intents.fail_for_transaction(
+                            cur, txn_id, "Settling deposit was reversed "
+                            "or failed at Mercury.", now)
                     outcome = "reversed"
             elif stored_status == d["applied"] and amount != stored_amount:
                 # Never silently rewrite applied money; drift flags it.
@@ -235,7 +310,7 @@ def _apply(txn: dict, source_id: str) -> str:
                 logger.warning("Injector: applied transaction %s amount changed",
                                mercury.mask(txn_id))
         conn.commit()
-        return outcome
+        return outcome, settled
     except Exception:
         try:
             conn.rollback()
@@ -268,6 +343,9 @@ def _exclude_own_leg(txn_id: str) -> str:
             if cur.rowcount == 1 and row[1] == d["applied"]:
                 _ledger(cur, -int(row[0]), "MERCURY_OWN_LEG_CORRECTION",
                         f"own-leg-correction:{txn_id}", now)
+                deposit_intents.fail_for_transaction(
+                    cur, txn_id, "Settling transaction was a Blaze own "
+                    "transfer leg, not a deposit.", now)
                 outcome = "own_leg_corrected"
         conn.commit(); return outcome
     except Exception:
@@ -360,6 +438,61 @@ def reconciliation(mercury_available_cents: int | None = None) -> dict:
     return out
 
 
+def pool_balance() -> dict:
+    """The pool/vault view. Accounting, honestly labelled.
+
+    "Held" dollars sit in the owner's confirmed Mercury account; Blaze
+    is not a bank and holds no dollars itself. What Blaze owns is the
+    authoritative ledger of them: every credited cent came from a real
+    settled deposit this module saw, and there is NO holding limit --
+    money columns are BIGINT cents (signed 64-bit in Postgres and
+    SQLite alike), and the $1 production defaults are configurable
+    per-transfer/daily TRANSFER caps, separate from deposit-order caps
+    and from holding. Capacity to account for a large balance is not
+    money present, and holding other people's money would need a
+    provider and compliance this code does not claim.
+
+    held = credited deposits + external outflows (negative) - spent
+    (SUBMITTED/SETTLED/UNKNOWN holds; UNKNOWN counts spent until proven
+    otherwise). available = held - reserved (QUEUED/SUBMITTING holds),
+    and can go negative if jobs were queued ahead of deposits -- shown,
+    not clamped. Pending deposits/outflows are visible, never spendable.
+    """
+    if mercury.validate_environment() != "production":
+        raise mercury.MercuryConfigError(
+            "The pool is production only: sandbox balances are dummy money.")
+    deposits = injected_deposits_cents()
+    outflows = external_outflows_cents()
+    totals = mercury.hold_totals()
+    cents = lambda status: totals.get(status, {}).get("amount_cents", 0)
+    reserved, spent = cents(mercury.HOLD_ACTIVE), cents(mercury.HOLD_SPENT)
+    held = deposits + outflows - spent
+    return {"currency": db.CURRENCY, "environment": "production",
+            "holding_limit_cents": None,
+            "held_cents": held,
+            "available_cents": held - reserved,
+            "reserved_cents": reserved,
+            "pending_deposits_cents": _sum("mercury_injections", PENDING),
+            "pending_outflows_cents": _sum("mercury_external_outflows",
+                                           PENDING),
+            "pending_spendable": False,
+            "spent_cents": spent,
+            "released_holds_cents": cents(mercury.HOLD_RELEASED),
+            "credited_deposits_cents": deposits,
+            "external_outflows_cents": outflows,
+            "injected_net_cents": deposits + outflows,
+            "holds_by_status": totals,
+            # Separate knobs, shown together so nobody conflates them:
+            "transfer_caps": {
+                "max_transfer_cents": mercury.max_transfer_cents(),
+                "daily_max_cents": mercury.daily_max_cents(),
+                "transfers_enabled": mercury.transfers_enabled()},
+            "deposit_order_caps": {
+                "max_intent_cents": deposit_intents.max_intent_cents(),
+                "daily_intent_max_cents":
+                    deposit_intents.daily_intent_cents()}}
+
+
 def list_injections(limit=100) -> list[dict]:
     mercury.init_mercury_db()
     conn = db.get_conn()
@@ -388,8 +521,133 @@ def list_external_outflows(limit=100) -> list[dict]:
         conn.close()
 
 
-def run_once() -> dict:
-    """One read-only injector cycle. No secrets, no Mercury writes."""
+class _CycleLock:
+    """One Injector cycle at a time, across processes.
+
+    Postgres: nonblocking session advisory lock on a dedicated
+    connection held for the whole cycle. SQLite (local dev): a
+    nonblocking flock beside the database file -- a write lock would
+    block the cycle's own per-transaction writes. Losing callers skip;
+    idempotent credits make a skipped cycle harmless.
+    """
+
+    def __init__(self, conn=None, handle=None):
+        self.conn, self.handle = conn, handle
+
+    def release(self) -> None:
+        try:
+            if self.conn is not None:
+                self.conn.cursor().execute(
+                    db.q("SELECT pg_advisory_unlock(?)"), (_CYCLE_LOCK,))
+                self.conn.commit()
+                self.conn.close()
+            if self.handle is not None:
+                self.handle.close()  # closing drops the flock
+        except Exception:
+            pass
+
+
+def _acquire_cycle_lock() -> _CycleLock | None:
+    if db.database_url():
+        conn = db.get_conn()
+        cur = conn.cursor()
+        cur.execute(db.q("SELECT pg_try_advisory_lock(?)"), (_CYCLE_LOCK,))
+        if not cur.fetchone()[0]:
+            conn.close()
+            return None
+        conn.commit()  # session lock survives; do not idle in a txn
+        return _CycleLock(conn=conn)
+    import fcntl
+    path = db.sqlite_path()
+    handle = open("/tmp/blaze-injector.lock" if path == ":memory:"
+                  else path + ".injector.lock", "a+")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        handle.close()
+        return None
+    return _CycleLock(handle=handle)
+
+
+def _record_cycle(status, started, t0, *, seen=0, settled=0, drift=None,
+                  outcomes=None, error=None) -> None:
+    """Metrics row: counts/timings/error class only, never secrets."""
+    try:
+        conn = db.get_conn()
+        try:
+            conn.cursor().execute(db.q(
+                "INSERT INTO injector_cycles (cycle_id, environment, "
+                "status, started_at, finished_at, duration_ms, "
+                "transactions_seen, intents_settled, drift_cents, "
+                "outcomes, error_class) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"),
+                (str(uuid.uuid4()), mercury.mercury_env(), status, started,
+                 db._now(), int((time.monotonic() - t0) * 1000), seen,
+                 settled, drift, json.dumps(outcomes or {}, sort_keys=True),
+                 type(error).__name__ if error else None))
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception:  # metrics must never break or mask a cycle
+        logger.exception("Injector cycle metrics write failed")
+
+
+def recent_cycles(limit=10) -> list[dict]:
+    mercury.init_mercury_db()
+    conn = db.get_conn()
+    try:
+        cur = conn.cursor()
+        cur.execute(db.q(
+            "SELECT status, started_at, finished_at, duration_ms, "
+            "transactions_seen, intents_settled, drift_cents, outcomes, "
+            "error_class FROM injector_cycles WHERE environment = ? "
+            "ORDER BY started_at DESC, cycle_id DESC LIMIT ?"),
+            (mercury.mercury_env(), min(int(limit), 100)))
+        keys = ("status", "started_at", "finished_at", "duration_ms",
+                "transactions_seen", "intents_settled", "drift_cents",
+                "outcomes", "error_class")
+        out = []
+        for row in cur.fetchall():
+            d = dict(zip(keys, row))
+            d["outcomes"] = json.loads(d["outcomes"] or "{}")
+            out.append(d)
+        return out
+    finally:
+        conn.close()
+
+
+def health() -> dict:
+    """Operator health/metrics. No provider call, no secrets."""
+    if mercury.validate_environment() != "production":
+        raise mercury.MercuryConfigError(
+            "The Injector is production only: sandbox balances are "
+            "dummy money.")
+    cycles = recent_cycles()
+    pull = deposit_providers.ExternalPullProvider
+    return {"injector_enabled": injector_enabled(),
+            "transfers_enabled": mercury.transfers_enabled(),
+            "environment": "production",
+            "provider": deposit_providers.MercuryDetectionProvider.name,
+            "external_pull": {"enabled": pull.enabled(),
+                              "credentials_configured":
+                                  pull.credentials_configured(),
+                              "implemented": False},
+            "page_size": page_size(), "max_pages": max_pages(),
+            "lookback_days": lookback_days(),
+            "last_cycle": cycles[0] if cycles else None,
+            "recent_cycles": cycles,
+            "deposit_intents_by_status": deposit_intents.counts_by_status(),
+            "pool": pool_balance(),
+            **reconciliation()}
+
+
+def run_once(provider=None) -> dict:
+    """One read-only injector cycle. No secrets, no Mercury writes.
+
+    Pages are streamed (processed, then dropped), reads retry bounded
+    transient failures, and a second concurrent cycle skips on the
+    cycle lock instead of racing credits.
+    """
     if mercury.validate_environment() != "production":
         raise mercury.MercuryConfigError(
             "The Injector is production only: sandbox balances are dummy "
@@ -403,54 +661,111 @@ def run_once() -> dict:
                 "detail": "No confirmed Mercury source account yet; "
                           "nothing polled, nothing credited."}
     mercury.init_mercury_db()
+    started, t0 = db._now(), time.monotonic()
+    lock = _acquire_cycle_lock()
+    if lock is None:
+        _record_cycle("SKIPPED", started, t0)
+        return {"injector_enabled": True, "configured": True,
+                "environment": "production", "skipped": True,
+                "transfers_enabled": mercury.transfers_enabled(),
+                "detail": "Another Injector cycle is in progress; "
+                          "skipped, nothing credited twice."}
+    try:
+        summary = _cycle(provider or
+                         deposit_providers.MercuryDetectionProvider(),
+                         config)
+    except Exception as exc:
+        _record_cycle("FAILED", started, t0, error=exc)
+        raise
+    finally:
+        lock.release()
+    _record_cycle("OK", started, t0, seen=summary["transactions_seen"],
+                  settled=summary["intents_settled"],
+                  drift=summary["drift_cents"],
+                  outcomes=summary["outcomes"])
+    return summary
+
+
+def _cycle(provider, config) -> dict:
     source_id = config["source_account_id"]
+    conn = db.get_conn()
+    try:
+        cur = conn.cursor()
+        deposit_intents.sweep(cur, promote=True)  # expire, then watch
+        own = _own_leg_ids(cur)
+        conn.commit()
+    finally:
+        conn.close()
     today = datetime.now(timezone.utc).date()
     start = (today - timedelta(days=lookback_days())).isoformat()
     end = (today + timedelta(days=1)).isoformat()
-    transactions = []
-    for page in range(_MAX_PAGES):
-        batch = mercury.list_transactions(
-            source_id, start=start, end=end, limit=_PAGE,
-            offset=page * _PAGE)
-        transactions += batch
-        if len(batch) < _PAGE:
+    size, pages = page_size(), max_pages()
+    counts, seen, settled, pages_read, truncated = {}, 0, 0, 0, False
+    for page in range(pages):
+        batch = _with_retries(lambda page=page: provider.list_settlement_page(
+            account_id=source_id, start=start, end=end, limit=size,
+            offset=page * size))
+        pages_read += 1
+        seen += len(batch)
+        for txn in batch:  # one page in memory, however big the history
+            if not txn.get("id") or mercury.dollars_to_cents(
+                    txn.get("amount", 0)) == 0:
+                outcome = "skipped_zero_or_unidentified"
+            elif txn["id"] in own:
+                # Both legs: Blaze spending is already counted as jobs, so
+                # its debit must not also reduce injected net.
+                outcome = _exclude_own_leg(txn["id"])
+            else:
+                outcome, did_settle = _apply(txn, source_id)
+                settled += bool(did_settle)
+            counts[outcome] = counts.get(outcome, 0) + 1
+        if len(batch) < size:
             break
-    conn = db.get_conn()
-    try:
-        own = _own_leg_ids(conn.cursor())
-    finally:
-        conn.close()
-    counts = {}
-    for txn in transactions:
-        if not txn.get("id") or mercury.dollars_to_cents(
-                txn.get("amount", 0)) == 0:
-            outcome = "skipped_zero_or_unidentified"
-        elif txn["id"] in own:
-            # Both legs: Blaze spending is already counted as jobs, so
-            # its debit must not also reduce injected net.
-            outcome = _exclude_own_leg(txn["id"])
-        else:
-            outcome = _apply(txn, source_id)
-        counts[outcome] = counts.get(outcome, 0) + 1
-    available = None
-    for account in mercury.get_accounts():
-        if account.get("id") == source_id:
-            available = mercury.dollars_to_cents(
-                account.get("availableBalance", 0))
+        truncated = page == pages - 1  # full last page: more may exist
+    if truncated:
+        logger.warning("Injector: INJECTOR_MAX_PAGES reached; raise it "
+                       "or shorten INJECTOR_LOOKBACK_DAYS")
+    available = _with_retries(
+        lambda: provider.available_balance_cents(source_id))
     summary = {"injector_enabled": True, "configured": True,
-               "environment": "production",
+               "environment": "production", "provider": provider.name,
                "source_account": mercury.mask(source_id),
                "window": {"start": start, "end": end},
-               "transactions_seen": len(transactions), "outcomes": counts,
+               "transactions_seen": seen, "pages_read": pages_read,
+               "truncated": truncated, "outcomes": counts,
+               "intents_settled": settled,
                "transfers_enabled": mercury.transfers_enabled(),
                **reconciliation(available)}
     mercury.audit("injector_run_once",
                   {"credited": counts.get("credited", 0),
                    "outflow_recorded": counts.get("outflow_recorded", 0),
                    "reversed": counts.get("reversed", 0),
+                   "intents_settled": settled,
                    "injected_net_cents": summary["injected_net_cents"],
                    "drift_cents": summary["drift_cents"]})
     return summary
+
+
+def run_forever(interval=300, *, max_cycles=None, sleep=time.sleep,
+                cycle=None) -> None:
+    """Interval loop that survives cycle errors, backing off (capped)
+    on consecutive failures and resetting on success. A dead poller
+    that looks alive is worse than a loud one, so errors are logged
+    and recorded as FAILED cycles by run_once itself."""
+    cycle = cycle or run_once
+    failures, done = 0, 0
+    while max_cycles is None or done < max_cycles:
+        try:
+            print(json.dumps(cycle(), default=str))
+            failures = 0
+            delay = interval
+        except Exception:
+            logger.exception("Injector cycle failed; loop continues")
+            failures += 1
+            delay = min(interval * 2 ** failures, 3600)
+        done += 1
+        if max_cycles is None or done < max_cycles:
+            sleep(delay)
 
 
 def main() -> None:
@@ -460,11 +775,10 @@ def main() -> None:
     parser.add_argument("--interval", type=int, default=300)
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
-    while True:
+    if args.once:
         print(json.dumps(run_once(), default=str))
-        if args.once:
-            return
-        time.sleep(max(args.interval, 30))
+        return
+    run_forever(max(args.interval, 30))
 
 
 if __name__ == "__main__":

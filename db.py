@@ -44,6 +44,72 @@ class IdempotencyConflict(Exception):
     pass
 
 
+class LedgerCreditRefused(Exception):
+    """A production ledger credit was attempted outside the Injector."""
+
+
+# --- ledger credit authority ---------------------------------------------
+# Audited ledger_entries writers (2026-12-11, every .py in this repo):
+#   db.claim_payout      PAYOUT_RESERVATION  negative, Plaid sandbox pool
+#   db.transition_job    PAYOUT_RELEASE      POSITIVE, Plaid sandbox only
+#   db.fund_pool         SANDBOX_FUNDING     POSITIVE, fake sandbox money
+#   mercury.create_job   MERCURY_*_QUEUED    negative (a job that fails is
+#                        released by STATUS in injector.available_for_job,
+#                        never by a compensating positive entry)
+#   injector._ledger     deposits/outflows/reversals/own-leg corrections
+# webhook_receiver / execute_live_run / test_pipeline /
+# test_production_cloud are disabled stubs; tasks, reconciliation,
+# server and mercury_worker write no entries themselves (reconciliation
+# and server only reach db.transition_job / db.fund_pool above, and all
+# Plaid/sandbox routes are refused in production anyway).
+#
+# So in production the Injector is the ONLY credit authority, enforced
+# here rather than trusted to routes: every writer goes through
+# insert_ledger_entry, and a positive production entry needs both an
+# Injector kind and via_injector=True, which only injector.py passes.
+# That stops accidents and stray call paths (including fund_pool spoofing
+# an Injector kind); it is not a security boundary against code already
+# running in this process, and is not claimed to be.
+_INJECTOR_SIGNS = {  # kind -> required sign of amount_cents (0 = either)
+    "MERCURY_INJECTION": 1,                     # sent real deposit
+    "MERCURY_EXTERNAL_OUTFLOW": -1,             # sent non-Blaze outflow
+    "MERCURY_INJECTION_REVERSAL": -1,           # deposit later reversed
+    "MERCURY_EXTERNAL_OUTFLOW_REVERSAL": 1,     # outflow money came back
+    "MERCURY_OWN_LEG_CORRECTION": 0,            # late-learned Blaze leg
+}
+PRODUCTION_CREDIT_KINDS = frozenset(
+    k for k, sign in _INJECTOR_SIGNS.items() if sign >= 0)
+
+
+def production_ledger() -> bool:
+    """Env only (db must not import mercury). Mercury production, or any
+    non-sandbox Plaid setting, makes this a real-money ledger."""
+    return ((os.getenv("MERCURY_ENV") or "sandbox").strip().lower() == "production"
+            or (os.getenv("PLAID_ENV") or "sandbox").strip().lower() != "sandbox")
+
+
+def insert_ledger_entry(cur, account_id, amount_cents, kind, reference,
+                        now=None, *, via_injector: bool = False) -> None:
+    """The single ledger_entries writer. See the authority note above."""
+    amount_cents = int(amount_cents)
+    if amount_cents == 0:
+        raise LedgerCreditRefused("Zero-cent ledger entries are refused.")
+    if via_injector:
+        sign = _INJECTOR_SIGNS.get(kind)
+        if sign is None or (sign and (amount_cents > 0) != (sign > 0)):
+            raise LedgerCreditRefused(
+                f"{kind} is not an Injector entry of this sign.")
+    elif amount_cents > 0 and production_ledger():
+        raise LedgerCreditRefused(
+            "Production ledger credits come only from the Injector "
+            f"(real settled deposits); {kind} is refused.")
+    cur.execute(
+        q("INSERT INTO ledger_entries (entry_id, account_id, amount_cents, "
+          "kind, reference, created_at) VALUES (?, ?, ?, ?, ?, ?)"),
+        (str(uuid.uuid4()), account_id, amount_cents, kind, reference,
+         now or _now()))
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -52,17 +118,20 @@ def database_url() -> str | None:
     return os.getenv("DATABASE_URL") or None
 
 
+def sqlite_path() -> str:
+    return os.getenv(
+        "BLAZE_DB_PATH",
+        os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                     "blaze_ledgers.db"))
+
+
 def get_conn():
     url = database_url()
     if url:
         import psycopg
 
         return psycopg.connect(url)
-    path = os.getenv(
-        "BLAZE_DB_PATH",
-        os.path.join(os.path.dirname(os.path.abspath(__file__)), "blaze_ledgers.db"),
-    )
-    conn = sqlite3.connect(path, timeout=30, isolation_level=None)
+    conn = sqlite3.connect(sqlite_path(), timeout=30, isolation_level=None)
     conn.execute("PRAGMA foreign_keys = ON")
     return conn
 
@@ -182,6 +251,10 @@ def claim_payout(key: str, amount_cents: int, request_hash: str) -> tuple[dict, 
     job with ``created=False`` and reserves nothing further. Same key with a
     different request raises :class:`IdempotencyConflict`.
     """
+    if production_ledger():
+        raise LedgerCreditRefused(
+            "The Plaid pool is sandbox only; production money is Mercury "
+            "plus the Injector.")
     init_db()
     conn = get_conn()
     try:
@@ -215,13 +288,8 @@ def claim_payout(key: str, amount_cents: int, request_hash: str) -> tuple[dict, 
             ),
             (key, request_hash, amount_cents, CURRENCY, RESERVED, now, now),
         )
-        cur.execute(
-            q(
-                "INSERT INTO ledger_entries (entry_id, account_id, amount_cents, kind, reference, created_at) "
-                "VALUES (?, ?, ?, 'PAYOUT_RESERVATION', ?, ?)"
-            ),
-            (str(uuid.uuid4()), POOL_ACCOUNT_ID, -amount_cents, f"reserve:{key}", now),
-        )
+        insert_ledger_entry(cur, POOL_ACCOUNT_ID, -amount_cents,
+                            "PAYOUT_RESERVATION", f"reserve:{key}", now)
         row = _fetch_job(cur, key)
         conn.commit()
         return _job_dict(row), True
@@ -249,7 +317,14 @@ def transition_job(
 
     The reservation is credited back in the same transaction and only when
     this call wins the state transition, so a replay cannot credit twice.
+    A release is a credit, so production refuses it before touching the
+    job: Plaid is sandbox-only and the Injector owns production credits.
+    (Mercury jobs need no release entry; see the authority note above.)
     """
+    if release_reservation and production_ledger():
+        raise LedgerCreditRefused(
+            "Production ledger credits come only from the Injector; "
+            "PAYOUT_RELEASE is sandbox only.")
     conn = get_conn()
     try:
         cur = conn.cursor()
@@ -278,13 +353,8 @@ def transition_job(
                 ),
                 (amount, _now(), POOL_ACCOUNT_ID),
             )
-            cur.execute(
-                q(
-                    "INSERT INTO ledger_entries (entry_id, account_id, amount_cents, kind, reference, created_at) "
-                    "VALUES (?, ?, ?, 'PAYOUT_RELEASE', ?, ?)"
-                ),
-                (str(uuid.uuid4()), POOL_ACCOUNT_ID, amount, f"release:{key}", _now()),
-            )
+            insert_ledger_entry(cur, POOL_ACCOUNT_ID, amount,
+                                "PAYOUT_RELEASE", f"release:{key}")
         conn.commit()
         return _job_dict(row) if row else None
     except Exception:
@@ -301,6 +371,10 @@ def fund_pool(amount_cents: int, reference: str, kind: str = "SANDBOX_FUNDING") 
     """Explicit, audited, idempotent-by-reference funding. Returns False on replay."""
     if amount_cents <= 0:
         raise ValueError("amount_cents must be positive")
+    if production_ledger():
+        raise LedgerCreditRefused(
+            "fund_pool is fake sandbox money; production ledger credits "
+            "come only from the Injector.")
     init_db()
     conn = get_conn()
     try:
@@ -317,13 +391,7 @@ def fund_pool(amount_cents: int, reference: str, kind: str = "SANDBOX_FUNDING") 
             if existing[0] != amount_cents or existing[1] != kind:
                 raise IdempotencyConflict(reference)
             return False
-        cur.execute(
-            q(
-                "INSERT INTO ledger_entries (entry_id, account_id, amount_cents, kind, reference, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?)"
-            ),
-            (str(uuid.uuid4()), POOL_ACCOUNT_ID, amount_cents, kind, reference, _now()),
-        )
+        insert_ledger_entry(cur, POOL_ACCOUNT_ID, amount_cents, kind, reference)
         cur.execute(
             q(
                 "UPDATE ledger_accounts SET balance_cents = balance_cents + ?, updated_at = ? "

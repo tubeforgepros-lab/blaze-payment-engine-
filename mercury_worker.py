@@ -99,6 +99,12 @@ def run_once() -> dict:
                     "synced": [], "processed": None, "injector": None,
                     "detail": f"Injector read failed ({str(exc)[:200]}); "
                               "no transfer claimed."}
+    if injected and injected.get("skipped"):
+        # Another cycle holds the lock; the ledger may be mid-update.
+        return {"transfers_enabled": mercury.transfers_enabled(),
+                "synced": [], "processed": None, "injector": injected,
+                "detail": "Injector cycle already in progress; "
+                          "no transfer claimed."}
     synced = [sync_job(j["idempotency_key"])["idempotency_key"]
               for j in mercury.list_jobs((mercury.SUBMITTED, mercury.UNKNOWN))]
     if not mercury.transfers_enabled():

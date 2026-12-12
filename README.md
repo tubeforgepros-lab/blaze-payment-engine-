@@ -396,3 +396,83 @@ worker run-once cycle and the injector endpoint are the free triggers.
 Note: the first real deposit still has to come from outside Blaze
 (ACH push, wire, instant payment, check or customer revenue) -- the
 Injector detects and credits it, it cannot pull it from another bank.
+
+## Authoritative Injector at scale, deposit orders, and the pool
+
+Scaling does not create dollars. "Authoritative depositor" means two
+exact things: the Injector is the **only** code allowed to credit the
+production ledger, and it owns deposit orders. Every ledger writer in
+the repo was audited (the list is in `db.py`): Plaid reservation/release
+and sandbox funding are sandbox-only and now refused at runtime in
+production, Mercury queueing writes a negative entry only (a failed job
+is released by status/hold, never by a positive entry), the webhook and
+legacy scripts are disabled stubs. All writers go through
+`db.insert_ledger_entry`, which refuses any positive production entry
+that is not an Injector kind (sent deposit, outflow reversal, own-leg
+correction) from `injector.py` — including sandbox funding spoofing an
+Injector kind. That stops accidents and stray call paths; it is not a
+security boundary against code already running in the process.
+
+**Deposit intents** (`deposit_intents.py`, migration 6) are orders:
+"expect $X into the confirmed Mercury account." Creating one credits
+nothing and is never spendable. Idempotent by key (different request =
+conflict), order caps `INJECTOR_MAX_INTENT_CENTS` (default $100) and
+`INJECTOR_DAILY_INTENT_MAX_CENTS` (default $500/UTC day), expiry
+`INJECTOR_INTENT_TTL_DAYS` (default 7), lifecycle
+CREATED → AWAITING_SETTLEMENT → SETTLED/EXPIRED/CANCELLED, and
+SETTLED → FAILED if the settling deposit reverses. Matching is exact
+amount, oldest open order first, only when a deposit is first credited,
+in the same transaction as the credit; one deposit can never settle two
+orders. Its limits, plainly: Mercury fields Blaze can rely on carry no
+operator reference we control, so same-amount orders settle in creation
+order whatever the payer intended, and a different-amount, earlier, or
+post-expiry deposit credits the ledger unmatched — real money is real
+money, order or no order.
+
+**Providers** (`deposit_providers.py`): `MercuryDetectionProvider` is
+the real, read-only settlement source. `ExternalPullProvider` is a
+disabled stub with no network code that never fakes success — even
+enabled with credentials present it refuses as not implemented. A real
+pull needs a contracted ACH-debit provider, the account holder's
+authorization to debit their account, credentials, and compliance
+review. The Mercury API itself has no external pull, so first dollars
+still arrive by ACH push, wire, instant payment, check, or revenue.
+
+**Scale**: one cycle at a time across processes (Postgres nonblocking
+advisory lock; SQLite flock for local dev — a second cycle skips, and
+the transfer worker claims nothing on a skipped cycle), pages streamed
+and processed one at a time (`INJECTOR_PAGE_SIZE` default 1000, Mercury's
+documented max; `INJECTOR_MAX_PAGES` default 20, truncation flagged),
+bounded exponential-backoff-with-jitter retries for transient read
+failures only (network/409/429/5xx; auth/config errors surface at once;
+transfers are never retried), an interval loop that survives cycle
+errors with capped backoff, and per-cycle metrics in `injector_cycles`
+(migration 7: timing, counts, drift, error class — no secrets or IDs).
+
+**Pool/vault**: Blaze was built to hold money, and the accounting now
+says so explicitly. Held dollars sit in Gelgem's confirmed Mercury
+account — Blaze is not a bank and holds no dollars itself; it is the
+authoritative ledger/vault view of them. There is **no holding limit**:
+every money column is `BIGINT` cents (signed 64-bit in Postgres and
+SQLite; verified, no migration needed), cent conversion is Decimal, and
+a $50,000,000.01 mock deposit is held exactly in tests while transfer
+caps stay $1. The $1 defaults are configurable per-transfer/daily
+**transfer** caps, separate from deposit-order caps and from holding.
+Durable per-job holds (`mercury_holds`, migration 8, legacy jobs
+backfilled) move ACTIVE (QUEUED/SUBMITTING) → SPENT
+(SUBMITTED/SETTLED/UNKNOWN) or RELEASED (FAILED/REVERSED) in the same
+transaction as the job. `pool_balance()`: held = credited deposits +
+external outflows − spent; available = held − reserved (may go negative
+if jobs were queued ahead of deposits; shown, not clamped); pending
+deposits/outflows are visible and never spendable. Capacity to account
+for a large balance is not money present, and holding **other people's**
+money would need a provider and compliance this code does not claim.
+
+Endpoints (operator key, production only, masked, no provider call
+except run-once): `POST/GET /v1/mercury/injector/deposit-intents`,
+`GET .../deposit-intents/{key}`, `POST .../deposit-intents/{key}/cancel`,
+`GET /v1/mercury/injector/pool`, `GET /v1/mercury/injector/health`.
+Background: `python injector.py --once` (cron) or `--interval 300`
+(worker); both paid Render options are commented in
+`render.production.yaml`, neither created. `MERCURY_TRANSFERS_ENABLED`
+still defaults false, and nothing here moves money.
