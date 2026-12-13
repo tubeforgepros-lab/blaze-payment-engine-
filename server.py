@@ -30,6 +30,7 @@ from pydantic import BaseModel, Field
 import db
 import deposit_intents
 import deposit_providers
+import dual_ledger
 import fiat_proof
 import injector
 import injector_automation
@@ -1387,18 +1388,20 @@ async def mercury_ryan_structure():
 
 
 @app.get("/v1/mercury/journal", dependencies=[Depends(require_operator)])
-async def mercury_journal(limit: int = 500):
-    """Balanced double-entry journal from existing ledger entries."""
+async def mercury_journal(limit: int = 500, offset: int = 0):
+    """One page of the persisted double-entry journal; SQL totals."""
     _mercury_guard()
-    return _structure_errors(lambda: ryan_structure.journal(limit))
+    return _structure_errors(
+        lambda: ryan_structure.journal(limit, offset))
 
 
 @app.get("/v1/mercury/journal.csv",
          dependencies=[Depends(require_operator)])
-async def mercury_journal_csv(limit: int = 500):
+async def mercury_journal_csv(limit: int = 500, offset: int = 0):
     _mercury_guard()
     return PlainTextResponse(
-        _structure_errors(lambda: ryan_structure.journal_csv(limit)),
+        _structure_errors(
+            lambda: ryan_structure.journal_csv(limit, offset)),
         media_type="text/csv")
 
 
@@ -1514,3 +1517,25 @@ def integration_loop_run_once():
     """Plaid eyes -> notices -> Injector -> journal -> receipts."""
     _mercury_guard()
     return _structure_errors(integration_loop.run_once)
+
+
+# --- Gelgem's dual-layer ledger: native balance + track tracking ------
+# Read-only local views (plus the idempotent journal backfill). Zero
+# provider calls, no gate/rule/rail change, no money moved.
+
+@app.get("/v1/mercury/dual-ledger",
+         dependencies=[Depends(require_operator)])
+async def mercury_dual_ledger():
+    """Layer 1 balance + journal, layer 2 tracking, orchestration."""
+    _mercury_guard()
+    return _structure_errors(dual_ledger.status)
+
+
+@app.get("/v1/mercury/dual-ledger/tracking",
+         dependencies=[Depends(require_operator)])
+async def mercury_dual_ledger_tracking(limit: int = 100,
+                                       offset: int = 0):
+    """Layer 2: one bounded, masked page across all tracking tables."""
+    _mercury_guard()
+    return _structure_errors(
+        lambda: dual_ledger.tracking(limit, offset))

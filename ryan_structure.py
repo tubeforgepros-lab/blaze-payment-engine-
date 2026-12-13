@@ -14,13 +14,15 @@ provider call it can reach is the already-gated Mercury invoice read
 in mercury_services.get_invoice, used to verify an invoice exists
 before linking it to a deposit intent; invoices are off by default.
 
-Journal truth: entries are generated from ledger_entries for the
-Mercury production ledger, so a deposit appears only after the
-Injector credited a settled Mercury transaction, a reversal appears
-as its compensating entry, and a queued/approved hold appears as a
-reservation (not as cash that left). Every journal entry balances by
-construction and the totals are checked, not assumed. References are
-the Injector's stored references; accounts in receipts are masked.
+Journal truth: lines are persisted in journal_lines by the single
+ledger writer, in the same transaction as each ledger entry
+(journal_chart.py; pre-existing entries are backfilled from
+ledger_entries only). A deposit appears only after the Injector
+credited a settled Mercury transaction, a reversal as its
+compensating entry, and a queued/approved hold as a reservation (not
+as cash that left). Totals are SQL aggregates over the persisted
+lines, checked, not assumed; an unknown kind is reported with no
+guessed lines. References are masked; accounts are opaque refs.
 """
 
 from __future__ import annotations
@@ -32,34 +34,14 @@ import re
 from datetime import datetime, timezone
 
 import db
+import journal_chart
 import mercury
 import mercury_services
 import plaid_readonly
 import movements
 
-CHART_OF_ACCOUNTS = {
-    "1010": "Mercury cash available (Injector pool)",
-    "1020": "Reserved for queued/approved Blaze movements",
-    "1030": "Internal transfer clearing",
-    "1090": "Own-leg correction clearing",
-    "4000": "Settled Mercury deposits clearing",
-    "5000": "External Mercury outflows",
-}
-
-# kind -> (account debited when the ledger amount is positive,
-#          account credited). Negative entries swap the sides, which
-# is exactly how reversals and reservations read in double entry.
-_KIND_ACCOUNTS = {
-    "MERCURY_INJECTION": ("1010", "4000"),
-    "MERCURY_INJECTION_REVERSAL": ("1010", "4000"),
-    "MERCURY_EXTERNAL_OUTFLOW": ("1010", "5000"),
-    "MERCURY_EXTERNAL_OUTFLOW_REVERSAL": ("1010", "5000"),
-    "MERCURY_INTERNAL_CREDIT": ("1010", "1030"),
-    "MERCURY_INTERNAL_CREDIT_REVERSAL": ("1010", "1030"),
-    "MERCURY_OWN_LEG_CORRECTION": ("1010", "1090"),
-    "MERCURY_PRODUCTION_QUEUED": ("1010", "1020"),
-    "MERCURY_MOVEMENT_APPROVED": ("1010", "1020"),
-}
+CHART_OF_ACCOUNTS = journal_chart.CHART_OF_ACCOUNTS
+_KIND_ACCOUNTS = journal_chart.KIND_ACCOUNTS
 
 
 class StructureError(Exception):
@@ -101,86 +83,142 @@ def pending_notice_count() -> int:
         conn.close()
 
 
-def journal(limit: int = 500) -> dict:
-    """Balanced double-entry journal from existing ledger entries."""
+def journal_totals() -> dict:
+    """All-entry SQL totals over persisted lines; loads no rows.
+
+    Backfills first (idempotent, existing entries only), so the loop
+    never truncates at any entry count and a retained old deploy's
+    entries are journaled. Balanced means: no entry missing lines, no
+    unknown kind, every entry's debit equals its credit, and the
+    totals match. That is bookkeeping shape, NOT bank proof.
+    """
     _require_production()
     mercury.init_mercury_db()
+    backfill = db.backfill_journal_lines()
+    conn = db.get_conn()
+    try:
+        cur = conn.cursor()
+        cur.execute(db.q(
+            "SELECT COUNT(*), COALESCE(SUM(ABS(amount_cents)), 0) "
+            "FROM ledger_entries WHERE account_id = ?"),
+            ("mercury_production",))
+        total, ledger_cents = (int(x) for x in cur.fetchone())
+        cur.execute(db.q(
+            "SELECT COUNT(DISTINCT ledger_entry_id), COUNT(*), "
+            "COALESCE(SUM(debit_cents), 0), "
+            "COALESCE(SUM(credit_cents), 0) FROM journal_lines "
+            "WHERE ledger_account_id = ?"), ("mercury_production",))
+        journaled, lines, debits, credits = (int(x) for x in cur.fetchone())
+        cur.execute(db.q(
+            "SELECT COUNT(*) FROM (SELECT ledger_entry_id FROM "
+            "journal_lines WHERE ledger_account_id = ? "
+            "GROUP BY ledger_entry_id HAVING COUNT(*) <> 2 OR "
+            "SUM(debit_cents) <> SUM(credit_cents)) t"),
+            ("mercury_production",))
+        unbalanced = int(cur.fetchone()[0])
+        cur.execute(db.q(
+            "SELECT kind, COUNT(*) FROM ledger_entries WHERE "
+            "account_id = ? GROUP BY kind"), ("mercury_production",))
+        unknown = {k: int(n) for k, n in cur.fetchall()
+                   if k not in _KIND_ACCOUNTS}
+    finally:
+        conn.close()
+    missing = total - journaled
+    return {"entries_total": total, "entries_journaled": journaled,
+            "entries_missing_lines": missing, "lines_total": lines,
+            "total_debit_cents": debits, "total_credit_cents": credits,
+            "ledger_abs_cents": ledger_cents,
+            "unbalanced_entries": unbalanced,
+            "unknown_kinds": unknown,
+            "unknown_kind_entries": sum(unknown.values()),
+            "balanced": bool(not missing and not unknown
+                             and not unbalanced and debits == credits
+                             and debits == ledger_cents),
+            "balanced_by_construction": True, "matches_bank": None,
+            "truncated": False, "totals_source": "SQL aggregates over "
+            "persisted journal_lines", "backfill": backfill}
+
+
+def journal(limit: int = 500, offset: int = 0) -> dict:
+    """One bounded page of the persisted double-entry journal."""
+    totals = journal_totals()
     limit = max(1, min(int(limit), 2000))
+    offset = max(0, int(offset))
     conn = db.get_conn()
     try:
         cur = conn.cursor()
         cur.execute(db.q(
             "SELECT entry_id, amount_cents, kind, reference, created_at "
             "FROM ledger_entries WHERE account_id = ? "
-            "ORDER BY created_at, reference LIMIT ?"),
-            ("mercury_production", limit))
+            "ORDER BY created_at, reference LIMIT ? OFFSET ?"),
+            ("mercury_production", limit, offset))
         rows = cur.fetchall()
-        # Aggregates over ALL entries, not just the returned slice.
-        cur.execute(db.q(
-            "SELECT COUNT(*), COALESCE(SUM(ABS(amount_cents)), 0) "
-            "FROM ledger_entries WHERE account_id = ?"),
-            ("mercury_production",))
-        total, all_cents = (int(x) for x in cur.fetchone())
-        cur.execute(db.q(
-            "SELECT DISTINCT kind FROM ledger_entries "
-            "WHERE account_id = ?"), ("mercury_production",))
-        for (kind,) in cur.fetchall():
-            if kind not in _KIND_ACCOUNTS:
-                raise StructureError(
-                    f"Ledger kind {kind!r} has no journal mapping; "
-                    "refusing to guess its bookkeeping meaning.")
+        by_entry = {}
+        if rows:
+            ph = ",".join("?" for _ in rows)
+            cur.execute(db.q(
+                "SELECT ledger_entry_id, account_code, "
+                "mercury_account_ref, debit_cents, credit_cents FROM "
+                f"journal_lines WHERE ledger_entry_id IN ({ph}) "
+                "ORDER BY ledger_entry_id, line_no"),
+                tuple(r[0] for r in rows))
+            for entry_id, code, ref, debit, credit in cur.fetchall():
+                by_entry.setdefault(entry_id, []).append({
+                    "account_code": code,
+                    "account": CHART_OF_ACCOUNTS.get(code, code),
+                    "sub_account": (f"{code}:{ref}" if ref and code in
+                                    journal_chart.SUB_ACCOUNT_CODES
+                                    else None),
+                    "mercury_account_ref": ref,
+                    "debit_cents": int(debit),
+                    "credit_cents": int(credit)})
     finally:
         conn.close()
     entries, debits, credits = [], 0, 0
     for entry_id, amount, kind, reference, created_at in rows:
-        amount = int(amount)
-        pair = _KIND_ACCOUNTS.get(kind)
-        if pair is None:
-            raise StructureError(
-                f"Ledger kind {kind!r} has no journal mapping; refusing "
-                "to guess its bookkeeping meaning.")
-        debit, credit = pair if amount > 0 else (pair[1], pair[0])
-        cents = abs(amount)
-        lines = [
-            {"account_code": debit,
-             "account": CHART_OF_ACCOUNTS[debit],
-             "debit_cents": cents, "credit_cents": 0},
-            {"account_code": credit,
-             "account": CHART_OF_ACCOUNTS[credit],
-             "debit_cents": 0, "credit_cents": cents}]
-        debits += cents
-        credits += cents
+        lines = by_entry.get(entry_id, [])
+        d = sum(x["debit_cents"] for x in lines)
+        c = sum(x["credit_cents"] for x in lines)
+        debits += d; credits += c
         entries.append({
             "journal_entry_id": entry_id, "date": created_at,
             "event": kind, "reference": _mask_reference(reference),
-            "ledger_amount_cents": amount, "currency": db.CURRENCY,
-            "lines": lines, "balanced": True})
+            "ledger_amount_cents": int(amount), "currency": db.CURRENCY,
+            "lines": lines,
+            "balanced": bool(len(lines) == 2 and d == c == abs(int(amount))),
+            "unknown_kind": kind not in _KIND_ACCOUNTS})
+    total = totals["entries_total"]
     return {
         "journal": "blaze_double_entry", "environment": "production",
         "currency": db.CURRENCY, "read_only": True, "money_moved": False,
-        "source": "ledger_entries written by the Injector and the "
-                  "existing hold writers; no manual cash entry exists",
+        "source": "persisted journal_lines, written in the same "
+                  "transaction as each ledger entry by the single "
+                  "ledger writer (Injector and hold writers); "
+                  "pre-existing entries backfilled from ledger_entries "
+                  "only; no manual cash entry exists",
         "chart_of_accounts": CHART_OF_ACCOUNTS,
         "entries": entries, "entries_returned": len(entries),
-        "entries_total": total, "truncated": total > len(entries),
-        # All-entry totals. Debit equals credit by construction (each
-        # ledger entry makes one equal pair); that proves bookkeeping
-        # shape, NOT that the journal matches the bank -- only the
-        # Injector drift check against Mercury can say that.
-        "total_debit_cents": all_cents, "total_credit_cents": all_cents,
+        "entries_total": total, "limit": limit, "offset": offset,
+        "next_offset": (offset + len(entries)
+                        if offset + len(entries) < total else None),
+        "truncated": offset + len(entries) < total,
+        "total_debit_cents": totals["total_debit_cents"],
+        "total_credit_cents": totals["total_credit_cents"],
         "slice_debit_cents": debits, "slice_credit_cents": credits,
-        "balanced": debits == credits,
+        "balanced": totals["balanced"],
         "balanced_by_construction": True,
+        "entries_missing_lines": totals["entries_missing_lines"],
+        "unknown_kinds": totals["unknown_kinds"],
         "matches_bank": None}
 
 
-def journal_csv(limit: int = 500) -> str:
+def journal_csv(limit: int = 500, offset: int = 0) -> str:
     out = io.StringIO()
     writer = csv.writer(out)
     writer.writerow(["date", "journal_entry_id", "event", "reference",
                      "account_code", "account", "debit_cents",
                      "credit_cents", "currency"])
-    for e in journal(limit)["entries"]:
+    for e in journal(limit, offset)["entries"]:
         for line in e["lines"]:
             writer.writerow([e["date"], e["journal_entry_id"], e["event"],
                              e["reference"], line["account_code"],

@@ -751,6 +751,26 @@ def init_mercury_db() -> None:
                    invoice_id TEXT PRIMARY KEY,
                    check_id TEXT NOT NULL UNIQUE,
                    created_at TEXT NOT NULL)"""],
+            # Dual-layer ledger (journal_chart.py / dual_ledger.py):
+            # persisted double-entry lines, written by the single
+            # ledger writer in the same transaction as each entry.
+            # db.init_db creates the same table IF NOT EXISTS (sandbox
+            # writers never init Mercury); this records the version.
+            # Backfill derives lines only from existing entries.
+            15: ["""CREATE TABLE IF NOT EXISTS journal_lines (
+                   line_id TEXT PRIMARY KEY,
+                   ledger_entry_id TEXT NOT NULL,
+                   ledger_account_id TEXT NOT NULL,
+                   line_no INTEGER NOT NULL,
+                   account_code TEXT NOT NULL,
+                   mercury_account_ref TEXT,
+                   debit_cents BIGINT NOT NULL CHECK (debit_cents >= 0),
+                   credit_cents BIGINT NOT NULL CHECK (credit_cents >= 0),
+                   created_at TEXT NOT NULL,
+                   CHECK ((debit_cents > 0) <> (credit_cents > 0)),
+                   UNIQUE (ledger_entry_id, line_no))""",
+                 """CREATE INDEX IF NOT EXISTS journal_lines_account
+                    ON journal_lines (ledger_account_id, account_code)"""],
         }
         for version in sorted(migrations):
             if version not in applied:
@@ -1369,7 +1389,8 @@ def create_job(key: str, amount_cents: int, *,
         # never credit production (db.insert_ledger_entry authority).
         db.insert_ledger_entry(
             cur, f"mercury_{mercury_env()}", -amount_cents,
-             f"MERCURY_{mercury_env().upper()}_QUEUED", f"mercury:{key}", now)
+             f"MERCURY_{mercury_env().upper()}_QUEUED", f"mercury:{key}", now,
+             mercury_account_id=source_id)
         cur.execute(db.q(
             "INSERT INTO mercury_holds (idempotency_key, environment, "
             "amount_cents, status, job_status, created_at, updated_at, "

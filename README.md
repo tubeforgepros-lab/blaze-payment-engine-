@@ -1254,3 +1254,59 @@ its invoice already exists. Claim the check atomically first. Invoice
 deposit-intent linking itself is serialized (Postgres advisory lock /
 SQLite immediate transaction). Invoices stay off until then and until
 Gelgem approves a specific real invoice.
+
+### Gelgem's dual-layer ledger, clean (migration 15)
+
+Gelgem's original dual design, kept and named, without the old floats
+or seeded balance:
+
+- **Layer 1 — native / balance:** `ledger_accounts` +
+  `ledger_entries` (integer cents, the Injector the sole production
+  credit) plus persisted double-entry `journal_lines`. The single
+  ledger writer (`db.insert_ledger_entry`, chart in
+  `journal_chart.py`) writes the entry and its one debit / one credit
+  line in the caller's same transaction, for every writer in the repo
+  (Injector, Mercury queue, movement approval, and the sandbox
+  writers in their own 9xxx dummy codes). An unknown kind is refused
+  before anything is written — every kind this repo writes is mapped,
+  so the only casualty is a custom `fund_pool` kind, which no caller
+  uses. Pre-existing entries are backfilled idempotently from
+  `ledger_entries` only ($0 stays $0, no balance changes, unknown
+  kinds skipped and reported with no guessed lines), including on
+  journal reads so a retained old deploy's entries are picked up.
+  Cash (1010) and reservation (1020) lines carry a per-Mercury-account
+  sub-account (`1010:<opaque ref>`) when the writer knows the account;
+  `ledger_entries` itself has no Mercury account column, so backfill
+  takes the ref from the linked tracking row and leaves it null when
+  there is no link, never a guess. Full account IDs are not stored in
+  the journal.
+- **Layer 2 — track / tracking:** `payout_jobs` (sandbox Plaid),
+  `mercury_transfer_jobs` (no environment column), `movement_orders`,
+  `mercury_injections`, `mercury_external_outflows` and
+  `injector_internal_credits` (production), read as one bounded,
+  masked view. Status records, never money.
+- **Orchestration:** the integration loop and the existing worker,
+  under the existing gates, caps and approvals. Not a third money
+  store; the loop moves no money and evaluates no rule.
+
+Endpoints (operator key, production only, zero provider calls):
+`GET /v1/mercury/dual-ledger` (both layers plainly, drift null because
+drift needs a Mercury read) and
+`GET /v1/mercury/dual-ledger/tracking?limit=&offset=`. The journal
+endpoints now read the persisted lines with `limit`/`offset`
+pagination; totals are SQL aggregates over all lines, and the loop
+uses those totals, so no entry count truncates a cycle. A cycle is
+clean only as before (Mercury actually polled, balances back, drift
+zero, nothing truncated or unresolved) and now also only when the
+journal is balanced with no missing lines or unknown kinds. Balanced
+is bookkeeping shape, not bank proof; the drift check is that.
+
+Limits, plainly: the journal records entries that already exist and
+creates no deposit, settlement or dollar; holds released by status
+still have no compensating ledger entry (existing design), so 1020 is
+reservations written, not a live reserved balance — `pool_balance`
+stays the balance truth. Migration 15 only adds `journal_lines` and
+an index (`db.init_db` creates the same table so sandbox writers
+journal too); rollback is the previous commit with the table left in
+place unused. No new environment variable, gate, rule, rail or cap
+change. Tested on SQLite with mocks; Postgres was not run.

@@ -575,7 +575,8 @@ def approve_order(key, *, confirm=False):
             raise MovementError("Order changed under approval; retry read.")
         db.insert_ledger_entry(
             cur, f"mercury_{mercury.mercury_env()}", -total,
-            "MERCURY_MOVEMENT_APPROVED", f"movement:{key}", now)
+            "MERCURY_MOVEMENT_APPROVED", f"movement:{key}", now,
+            mercury_account_id=order.get("source_account_id"))
         cur.execute(db.q(
             "INSERT INTO mercury_holds (idempotency_key, environment, "
             "amount_cents, status, job_status, created_at, updated_at, "

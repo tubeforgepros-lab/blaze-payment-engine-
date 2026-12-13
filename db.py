@@ -8,14 +8,25 @@ These tables intentionally do not reuse the old float-based
 ``native_ledger`` / ``track_ledger`` tables. An existing deployment must be
 migrated explicitly; nothing here guesses at the meaning of old balances.
 A fresh database starts with a zero balance.
+
+Gelgem's dual design, clean: Layer 1 (native / balance) is
+``ledger_accounts`` + ``ledger_entries`` + persisted double-entry
+``journal_lines`` (same transaction, journal_chart.py); Layer 2
+(track / tracking) is the payout/Mercury job, movement and injection
+records (dual_ledger.py); orchestration is the integration loop and
+the existing worker. The journal records entries that already exist;
+it credits nothing and is never a source of money.
 """
 
 from __future__ import annotations
 
+import hashlib
 import os
 import sqlite3
 import uuid
 from datetime import datetime, timezone
+
+import journal_chart
 
 POOL_ACCOUNT_ID = "pool_01"
 CURRENCY = "USD"
@@ -97,9 +108,48 @@ def production_ledger() -> bool:
             or (os.getenv("PLAID_ENV") or "sandbox").strip().lower() != "sandbox")
 
 
+def _mercury_account_ref(account_id) -> str | None:
+    """Same opaque ref as mercury.account_ref (db must not import
+    mercury); the full Mercury account ID is never stored here."""
+    if not account_id:
+        return None
+    return hashlib.sha256(
+        f"blaze-mercury:{account_id}".encode()).hexdigest()[:16]
+
+
+def _insert_journal_lines(cur, entry_id, account_id, amount_cents, kind,
+                          created_at, mercury_account_ref=None) -> int:
+    lines = journal_chart.lines_for(kind, amount_cents)
+    if lines is None:
+        raise LedgerCreditRefused(
+            f"Ledger kind {kind!r} has no journal mapping; refusing "
+            "to guess its bookkeeping meaning.")
+    inserted = 0
+    for line_no, code, debit, credit in lines:
+        cur.execute(
+            q("INSERT INTO journal_lines (line_id, ledger_entry_id, "
+              "ledger_account_id, line_no, account_code, "
+              "mercury_account_ref, debit_cents, credit_cents, "
+              "created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
+              "ON CONFLICT (ledger_entry_id, line_no) DO NOTHING"),
+            (str(uuid.uuid4()), entry_id, account_id, line_no, code,
+             mercury_account_ref, debit, credit, created_at))
+        inserted += max(cur.rowcount, 0)
+    return inserted
+
+
 def insert_ledger_entry(cur, account_id, amount_cents, kind, reference,
-                        now=None, *, via_injector: bool = False) -> None:
-    """The single ledger_entries writer. See the authority note above."""
+                        now=None, *, via_injector: bool = False,
+                        mercury_account_id=None) -> None:
+    """The single ledger_entries writer. See the authority note above.
+
+    Layer 1, written together: the entry and its balanced journal
+    lines commit or roll back in the caller's one transaction. An
+    unknown kind is refused before anything is written (every kind
+    this repo writes is mapped in journal_chart.py, so no legitimate
+    write breaks; a custom fund_pool kind is no longer accepted).
+    ``mercury_account_id`` is stored only as its opaque ref.
+    """
     amount_cents = int(amount_cents)
     if amount_cents == 0:
         raise LedgerCreditRefused("Zero-cent ledger entries are refused.")
@@ -112,11 +162,110 @@ def insert_ledger_entry(cur, account_id, amount_cents, kind, reference,
         raise LedgerCreditRefused(
             "Production ledger credits come only from the Injector "
             f"(real settled deposits); {kind} is refused.")
+    if kind not in journal_chart.KIND_ACCOUNTS:
+        raise LedgerCreditRefused(
+            f"Ledger kind {kind!r} has no journal mapping; refusing "
+            "to guess its bookkeeping meaning.")
+    entry_id, created_at = str(uuid.uuid4()), now or _now()
     cur.execute(
         q("INSERT INTO ledger_entries (entry_id, account_id, amount_cents, "
           "kind, reference, created_at) VALUES (?, ?, ?, ?, ?, ?)"),
-        (str(uuid.uuid4()), account_id, amount_cents, kind, reference,
-         now or _now()))
+        (entry_id, account_id, amount_cents, kind, reference, created_at))
+    _insert_journal_lines(cur, entry_id, account_id, amount_cents, kind,
+                          created_at,
+                          _mercury_account_ref(mercury_account_id))
+
+
+# Reference prefix -> (table, id column, Mercury account column), for
+# backfilling the per-account ref of entries written before journal
+# lines existed. ledger_entries itself has no Mercury account column;
+# these tracking rows are the honest linkage, and an unmatched entry
+# keeps a null ref rather than a guess.
+_BACKFILL_REFS = {
+    "injection": ("mercury_injections", "transaction_id", "source_account_id"),
+    "injection-reversal": ("mercury_injections", "transaction_id", "source_account_id"),
+    "external-outflow": ("mercury_external_outflows", "transaction_id", "source_account_id"),
+    "external-outflow-reversal": ("mercury_external_outflows", "transaction_id", "source_account_id"),
+    "mercury": ("mercury_transfer_jobs", "idempotency_key", "source_account_id"),
+    "movement": ("movement_orders", "idempotency_key", "source_account_id"),
+    "internal-credit": ("injector_internal_credits", "idempotency_key", "destination_account_id"),
+    "internal-credit-reversal": ("injector_internal_credits", "idempotency_key", "destination_account_id"),
+}
+
+
+def _existing_tables(cur) -> set:
+    if database_url():
+        cur.execute("SELECT tablename FROM pg_tables "
+                    "WHERE schemaname = current_schema()")
+    else:
+        cur.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+    return {r[0] for r in cur.fetchall()}
+
+
+def backfill_journal_lines() -> dict:
+    """Journal lines for existing entries that lack them, idempotent.
+
+    Derived only from existing ledger_entries: $0 stays $0 (no entry,
+    no line), no balance changes, unknown kinds are skipped and
+    reported, and a second run inserts nothing. Safe to call on every
+    journal read, so entries a retained old deploy wrote without
+    lines are picked up too.
+    """
+    init_db()
+    conn = get_conn()
+    try:
+        cur = conn.cursor()
+        _begin(conn)
+        if database_url():
+            cur.execute("SELECT pg_advisory_xact_lock(727280)")
+        tables = _existing_tables(cur)
+        cur.execute(
+            "SELECT entry_id, account_id, amount_cents, kind, reference, "
+            "created_at FROM ledger_entries e WHERE (SELECT COUNT(*) "
+            "FROM journal_lines j WHERE j.ledger_entry_id = e.entry_id) < 2 "
+            "ORDER BY created_at, reference")
+        rows = cur.fetchall()
+        backfilled = lines_inserted = 0
+        unknown = {}
+        for entry_id, account_id, amount, kind, reference, created in rows:
+            if kind not in journal_chart.KIND_ACCOUNTS or not int(amount):
+                unknown[kind] = unknown.get(kind, 0) + 1
+                continue
+            prefix, sep, rest = str(reference or "").partition(":")
+            lookups = []
+            if prefix == "own-leg-correction":
+                lookups = [_BACKFILL_REFS["injection"],
+                           _BACKFILL_REFS["external-outflow"]]
+            elif sep and prefix in _BACKFILL_REFS:
+                lookups = [_BACKFILL_REFS[prefix]]
+            ref = None
+            for table, id_col, acct_col in lookups:
+                if table not in tables:
+                    continue
+                cur.execute(q(f"SELECT {acct_col} FROM {table} "
+                              f"WHERE {id_col} = ?"), (rest,))
+                found = cur.fetchone()
+                if found and found[0]:
+                    ref = _mercury_account_ref(found[0])
+                    break
+            inserted = _insert_journal_lines(
+                cur, entry_id, account_id, int(amount), kind, created, ref)
+            if inserted:
+                backfilled += 1
+                lines_inserted += inserted
+        conn.commit()
+        return {"entries_backfilled": backfilled,
+                "lines_inserted": lines_inserted,
+                "unknown_kind_entries": sum(unknown.values()),
+                "unknown_kinds": unknown}
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        conn.close()
 
 
 def _now() -> str:
@@ -199,6 +348,27 @@ def init_db() -> None:
                    reference TEXT NOT NULL UNIQUE,
                    created_at TEXT NOT NULL)"""
         )
+        # Migration 15 (mercury.py records it; created here too so the
+        # sandbox writers, which never init Mercury, journal in the
+        # same transaction). One debit and one credit line per entry,
+        # enforced by CHECK + UNIQUE; opaque account ref only.
+        cur.execute(
+            """CREATE TABLE IF NOT EXISTS journal_lines (
+                   line_id TEXT PRIMARY KEY,
+                   ledger_entry_id TEXT NOT NULL,
+                   ledger_account_id TEXT NOT NULL,
+                   line_no INTEGER NOT NULL,
+                   account_code TEXT NOT NULL,
+                   mercury_account_ref TEXT,
+                   debit_cents BIGINT NOT NULL CHECK (debit_cents >= 0),
+                   credit_cents BIGINT NOT NULL CHECK (credit_cents >= 0),
+                   created_at TEXT NOT NULL,
+                   CHECK ((debit_cents > 0) <> (credit_cents > 0)),
+                   UNIQUE (ledger_entry_id, line_no))"""
+        )
+        cur.execute(
+            """CREATE INDEX IF NOT EXISTS journal_lines_account
+               ON journal_lines (ledger_account_id, account_code)""")
         cur.execute(
             """CREATE TABLE IF NOT EXISTS sandbox_destination (
                    destination_id TEXT PRIMARY KEY,
@@ -334,6 +504,7 @@ def transition_job(
         raise LedgerCreditRefused(
             "Production ledger credits come only from the Injector; "
             "PAYOUT_RELEASE is sandbox only.")
+    init_db()
     conn = get_conn()
     try:
         cur = conn.cursor()

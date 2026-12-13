@@ -8,8 +8,9 @@ for Gelgem to deposit money or press buttons. One cycle, in order:
 3. the existing Injector verification against Mercury itself --
    settled deposits only, no new credit authority, automation rules
    deliberately not evaluated;
-4. double-entry journal rebuilt from the ledger and checked balanced,
-   with Injector drift;
+4. persisted double-entry journal checked by SQL totals (no slice,
+   so no entry count can truncate it), with Injector drift and
+   Gelgem's dual layers reported plainly (dual_ledger.py);
 5. receipts available for records that newly settled;
 6. every door on/off, what changed, and the next missing piece.
 
@@ -37,6 +38,7 @@ created here.
 from __future__ import annotations
 
 import db
+import dual_ledger
 import injector
 import injector_automation
 import mercury
@@ -260,8 +262,9 @@ def _cycle_state(result, journal) -> tuple[bool, str, list[str]]:
         reasons.append("a Mercury balance is missing/unknown")
     if result.get("truncated"):
         reasons.append("Mercury transaction window truncated")
-    if journal["truncated"]:
-        reasons.append("journal slice truncated")
+    if not journal["balanced"]:
+        reasons.append("journal not balanced (missing lines, unknown "
+                       "kind or unbalanced entry)")
     bad = [k for k in BAD_OUTCOMES if outcomes.get(k)]
     if bad:
         reasons.append("unresolved records: " + ", ".join(bad))
@@ -273,7 +276,7 @@ def _cycle_state(result, journal) -> tuple[bool, str, list[str]]:
         return False, "drift", reasons + ["Mercury and Blaze differ"]
     if reasons:
         state = ("incomplete" if result.get("truncated")
-                 or journal["truncated"] else "unknown")
+                 or not journal["balanced"] else "unknown")
         return False, state, reasons
     return True, "clean", []
 
@@ -282,7 +285,7 @@ def status() -> dict:
     """Local state only; zero Plaid or Mercury calls."""
     _require_production()
     doors, pool = _doors(), injector.pool_balance()
-    journal = ryan_structure.journal(2000)
+    journal = ryan_structure.journal_totals()
     missing = _missing(doors, pool["held_cents"])
     return {"integration_loop": "verification_and_bookkeeping",
             "environment": "production", "steps": list(STEPS),
@@ -292,7 +295,8 @@ def status() -> dict:
             "available_cents": pool["available_cents"],
             "journal_balanced": journal["balanced"],
             "journal_balanced_by_construction": True,
-            "journal_truncated": journal["truncated"],
+            "journal_truncated": False,
+            "dual_layers": dual_ledger.summary(pool, journal),
             "journal_entries": journal["entries_total"],
             "drift_cents": None, "clean_cycle": False,
             "cycle_state": "not_polled",
@@ -354,7 +358,7 @@ def run_once() -> dict:
     notices_after = ryan_structure.pending_notice_count()
     notices_verified = int(result.get("notices_verified") or 0)
     # 4. Journal from the ledger as it now stands.
-    journal = ryan_structure.journal(2000)
+    journal = ryan_structure.journal_totals()
     pool = injector.pool_balance()
     clean, cycle_state, reasons = _cycle_state(result, journal)
     # 5. Receipts only for records this cycle newly saw settled.
@@ -415,10 +419,15 @@ def run_once() -> dict:
                     "balanced_by_construction": True,
                     "matches_bank": None,
                     "entries_total": journal["entries_total"],
-                    "entries_returned": journal["entries_returned"],
-                    "truncated": journal["truncated"],
+                    "entries_journaled": journal["entries_journaled"],
+                    "entries_missing_lines":
+                        journal["entries_missing_lines"],
+                    "unknown_kinds": journal["unknown_kinds"],
+                    "totals_source": journal["totals_source"],
+                    "truncated": False,
                     "total_debit_cents": journal["total_debit_cents"],
                     "total_credit_cents": journal["total_credit_cents"]},
+        "dual_layers": dual_ledger.summary(pool, journal),
         "drift_cents": result.get("drift_cents"),
         "drift": result.get("drift"),
         "held_cents": pool["held_cents"],

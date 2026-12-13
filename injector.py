@@ -204,11 +204,14 @@ def _own_leg_ids(cur) -> set:
     return ids
 
 
-def _ledger(cur, amount_cents, kind, reference, now) -> None:
+def _ledger(cur, amount_cents, kind, reference, now,
+            mercury_account_id=None) -> None:
     # The only via_injector=True caller in the repo: production credits
-    # exist only here (db.insert_ledger_entry authority note).
+    # exist only here (db.insert_ledger_entry authority note). The
+    # Mercury account names the journal sub-account (opaque ref only).
     db.insert_ledger_entry(cur, _ledger_account(), amount_cents, kind,
-                           reference, now, via_injector=True)
+                           reference, now, via_injector=True,
+                           mercury_account_id=mercury_account_id)
 
 
 # One state machine, two directions. Table/column/kind names below are
@@ -285,7 +288,7 @@ def _apply(txn: dict, source_id: str) -> tuple[str, bool]:
                  txn.get("kind"), txn.get("createdAt"), txn.get("postedAt"),
                  now, now, now if applied else None))
             if applied:
-                _ledger(cur, amount, d["kind"], f"{d['ref']}:{txn_id}", now)
+                _ledger(cur, amount, d["kind"], f"{d['ref']}:{txn_id}", now, source_id)
                 if amount > 0 and txn.get("kind") != "internalTransfer":
                     # Same txn: order settles iff credit does, only on
                     # the account the order named. A manual internal
@@ -306,7 +309,7 @@ def _apply(txn: dict, source_id: str) -> tuple[str, bool]:
                      now, now, txn_id, PENDING))
                 if cur.rowcount == 1:
                     _ledger(cur, amount, d["kind"],
-                            f"{d['ref']}:{txn_id}", now)
+                            f"{d['ref']}:{txn_id}", now, source_id)
                     if amount > 0 and txn.get("kind") != "internalTransfer":
                         settled = deposit_intents.settle_for_deposit(
                             cur, txn_id, amount, now, account_id=source_id)
@@ -333,7 +336,7 @@ def _apply(txn: dict, source_id: str) -> tuple[str, bool]:
                     # Opposite sign either way: deposit reversal debits,
                     # outflow reversal credits the money back.
                     _ledger(cur, -stored_amount, d["reversal_kind"],
-                            f"{d['reversal_ref']}:{txn_id}", now)
+                            f"{d['reversal_ref']}:{txn_id}", now, source_id)
                     if stored_amount > 0:
                         deposit_intents.fail_for_transaction(
                             cur, txn_id, "Settling deposit was reversed "
@@ -366,7 +369,8 @@ def _exclude_own_leg(txn_id: str) -> str:
             cur.execute("SELECT pg_advisory_xact_lock(727272)")
         outcome = "skipped_own_transfer_leg"
         for d in _DIRECTIONS.values():
-            cur.execute(db.q(f"SELECT amount_cents, status FROM {d['table']} "
+            cur.execute(db.q(f"SELECT amount_cents, status, "
+                             f"source_account_id FROM {d['table']} "
                              "WHERE transaction_id = ?"), (txn_id,))
             row = cur.fetchone()
             if row is None or row[1] not in (PENDING, d["applied"]):
@@ -377,7 +381,7 @@ def _exclude_own_leg(txn_id: str) -> str:
                         (OWN_TRANSFER, now, txn_id, row[1]))
             if cur.rowcount == 1 and row[1] == d["applied"]:
                 _ledger(cur, -int(row[0]), "MERCURY_OWN_LEG_CORRECTION",
-                        f"own-leg-correction:{txn_id}", now)
+                        f"own-leg-correction:{txn_id}", now, row[2])
                 deposit_intents.fail_for_transaction(
                     cur, txn_id, "Settling transaction was a Blaze own "
                     "transfer leg, not a deposit.", now)
@@ -515,10 +519,11 @@ def settle_internal_transfers() -> dict:
                 (key, src, dst, int(amount), now, now))
             if cur.rowcount == 1:
                 _ledger(cur, int(amount), "MERCURY_INTERNAL_CREDIT",
-                        f"internal-credit:{key}", now)
+                        f"internal-credit:{key}", now, dst)
                 credited += 1
         cur.execute(
-            "SELECT c.idempotency_key, c.amount_cents FROM "
+            "SELECT c.idempotency_key, c.amount_cents, "
+            "c.destination_account_id FROM "
             "injector_internal_credits c WHERE c.status = 'CREDITED' AND "
             "(EXISTS (SELECT 1 FROM mercury_transfer_jobs j WHERE "
             " j.idempotency_key = c.idempotency_key AND j.status IN "
@@ -526,7 +531,7 @@ def settle_internal_transfers() -> dict:
             " movement_orders m WHERE m.idempotency_key = "
             " c.idempotency_key AND m.status IN ('FAILED','REVERSED',"
             "'CANCELLED','REJECTED')))")
-        for key, amount in cur.fetchall():
+        for key, amount, dst in cur.fetchall():
             cur.execute(db.q(
                 "UPDATE injector_internal_credits SET status = 'REVERSED', "
                 "updated_at = ? WHERE idempotency_key = ? AND "
@@ -534,7 +539,7 @@ def settle_internal_transfers() -> dict:
             if cur.rowcount == 1:
                 _ledger(cur, -int(amount),
                         "MERCURY_INTERNAL_CREDIT_REVERSAL",
-                        f"internal-credit-reversal:{key}", now)
+                        f"internal-credit-reversal:{key}", now, dst)
                 reversed_ += 1
         conn.commit()
         return {"credited": credited, "reversed": reversed_}
