@@ -84,6 +84,7 @@ from urllib.parse import quote, urlencode
 
 import db
 import mercury
+import plaid_readonly
 from movements import MovementDisabled, MovementError, _on
 
 ACCOUNT_TYPES = ("businessChecking", "businessSavings", "personalChecking",
@@ -364,7 +365,45 @@ def create_invoice(body: dict):
                                 "quantity.")
     if not body["lineItems"]:
         raise MovementError("lineItems must not be empty.")
-    return _mask_invoice(mercury._request("POST", "/ar/invoices", body))
+    # Optional Plaid read-only eyes: require/record a fresh masked
+    # source check before preparing this invoice. The check is not a
+    # hold, payment or credit, no payer is invented, and DontSend
+    # above remains the default.
+    check_id = body.pop("plaid_readonly_check_id", None)
+    if body.pop("require_plaid_readonly_check", False) and not check_id:
+        raise MovementError(
+            "require_plaid_readonly_check needs plaid_readonly_check_id.")
+    check = None
+    if check_id:
+        from decimal import Decimal, InvalidOperation
+        try:
+            total = sum(Decimal(str(i["unitPrice"])) *
+                        Decimal(str(i["quantity"]))
+                        for i in body["lineItems"])
+        except (InvalidOperation, ValueError, TypeError):
+            raise MovementError("Invoice line items have no valid total.")
+        invoice_cents = mercury.dollars_to_cents(total)
+        if invoice_cents <= 0:
+            raise MovementError("Invoice total must be positive.")
+        try:
+            check = plaid_readonly.require_invoice_check(
+                str(check_id), invoice_cents)
+        except plaid_readonly.PlaidReadOnlyError as exc:
+            raise MovementError(str(exc))
+    invoice = _mask_invoice(mercury._request("POST", "/ar/invoices", body))
+    if check is not None:
+        if not invoice.get("id"):
+            raise MovementError(
+                "Mercury created no identifiable invoice to record "
+                "the source check against.")
+        plaid_readonly.record_invoice_check(
+            str(invoice["id"]), check["check_id"])
+        invoice["plaid_readonly_check"] = {
+            "check_id": check["check_id"], "result": check["result"],
+            "account_mask": check["account_mask"],
+            "checked_at": check["checked_at"],
+            "hold_or_payment": False}
+    return invoice
 
 
 # --- webhook receiver ------------------------------------------------------
@@ -417,9 +456,25 @@ def receive_webhook(raw: bytes, signature: str | None, *, now=None) -> dict:
             (event_id, event_type,
              mercury.mask(str(resource)) if resource else None, db._now()))
         duplicate = cur.rowcount != 1
+        # A transaction/account notice asks the Injector to look; it
+        # is never money. Same transaction, deduped by event ID, and
+        # still no Mercury call from this unauthenticated route.
+        verification_requested = False
+        if not duplicate and event_type.startswith(("transaction",
+                                                     "account")):
+            cur.execute(db.q(
+                "INSERT INTO injector_verification_requests (event_id, "
+                "event_type, resource_id_masked, status, requested_at) "
+                "VALUES (?, ?, ?, 'PENDING', ?) "
+                "ON CONFLICT (event_id) DO NOTHING"),
+                (event_id, event_type,
+                 mercury.mask(str(resource)) if resource else None,
+                 db._now()))
+            verification_requested = cur.rowcount == 1
         conn.commit()
     finally:
         conn.close()
     return {"received": True, "duplicate": duplicate,
             "event_type": event_type,
+            "verification_requested": verification_requested,
             "ledger_credit": "none: the injector cycle credits deposits"}

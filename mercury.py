@@ -138,6 +138,10 @@ def validate_environment() -> str:
         if (os.getenv("MERCURY_PRODUCTION_ENABLED") or "").strip().lower() != "true":
             raise MercuryConfigError(
                 "Production refused: MERCURY_PRODUCTION_ENABLED=true is required.")
+        # Legacy sandbox/Transfer Plaid secrets stay forbidden. The
+        # separate PLAID_READONLY_* names are the one narrow exception:
+        # plaid_readonly.py can only read masked accounts/balance, is
+        # off by default, and contains no Transfer or Auth-number code.
         forbidden = [n for n in ("MERCURY_SANDBOX_TOKEN", "PLAID_SECRET",
                      "PLAID_SANBOX_SECRET", "PLAID_SANDBOX_SECRET",
                      "PLAID_PRODUCTION_SECRET", "PLAID_ACCESS_TOKEN")
@@ -681,6 +685,39 @@ def init_mercury_db() -> None:
                    UNIQUE (rule_id, trigger_key))""",
                  """CREATE INDEX IF NOT EXISTS injector_automation_events_rule
                     ON injector_automation_events (rule_id, created_at)"""],
+            # Ryan structure (ryan_structure.py): a signed webhook
+            # notice leaves one deduped verification request, checked
+            # by the next successful Injector cycle; it credits and
+            # moves nothing. Invoice links name one verified Mercury
+            # invoice and one deposit intent; a receipt uses the link
+            # only after that intent settles by a real Injector credit.
+            14: ["""CREATE TABLE IF NOT EXISTS injector_verification_requests (
+                   event_id TEXT PRIMARY KEY,
+                   event_type TEXT NOT NULL,
+                   resource_id_masked TEXT,
+                   status TEXT NOT NULL,
+                   requested_at TEXT NOT NULL,
+                   verified_at TEXT)""",
+                 """CREATE TABLE IF NOT EXISTS mercury_invoice_deposit_links (
+                   invoice_id TEXT PRIMARY KEY,
+                   invoice_number TEXT,
+                   deposit_intent_key TEXT NOT NULL UNIQUE,
+                   created_at TEXT NOT NULL)""",
+                 """CREATE TABLE IF NOT EXISTS plaid_readonly_source_checks (
+                   check_id TEXT PRIMARY KEY,
+                   plaid_environment TEXT NOT NULL,
+                   account_ref TEXT,
+                   account_mask TEXT,
+                   amount_cents BIGINT NOT NULL,
+                   available_cents BIGINT,
+                   currency TEXT,
+                   result TEXT NOT NULL,
+                   detail TEXT NOT NULL,
+                   checked_at TEXT NOT NULL)""",
+                 """CREATE TABLE IF NOT EXISTS mercury_invoice_plaid_checks (
+                   invoice_id TEXT PRIMARY KEY,
+                   check_id TEXT NOT NULL UNIQUE,
+                   created_at TEXT NOT NULL)"""],
         }
         for version in sorted(migrations):
             if version not in applied:

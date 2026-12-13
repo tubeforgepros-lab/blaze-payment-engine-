@@ -1099,3 +1099,105 @@ account/routing numbers, tokens or recipient PII. It enables no rail,
 creates no rule, changes no cap or gate, and moves no money. Only
 settled Mercury dollars are fiat; USDS/BTEST tokens are never counted.
 A failed Mercury read is reported as unknown, never as $0.
+
+## Ryan structure: Plaid read-only eyes, journal, invoice, notice
+
+```text
+real source / payer
+  -> Plaid read-only eyes (masked account + balance; no Transfer)
+  -> Mercury invoice / email -> source bank or payer pays Mercury
+  -> signed webhook notice (verification request only)
+  -> settled Mercury deposit -> Injector (sole ledger credit)
+  -> double-entry journal + ledger -> receipt
+  -> existing worker, only with existing caps and approvals
+```
+
+Plaid read-only (`plaid_readonly.py`, OFF by default) is built now; no
+Plaid Transfer approval is needed to look. Operator-only,
+Mercury-production-only endpoints: `GET
+/v1/mercury/plaid-readonly/status` (zero calls), `GET
+.../plaid-readonly/accounts`, `GET .../plaid-readonly/balances`, and
+`POST .../plaid-readonly/source-check` with `amount_cents` and an
+optional `account_ref`, returning enough / not_enough / unknown with a
+masked account and timestamp. Only Plaid `/accounts/get` and
+`/accounts/balance/get` exist here. `/auth/get` is deliberately
+skipped because full account/routing numbers are not needed to check
+existence and balance. There is no Transfer, debit, credit, external
+hold, ledger credit, or paid/settled marking; a failed read is
+unknown, never $0 or enough. Invoice preparation may set
+`require_plaid_readonly_check=true` plus `plaid_readonly_check_id` to
+require and record one fresh, production, enough, unused check, while
+invoices stay gated off and `DontSend` remains the default.
+
+Exact environment names (values only in the host secret store, never
+in chat, code, logs or the database):
+
+```text
+PLAID_READONLY_ENABLED=false
+PLAID_READONLY_ENV=sandbox
+PLAID_READONLY_CLIENT_ID=
+PLAID_READONLY_SECRET=
+PLAID_READONLY_ACCESS_TOKEN=
+PLAID_READONLY_ACCOUNT_ID=
+```
+
+`PLAID_READONLY_ACCOUNT_ID` is optional and selects the single
+own-source account; without it a source check refuses to guess among
+several accounts. Legacy sandbox Transfer secret names remain refused
+in Mercury production. Live read-only use still needs Gelgem's Plaid
+credentials and a Link item/access token in Render, Gelgem's specific
+approval to turn the gate on, and whatever Plaid allows on the plan:
+on 2026-12-11 the dashboard showed Auth/Balance Trial, Transfer Not
+eligible, production under review and a Credit Questionnaire required.
+Code built now, switch off, nothing deployed by this change.
+
+Bookkeeping endpoints (`ryan_structure.py`):
+
+- `GET /v1/mercury/ryan-structure` — the doors, actual gates and exact
+  missing pieces. Zero provider calls.
+- `GET /v1/mercury/journal` and `GET /v1/mercury/journal.csv` —
+  balanced double-entry journal generated from existing
+  `ledger_entries` (chart of accounts included). Deposits appear only
+  after the Injector credited a settled Mercury transaction;
+  reversals are compensating entries; queued/approved holds are
+  reservations, not cash that left. There is no manual cash entry.
+- `GET /v1/mercury/receipts/{transaction_id}` — receipt only for a
+  settled, Injector-credited deposit, masked account. Pending,
+  reversed, own-leg and unknown records are refused.
+- `GET /v1/mercury/verification-requests` — signed webhook notices
+  (webhooks still off by default) deduped into verification requests;
+  the next successful Injector cycle checks Mercury itself and marks
+  them verified. A notice credits and moves nothing, and email is
+  never read or trusted as money.
+- `POST /v1/mercury/invoices/{invoice_id}/link-deposit-intent` —
+  links one invoice, verified through the existing
+  `INVOICES_ENABLED` gate (off by default, `DontSend` preserved), to
+  one deposit intent. Linking credits nothing; the receipt names the
+  invoice only after that intent settles by a real Injector credit.
+
+Still waiting on: Gelgem's Plaid read-only credentials/Link item
+within Plaid's plan; Ryan/Mercury's written plan, invoice API,
+ACH-debit, fee and approval-boundary confirmation; and a real payer
+or funded source whose bank actually pays Mercury. No gate, rule,
+rail or cap is changed by this layer.
+
+### Integration loop
+
+`POST /v1/mercury/integration-loop/run-once` (operator key) runs one
+repeat-safe cycle by itself: Plaid read-only eyes if on, pending signed
+webhook notices as "look now" only, the existing Injector verification
+against Mercury (settled deposits only, automation rules not
+evaluated), journal/ledger balance and drift check, receipts for newly
+settled records, then every door on/off, what changed, and the next
+missing piece. `GET /v1/mercury/integration-loop/status` is local state
+with zero provider calls.
+
+The loop creates or enables no automation rule (0 rules stay 0), sends
+no invoice, queues no hold, calls no worker, and moves no money. Plaid,
+email, invoices, notices and the journal credit nothing. At $0 it
+cycles cleanly and honestly reports $0 — that is the loop working, not
+money created. Gelgem does not need to deposit for the loop to run;
+dollars enter only when a bank or payer actually pays Mercury and
+Mercury shows the deposit settled. Free Render has no always-on
+process, so scheduled cycles need an external trigger or cron calling
+run-once; no schedule or paid service is created by this code.

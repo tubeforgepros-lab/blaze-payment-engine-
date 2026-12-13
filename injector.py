@@ -958,7 +958,7 @@ def health() -> dict:
             **reconciliation()}
 
 
-def run_once(provider=None) -> dict:
+def run_once(provider=None, *, evaluate_automation=True) -> dict:
     """One read-only injector cycle. No secrets, no Mercury writes.
 
     Pages are streamed (processed, then dropped), reads retry bounded
@@ -990,12 +990,25 @@ def run_once(provider=None) -> dict:
     try:
         summary = _cycle(provider or
                          deposit_providers.MercuryDetectionProvider(),
-                         config)
+                         config,
+                         evaluate_automation=evaluate_automation)
     except Exception as exc:
         _record_cycle("FAILED", started, t0, error=exc)
         raise
     finally:
         lock.release()
+    # Webhook notices that were waiting when this cycle began have now
+    # been checked against Mercury itself. Notices arriving during
+    # the cycle stay pending for the next one; a notice never credits.
+    conn = db.get_conn()
+    try:
+        conn.cursor().execute(db.q(
+            "UPDATE injector_verification_requests SET status = "
+            "'VERIFIED', verified_at = ? WHERE status = 'PENDING' "
+            "AND requested_at <= ?"), (db._now(), started))
+        conn.commit()
+    finally:
+        conn.close()
     _record_cycle("OK", started, t0, seen=summary["transactions_seen"],
                   settled=summary["intents_settled"],
                   drift=summary["drift_cents"],
@@ -1008,7 +1021,7 @@ def run_once(provider=None) -> dict:
     return summary
 
 
-def _cycle(provider, config) -> dict:
+def _cycle(provider, config, *, evaluate_automation=True) -> dict:
     """Every enrolled account, one global cycle lock (run_once).
 
     A single lock rather than per-account locks, deliberately: own-leg
@@ -1087,15 +1100,23 @@ def _cycle(provider, config) -> dict:
     # it queues are in the figures. Off by default; it makes no
     # provider call and credits nothing. Any automation failure is
     # reported by class and can never break or undo Injector crediting.
-    try:
+    if not evaluate_automation:
+        # Integration loop: verification and bookkeeping only. It must
+        # not queue, hold or move money, even if rules exist later.
+        automation = {"enabled": None, "evaluated": 0, "results": [],
+                      "skipped_by_integration_loop": True,
+                      "detail": "Automation not evaluated in this "
+                                "verification-only cycle."}
+    else:
+      try:
         import injector_automation
         automation = injector_automation.evaluate()
-    except Exception as exc:
-        logger.exception("Injector automation failed; credits stand")
-        automation = {"enabled": None, "error_class": type(exc).__name__,
-                      "detail": "Automation failed; Injector credits "
-                                "are unaffected and nothing was retried "
-                                "blindly (claims resume next cycle)."}
+      except Exception as exc:
+          logger.exception("Injector automation failed; credits stand")
+          automation = {"enabled": None, "error_class": type(exc).__name__,
+                        "detail": "Automation failed; Injector credits "
+                                  "are unaffected and nothing was retried "
+                                  "blindly (claims resume next cycle)."}
     recon = reconciliation(balances=balances)
     for row, account in zip(rows, recon["accounts"]):
         account.update(per_account[row["account_id"]])

@@ -55,7 +55,13 @@ def test_route_table_unique_and_dead_rails_gone():
     # Old dead Stripe rails stay gone; only the gated depositor exists.
     assert all(p.startswith(("/v1/stripe/depositor", "/v1/stripe/webhooks"))
                for p in paths if "stripe" in p)
-    assert not any("plaid" in p for p in paths)  # no token-returning routes
+    # Only gated, masked Plaid read-only routes; no Link/token,
+    # Auth-number or Transfer routes.
+    assert {p for p in paths if "plaid" in p} == {
+        "/v1/mercury/plaid-readonly/status",
+        "/v1/mercury/plaid-readonly/accounts",
+        "/v1/mercury/plaid-readonly/balances",
+        "/v1/mercury/plaid-readonly/source-check"}
     assert "/v1/payouts" in paths
 
 
