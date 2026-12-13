@@ -240,7 +240,9 @@ def _apply(txn: dict, source_id: str) -> tuple[str, bool]:
     correct in both directions. History is append-only.
     """
     txn_id, status = txn["id"], str(txn.get("status") or "")
-    amount = mercury.dollars_to_cents(txn.get("amount", 0))
+    if status not in ("pending", "sent", *_DEAD):
+        return "unknown_status", False  # never guessed, never clean
+    amount = mercury.dollars_to_cents(txn.get("amount"))
     d = _DIRECTIONS["deposit" if amount > 0 else "outflow"]
     table, cols = d["table"], d["cols"]
     now = db._now()
@@ -997,18 +999,28 @@ def run_once(provider=None, *, evaluate_automation=True) -> dict:
         raise
     finally:
         lock.release()
-    # Webhook notices that were waiting when this cycle began have now
-    # been checked against Mercury itself. Notices arriving during
-    # the cycle stay pending for the next one; a notice never credits.
-    conn = db.get_conn()
-    try:
-        conn.cursor().execute(db.q(
-            "UPDATE injector_verification_requests SET status = "
-            "'VERIFIED', verified_at = ? WHERE status = 'PENDING' "
-            "AND requested_at <= ?"), (db._now(), started))
-        conn.commit()
-    finally:
-        conn.close()
+    # Webhook notices waiting when this cycle began were checked
+    # against Mercury itself -- but only an UNTRUNCATED cycle saw the
+    # whole window, so a truncated cycle verifies nothing (not
+    # per-resource: notices store only a masked resource ID, so
+    # untruncated-only is the honest rule). Notices arriving during
+    # the cycle stay pending; a notice never credits.
+    summary["notices_verified"] = 0
+    summary["notices_verification"] = (
+        "skipped_truncated_cycle" if summary.get("truncated")
+        else "untruncated_cycle")
+    if not summary.get("truncated"):
+        conn = db.get_conn()
+        try:
+            cur = conn.cursor()
+            cur.execute(db.q(
+                "UPDATE injector_verification_requests SET status = "
+                "'VERIFIED', verified_at = ? WHERE status = 'PENDING' "
+                "AND requested_at <= ?"), (db._now(), started))
+            summary["notices_verified"] = max(0, cur.rowcount or 0)
+            conn.commit()
+        finally:
+            conn.close()
     _record_cycle("OK", started, t0, seen=summary["transactions_seen"],
                   settled=summary["intents_settled"],
                   drift=summary["drift_cents"],
@@ -1065,9 +1077,16 @@ def _cycle(provider, config, *, evaluate_automation=True) -> dict:
             a_pages += 1
             a_seen += len(batch)
             for txn in batch:  # one page in memory, any history size
-                if not txn.get("id") or mercury.dollars_to_cents(
-                        txn.get("amount", 0)) == 0:
-                    outcome = "skipped_zero_or_unidentified"
+                cents = (mercury._cents_or_none(txn.get("amount"))
+                         if isinstance(txn, dict) else None)
+                if (not isinstance(txn, dict)
+                        or not isinstance(txn.get("id"), str)
+                        or not txn["id"] or cents is None):
+                    # Missing/bool/sub-cent/huge amount or no ID:
+                    # distinct from a real zero, and never clean.
+                    outcome = "malformed_transaction"
+                elif cents == 0:
+                    outcome = "zero_amount"
                 elif txn["id"] in own:
                     # Blaze's own legs, whichever enrolled account they
                     # sit on: spending is already counted as jobs/holds

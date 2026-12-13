@@ -136,7 +136,10 @@ def _request(path: str) -> dict:
                  "Accept": "application/json"})
     try:
         with urllib.request.urlopen(req, timeout=20) as resp:
-            data = json.loads(resp.read().decode() or "{}")
+            # Decimal, not float: 0.999 stays 0.999 and is refused
+            # below, never rounded up to 100c.
+            data = json.loads(resp.read().decode() or "{}",
+                              parse_float=Decimal)
     except urllib.error.HTTPError as exc:
         code = ""
         try:
@@ -158,53 +161,74 @@ def _request(path: str) -> dict:
 
 
 def _cents(value) -> int | None:
-    if value is None or isinstance(value, bool):
+    """Plaid numbers only (Decimal/int from JSON): bool, strings,
+    non-finite, sub-cent and huge amounts are None (unknown)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
         return None
-    try:
-        amount = Decimal(str(value))
-    except (InvalidOperation, ValueError):
-        return None
-    if not amount.is_finite():
-        return None
-    return mercury.dollars_to_cents(amount)
+    return mercury._cents_or_none(value)
 
 
 def _public_account(row: dict) -> dict | None:
-    if not isinstance(row, dict) or not row.get("account_id"):
+    if (not isinstance(row, dict)
+            or not isinstance(row.get("account_id"), str)
+            or not row["account_id"]):
         return None
     balances = row.get("balances") if isinstance(row.get("balances"), dict) else {}
     digits = re.sub(r"\D", "", str(row.get("mask") or ""))
+    currency = balances.get("iso_currency_code")
+    currency = currency if isinstance(currency, str) else None
+    usd = currency == "USD"
+    # Names can carry account numbers; scrub long digit runs.
+    name = " ".join(re.sub(r"\d{4,}", "", str(row.get("name") or "")).split())
     return {
         # A one-way reference for choosing the account again; the Plaid
         # account ID itself is neither returned nor stored.
         "account_ref": hashlib.sha256(
-            str(row["account_id"]).encode()).hexdigest()[:16],
+            row["account_id"].encode()).hexdigest()[:16],
         "account_mask": f"...{digits[-4:]}" if digits else None,
-        "name": str(row.get("name") or "")[:100] or None,
-        "type": row.get("type"), "subtype": row.get("subtype"),
-        "available_cents": _cents(balances.get("available")),
-        "current_cents": _cents(balances.get("current")),
-        "currency": balances.get("iso_currency_code"),
+        "name": name[:100] or None,
+        "type": row.get("type") if isinstance(row.get("type"), str) else None,
+        "subtype": (row.get("subtype")
+                    if isinstance(row.get("subtype"), str) else None),
+        # Non-USD is never presented as USD cents.
+        "available_cents": _cents(balances.get("available")) if usd else None,
+        "current_cents": _cents(balances.get("current")) if usd else None,
+        "currency": currency, "usd_cents_known": usd,
         "balance_is_money_in_blaze": False}
 
 
-def _accounts(path: str) -> list[dict]:
-    rows = [_public_account(r) for r in _request(path)["accounts"]]
-    return [r for r in rows if r is not None]
+def _accounts(path: str) -> tuple[list[dict], int]:
+    """Usable masked rows plus a refused-row count (bad/duplicate).
+    Zero usable rows is unknown, not a successful empty read."""
+    rows, refused, seen = [], 0, set()
+    for raw in _request(path)["accounts"]:
+        row = _public_account(raw)
+        if row is None or row["account_ref"] in seen:
+            refused += 1
+            continue
+        seen.add(row["account_ref"]); rows.append(row)
+    if not rows:
+        raise PlaidReadFailed(
+            "Plaid returned no usable account; balance unknown, not $0.")
+    return rows, refused
+
+
+def _read(path: str) -> dict:
+    env = _ensure_ready()
+    rows, refused = _accounts(path)
+    return {"plaid_environment": env, "read_only": True,
+            "dummy_money": env == "sandbox",
+            "accounts": rows, "refused_rows": refused,
+            "checked_at": db._now(), "ledger_credit": "none",
+            "money_moved": False}
 
 
 def accounts() -> dict:
-    return {"plaid_environment": _ensure_ready(), "read_only": True,
-            "accounts": _accounts("/accounts/get"),
-            "checked_at": db._now(), "ledger_credit": "none",
-            "money_moved": False}
+    return _read("/accounts/get")
 
 
 def balances() -> dict:
-    return {"plaid_environment": _ensure_ready(), "read_only": True,
-            "accounts": _accounts("/accounts/balance/get"),
-            "checked_at": db._now(), "ledger_credit": "none",
-            "money_moved": False}
+    return _read("/accounts/balance/get")
 
 
 def _store_check(check: dict) -> None:
@@ -234,9 +258,12 @@ def source_check(amount_cents: int, account_ref: str | None = None) -> dict:
     only a settled Mercury deposit credits Blaze.
     """
     env = _ensure_ready()
-    amount = int(amount_cents)
-    if amount <= 0:
-        raise PlaidReadOnlyError("amount_cents must be positive.")
+    if (isinstance(amount_cents, bool)
+            or not isinstance(amount_cents, int)
+            or not 0 < amount_cents <= 2**63 - 1):
+        raise PlaidReadOnlyError(
+            "amount_cents must be a positive BIGINT integer.")
+    amount = amount_cents
     check = {"check_id": uuid.uuid4().hex, "plaid_environment": env,
              "account_ref": account_ref, "account_mask": None,
              "amount_cents": amount, "available_cents": None,
@@ -245,7 +272,8 @@ def source_check(amount_cents: int, account_ref: str | None = None) -> dict:
              "ledger_credit": "none", "external_hold": False,
              "paid_or_settled": False, "money_moved": False}
     try:
-        rows = _accounts("/accounts/balance/get")
+        rows, refused = _accounts("/accounts/balance/get")
+        check["refused_rows"] = refused
     except PlaidReadFailed as exc:
         check["detail"] = str(exc)
         _store_check(check)
@@ -300,6 +328,44 @@ def get_check(check_id: str) -> dict | None:
     return dict(zip(keys, row))
 
 
+def latest_source_check() -> dict | None:
+    """Latest PRODUCTION stored check only (sandbox dummy money never
+    mirrors production), with age/staleness. Local DB; no Plaid call.
+    Future or unparseable time is invalid and stale, never fresh."""
+    mercury.init_mercury_db()
+    conn = db.get_conn()
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT check_id, plaid_environment, account_ref, "
+            "account_mask, amount_cents, available_cents, currency, "
+            "result, detail, checked_at FROM "
+            "plaid_readonly_source_checks "
+            "WHERE plaid_environment = 'production' "
+            "ORDER BY checked_at DESC, check_id DESC LIMIT 1")
+        row = cur.fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        return None
+    keys = ("check_id", "plaid_environment", "account_ref", "account_mask",
+            "amount_cents", "available_cents", "currency", "result",
+            "detail", "checked_at")
+    check = dict(zip(keys, row))
+    try:
+        checked = datetime.fromisoformat(str(check["checked_at"]))
+        if checked.tzinfo is None:
+            checked = checked.replace(tzinfo=timezone.utc)
+        age = (datetime.now(timezone.utc) - checked).total_seconds()
+    except (TypeError, ValueError):
+        age = None
+    valid = age is not None and age >= 0
+    check["time_valid"] = valid
+    check["age_seconds"] = int(age) if valid else None
+    check["stale"] = not valid or age > CHECK_MAX_AGE.total_seconds()
+    return check
+
+
 def require_invoice_check(check_id: str, invoice_cents: int) -> dict:
     """Validate an optional check before invoice preparation.
 
@@ -322,7 +388,11 @@ def require_invoice_check(check_id: str, invoice_cents: int) -> dict:
         raise PlaidReadOnlyError("That source check has no valid time.")
     if checked.tzinfo is None:
         checked = checked.replace(tzinfo=timezone.utc)
-    if datetime.now(timezone.utc) - checked > CHECK_MAX_AGE:
+    age = datetime.now(timezone.utc) - checked
+    if age.total_seconds() < 0:
+        raise PlaidReadOnlyError(
+            "That source check is dated in the future; refusing it.")
+    if age > CHECK_MAX_AGE:
         raise PlaidReadOnlyError(
             "That source check is stale; read the balance again.")
     conn = db.get_conn()

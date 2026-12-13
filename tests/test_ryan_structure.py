@@ -321,7 +321,13 @@ def test_integration_loop_order_settled_to_journal_receipt(
     assert out["held_cents"] == 250 and out["drift_cents"] == 0
     assert out["journal"]["balanced"] is True
     assert out["journal"]["total_debit_cents"] == 250
-    assert out["newly_settled_receipts"][0]["transaction_id"] == "deposit-loop-0001"
+    # Masked + opaque ref: the full Mercury ID never leaves the loop.
+    assert out["newly_settled_receipts"][0]["transaction_id"] == "...0001"
+    assert "deposit-loop-0001" not in json.dumps(out)
+    by_ref = client.get(
+        out["newly_settled_receipts"][0]["receipt_endpoint"], headers=KEY)
+    assert by_ref.status_code == 200 and by_ref.json()["amount_cents"] == 250
+    assert "deposit-loop-0001" not in by_ref.text
     receipt = client.get("/v1/mercury/receipts/deposit-loop-0001",
                          headers=KEY)
     assert receipt.status_code == 200 and receipt.json()["amount_cents"] == 250
@@ -331,3 +337,246 @@ def test_integration_loop_order_settled_to_journal_receipt(
                          headers=KEY).json()
     assert second["changed"] is False and entries() == before
     assert second["newly_settled_receipts"] == []
+
+
+# --- pre-deploy truthfulness fixes (mock only, dummy values) -----------
+
+def _loop(client):
+    r = client.post("/v1/mercury/integration-loop/run-once", headers=KEY)
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def _plaid_env(monkeypatch):
+    for n, v in (("PLAID_READONLY_ENABLED", "true"),
+                 ("PLAID_READONLY_ENV", "production"),
+                 ("PLAID_READONLY_CLIENT_ID", "mock-client"),
+                 ("PLAID_READONLY_SECRET", "mock-secret"),
+                 ("PLAID_READONLY_ACCESS_TOKEN", "mock-token")):
+        monkeypatch.setenv(n, v)
+
+
+def test_loop_unconfigured_disabled_skipped_never_clean(client, feed, monkeypatch):
+    prod(monkeypatch)
+    out = _loop(client)  # nothing confirmed: Mercury not polled
+    assert out["clean_cycle"] is False and out["cycle_state"] == "not_polled"
+    assert "still $0" not in out["plain"]
+    confirm(client)
+    monkeypatch.setenv("INJECTOR_ENABLED", "false")
+    out = _loop(client)
+    assert out["clean_cycle"] is False and out["cycle_state"] == "not_polled"
+    recv = out["mirror"]["receiving_mercury"]
+    assert recv["state"] == "not_polled"
+    assert all(a["mercury_available_cents"] is None for a in recv["accounts"])
+    monkeypatch.delenv("INJECTOR_ENABLED")
+    monkeypatch.setattr(injector, "_acquire_cycle_lock", lambda *a, **k: None)
+    out = _loop(client)
+    assert out["clean_cycle"] is False and out["cycle_state"] == "skipped"
+
+
+def test_loop_drift_offsetting_missing_balance_and_failure(client, feed, monkeypatch):
+    prod(monkeypatch); confirm(client)
+    feed.fake.balance, feed.fake.dst_balance = 1.00, -1.00  # offsetting
+    out = _loop(client)
+    assert out["drift_cents"] == 0  # consolidated hides it; accounts do not
+    assert out["clean_cycle"] is False and out["cycle_state"] == "drift"
+    assert sorted(a["drift_cents"] for a in
+                  out["mirror"]["receiving_mercury"]["accounts"]) == [-100, 100]
+    feed.fake.balance = feed.fake.dst_balance = 0.0
+    def no_balance():
+        rows = [dict(r) for r in feed.fake.accounts()]
+        rows[0].pop("availableBalance"); return rows
+    monkeypatch.setattr(mercury, "get_accounts", no_balance)
+    out = _loop(client)  # missing balance is unknown, never $0
+    assert out["clean_cycle"] is False and out["cycle_state"] == "unknown"
+    assert out["mirror"]["receiving_mercury"]["state"] == "unknown"
+    monkeypatch.setattr(mercury, "get_accounts", feed.fake.accounts)
+    def boom(*a, **k):
+        raise mercury.MercuryRejected("Mercury HTTP 403 (mock)")
+    monkeypatch.setattr(mercury, "list_transactions", boom)
+    out = _loop(client)  # structured unknown, not a 500
+    assert out["clean_cycle"] is False
+    assert out["cycle_state"] == "failed_unknown"
+    assert "repeat-safe" in out["injector"]["detail"]
+
+
+def test_strict_parsing_and_envelopes():
+    for bad in (0.999, True, None, "x", float("inf"), 10**30):
+        with pytest.raises(mercury.MercuryUnknown):
+            mercury.dollars_to_cents(bad)
+    assert mercury.dollars_to_cents(2.50) == 250
+    assert mercury._list_field({"accounts": []}, "accounts") == []
+    for bad in ({}, {"accounts": None}, {"accounts": [1]}, []):
+        with pytest.raises(mercury.MercuryUnknown):
+            mercury._list_field(bad, "accounts")
+    assert mercury.public_account({"id": "x-1234"})[
+        "available_balance_cents"] is None
+
+
+def test_malformed_and_unknown_status_not_clean(client, feed, monkeypatch):
+    prod(monkeypatch); confirm(client)
+    feed.txns = [dep("txn-subcent-1", 0.999),
+                 dep("txn-weird-1", 1.00, status="mystery"),
+                 dep("txn-zero-1", 0.00)]
+    out = _loop(client)
+    assert out["injector"]["outcomes"]["malformed_transaction"] == 1
+    assert out["injector"]["outcomes"]["unknown_status"] == 1
+    assert out["injector"]["outcomes"]["zero_amount"] == 1
+    assert out["clean_cycle"] is False and entries() == []
+
+
+def test_truncated_cycle_verifies_no_notices_count_uncapped(client, feed, monkeypatch):
+    prod(monkeypatch); confirm(client); mercury.init_mercury_db()
+    conn = db.get_conn()
+    conn.cursor().executemany(
+        "INSERT INTO injector_verification_requests VALUES "
+        "(?, 'transaction.updated', '...9999', 'PENDING', "
+        "'2026-01-01T00:00:00+00:00', NULL)",
+        [(f"evt-{i}",) for i in range(501)])
+    conn.commit(); conn.close()
+    status = client.get("/v1/mercury/integration-loop/status",
+                        headers=KEY).json()
+    assert status["pending_notices"] == 501  # SQL COUNT, not a 500 cap
+    monkeypatch.setenv("INJECTOR_PAGE_SIZE", "1")
+    monkeypatch.setenv("INJECTOR_MAX_PAGES", "1")
+    feed.txns = [dep("deposit-trunc-1", 2.50)]; feed.fake.balance = 2.50
+    out = _loop(client)
+    assert out["clean_cycle"] is False and out["cycle_state"] == "incomplete"
+    assert out["injector"]["truncated"] is True
+    assert out["notices"]["verified_this_cycle"] == 0
+    assert out["notices"]["pending_after"] == 501
+    monkeypatch.setenv("INJECTOR_MAX_PAGES", "5")
+    out = _loop(client)
+    assert out["notices"]["verified_this_cycle"] == 501
+    assert out["clean_cycle"] is True
+
+
+def test_mirror_gate_off_no_check_stale_future_fresh_read(client, feed, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    prod(monkeypatch); confirm(client)
+    st = client.get("/v1/mercury/integration-loop/status", headers=KEY).json()
+    src = st["mirror"]["source_plaid"]
+    assert src["state"] == "off" and src["last_source_check"] is None
+    assert src["current_balance_known"] is False
+    assert src["credits_ledger"] is src["external_hold"] is False
+    assert st["mirror"]["receiving_mercury"]["state"] == "not_polled"
+    assert st["mirror"]["complete"] is False and st["provider_calls"] == 0
+    clean = _loop(client)  # Plaid off can be clean Mercury, mirror incomplete
+    assert clean["clean_cycle"] is True
+    assert clean["mirror"]["complete"] is False
+    _plaid_env(monkeypatch)
+    st = client.get("/v1/mercury/integration-loop/status", headers=KEY).json()
+    assert st["mirror"]["source_plaid"]["state"] == "no_check"
+    mercury.init_mercury_db(); conn = db.get_conn()
+    def put(cid, env, when):
+        conn.cursor().execute(db.q(
+            "INSERT OR REPLACE INTO plaid_readonly_source_checks VALUES "
+            "(?, ?, 'ref1', '...6789', 5000, 7525, 'USD', 'enough', '', ?)"),
+            (cid, env, when)); conn.commit()
+    now = datetime.now(timezone.utc)
+    put("c1", "production", (now - timedelta(hours=2)).isoformat())
+    put("c2", "sandbox", now.isoformat())  # dummy money never mirrors
+    st = client.get("/v1/mercury/integration-loop/status", headers=KEY).json()
+    assert st["mirror"]["source_plaid"]["state"] == "stale"
+    put("c1", "production", (now + timedelta(hours=2)).isoformat())
+    src = client.get("/v1/mercury/integration-loop/status",
+                     headers=KEY).json()["mirror"]["source_plaid"]
+    assert src["state"] == "stale"
+    assert src["last_source_check"]["time_valid"] is False
+    with pytest.raises(plaid_readonly.PlaidReadOnlyError):
+        plaid_readonly.require_invoice_check("c1", 100)
+    put("c1", "production", now.isoformat()); conn.close()
+    st = client.get("/v1/mercury/integration-loop/status", headers=KEY).json()
+    assert st["mirror"]["source_plaid"]["state"] == "fresh"
+    assert st["mirror"]["complete"] is False  # status never polls Mercury
+    monkeypatch.setattr(plaid_readonly.urllib.request, "urlopen", PlaidHTTP())
+    out = _loop(client)
+    assert out["mirror"]["source_plaid"]["state"] == "read"
+    assert out["mirror"]["source_plaid"]["fresh_read"][
+        "enough_result"] == "not_evaluated"
+    assert out["mirror"]["receiving_mercury"]["state"] == "matched"
+    assert out["mirror"]["complete"] is True and entries() == []
+
+
+def test_plaid_subcent_bad_duplicate_nonusd_and_strict_amount(client, feed, monkeypatch):
+    prod(monkeypatch); confirm(client); _plaid_env(monkeypatch)
+    payload = {"accounts": [
+        {"account_id": "a-1", "mask": "6789", "name": "Chk 123456789",
+         "type": "depository", "balances": {
+             "available": 0.999, "current": 80.00,
+             "iso_currency_code": "USD"}},
+        {"account_id": "a-1", "balances": {}}, {},  # duplicate + bad
+        {"account_id": "a-2", "mask": "1111", "balances": {
+            "available": 50.00, "iso_currency_code": "EUR"}}]}
+    class HTTP:
+        def __call__(self, req, timeout=None):
+            body = json.dumps(payload).encode()
+            class R:
+                def __enter__(self): return self
+                def __exit__(self, *a): return False
+                def read(self): return body
+            return R()
+    monkeypatch.setattr(plaid_readonly.urllib.request, "urlopen", HTTP())
+    out = client.get("/v1/mercury/plaid-readonly/balances", headers=KEY).json()
+    assert out["refused_rows"] == 2 and len(out["accounts"]) == 2
+    assert out["accounts"][0]["available_cents"] is None  # not rounded 100
+    assert "123456789" not in json.dumps(out)
+    assert out["accounts"][1]["available_cents"] is None  # EUR is not USD cents
+    payload["accounts"] = []
+    assert client.get("/v1/mercury/plaid-readonly/balances",
+                      headers=KEY).status_code == 502  # unknown, not empty read
+    for bad in (1.5, "100", True, 10**30):
+        assert client.post("/v1/mercury/plaid-readonly/source-check",
+                           headers=KEY,
+                           json={"amount_cents": bad}).status_code == 422
+
+
+def test_journal_all_entry_totals_and_masked_references(client, feed, monkeypatch):
+    prod(monkeypatch); confirm(client)
+    feed.txns = [dep("deposit-journal-0001", 2.50),
+                 dep("deposit-journal-0002", 1.50)]
+    feed.fake.balance = 4.00; injector.run_once()
+    r = client.get("/v1/mercury/journal?limit=1", headers=KEY)
+    out = r.json()
+    assert out["truncated"] is True and out["entries_total"] == 2
+    assert out["total_debit_cents"] == 400  # all entries, not the slice
+    assert out["slice_debit_cents"] == 250
+    assert out["matches_bank"] is None
+    assert "deposit-journal" not in r.text
+    assert "deposit-journal" not in client.get(
+        "/v1/mercury/journal.csv", headers=KEY).text
+    assert out["entries"][0]["reference"] == "injection:...0001"
+
+
+def test_invoice_link_mismatch_cancelled_and_bad_intent(client, feed, monkeypatch):
+    prod(monkeypatch); confirm(client)
+    deposit_intents.create_intent("order-fix-0001", 250)
+    monkeypatch.setenv("INVOICES_ENABLED", "true")
+    url = "/v1/mercury/invoices/inv-9/link-deposit-intent"
+    body = {"deposit_intent_key": "order-fix-0001"}
+    feed.request.handler = lambda m, p, b: {"id": "other", "status": "Unpaid"}
+    assert client.post(url, headers=KEY, json=body).status_code == 409
+    feed.request.handler = lambda m, p, b: {"id": "inv-9", "status": "Cancelled"}
+    assert client.post(url, headers=KEY, json=body).status_code == 409
+    feed.request.handler = lambda m, p, b: {"id": "inv-9", "status": ""}
+    assert client.post(url, headers=KEY, json=body).status_code == 409
+    conn = db.get_conn()
+    conn.cursor().execute("UPDATE deposit_intents SET status='CANCELLED'")
+    conn.commit(); conn.close()
+    feed.request.handler = lambda m, p, b: {
+        "id": "inv-9", "status": "Unpaid", "invoiceNumber": "INV-9"}
+    assert client.post(url, headers=KEY, json=body).status_code == 409
+    assert entries() == []
+
+
+def test_migration_14_idempotent(client, feed, monkeypatch):
+    prod(monkeypatch)
+    mercury.init_mercury_db(); mercury.init_mercury_db()
+    conn = db.get_conn(); cur = conn.cursor()
+    cur.execute("SELECT COUNT(*) FROM schema_migrations WHERE version = 14")
+    assert cur.fetchone()[0] == 1
+    cur.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    tables = {r[0] for r in cur.fetchall()}; conn.close()
+    assert {"injector_verification_requests", "plaid_readonly_source_checks",
+            "mercury_invoice_deposit_links",
+            "mercury_invoice_plaid_checks"} <= tables

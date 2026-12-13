@@ -206,12 +206,43 @@ def cents_to_dollars(cents: int) -> float:
 
 
 def dollars_to_cents(value) -> int:
-    # Decimal, not float * 100: cent-exact well past 32-bit cents, so a
-    # very large balance is held exactly (all money columns are BIGINT;
-    # SQLite gives BIGINT integer affinity, i.e. signed 64-bit).
-    from decimal import Decimal, ROUND_HALF_UP
-    return int((Decimal(str(value)) * 100).quantize(
-        Decimal("1"), rounding=ROUND_HALF_UP))
+    """Strict dollars -> cents. Parsing means reading correctly:
+    bool, missing, non-finite, sub-cent (0.999 is not 100c) and
+    out-of-BIGINT amounts are refused as unknown, never rounded or
+    defaulted to $0. Exact trailing zeros (1.100) are fine."""
+    from decimal import Decimal, InvalidOperation
+    if value is None or isinstance(value, bool) or not isinstance(
+            value, (int, float, str, Decimal)):
+        raise MercuryUnknown("Mercury amount is missing or malformed; "
+                             "balance unknown, not $0.")
+    try:
+        amount = value if isinstance(value, Decimal) else Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        raise MercuryUnknown("Mercury amount is malformed; unknown, not $0.")
+    cents = amount * 100
+    if (not amount.is_finite() or cents != cents.to_integral_value()
+            or abs(cents) > 2**63 - 1):
+        raise MercuryUnknown("Mercury amount is not exact BIGINT cents; "
+                             "unknown, not rounded.")
+    return int(cents)
+
+
+def _cents_or_none(value):
+    try:
+        return dollars_to_cents(value)
+    except MercuryUnknown:
+        return None
+
+
+def _list_field(data, name: str) -> list[dict]:
+    """A present empty list is a real answer; a missing/malformed
+    envelope is unknown, never an empty account/transaction list."""
+    rows = data.get(name) if isinstance(data, dict) else None
+    if not isinstance(rows, list) or not all(
+            isinstance(r, dict) for r in rows):
+        raise MercuryUnknown(f"Mercury returned no usable {name} list; "
+                             "unknown, not empty.")
+    return rows
 
 
 def _redact(text: str) -> str:
@@ -280,7 +311,7 @@ def _request(method: str, path: str, body: dict | None = None) -> dict:
 
 
 def get_accounts() -> list[dict]:
-    return _request("GET", "/accounts").get("accounts", [])
+    return _list_field(_request("GET", "/accounts"), "accounts")
 
 
 def create_transfer(source_id, destination_id, amount_cents, key) -> dict:
@@ -305,8 +336,9 @@ def list_transactions(account_id, *, start, end, limit=1000, offset=0) -> list[d
     from urllib.parse import urlencode
     query = urlencode({"limit": int(limit), "offset": int(offset),
                        "start": start, "end": end, "order": "asc"})
-    return _request("GET", f"/account/{account_id}/transactions?{query}"
-                    ).get("transactions", [])
+    return _list_field(_request(
+        "GET", f"/account/{account_id}/transactions?{query}"),
+        "transactions")
 
 
 def account_ref(account_id: str) -> str:
@@ -332,8 +364,9 @@ def public_account(a: dict) -> dict:
                 a.get("canSendRealTimePayments")
                 if isinstance(a.get("canSendRealTimePayments"), bool)
                 else None),
-            "available_balance_cents": dollars_to_cents(a.get("availableBalance", 0)),
-            "current_balance_cents": dollars_to_cents(a.get("currentBalance", 0))}
+            # Missing/malformed balance is null (unknown), never $0.
+            "available_balance_cents": _cents_or_none(a.get("availableBalance")),
+            "current_balance_cents": _cents_or_none(a.get("currentBalance"))}
 
 
 # --- storage -------------------------------------------------------------
@@ -890,7 +923,7 @@ def _compatible_pair(accounts: list[dict]) -> tuple[dict, dict]:
             "(same routing number).")
     def rank(pair):
         src, dst = pair
-        balance = dollars_to_cents(src.get("availableBalance", 0))
+        balance = _cents_or_none(src.get("availableBalance")) or 0  # rank only
         return (balance < 100, src.get("kind") != "checking", -balance,
                 dst.get("kind") != "savings", src["id"], dst["id"])
     return min(pairs, key=rank)

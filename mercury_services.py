@@ -325,7 +325,9 @@ def list_invoices():
 
 def get_invoice(invoice_id):
     _gate("INVOICES_ENABLED")
-    return _mask_invoice(mercury._request("GET", f"/ar/invoices/{invoice_id}"))
+    from urllib.parse import quote
+    return _mask_invoice(mercury._request(
+        "GET", f"/ar/invoices/{quote(str(invoice_id), safe='')}"))
 
 
 def cancel_invoice(invoice_id):
@@ -382,7 +384,9 @@ def create_invoice(body: dict):
                         for i in body["lineItems"])
         except (InvalidOperation, ValueError, TypeError):
             raise MovementError("Invoice line items have no valid total.")
-        invoice_cents = mercury.dollars_to_cents(total)
+        invoice_cents = mercury._cents_or_none(total)
+        if invoice_cents is None:
+            raise MovementError("Invoice total is not exact cents.")
         if invoice_cents <= 0:
             raise MovementError("Invoice total must be positive.")
         try:

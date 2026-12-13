@@ -87,7 +87,8 @@ def _sync_job_once(key: str):
         return job, "read_error"
     # Evidence must match this amount (sign convention is undocumented).
     for leg in (debit, credit):
-        if abs(mercury.dollars_to_cents(leg.get("amount", 0))) != job["amount_cents"]:
+        cents = mercury._cents_or_none(leg.get("amount"))
+        if cents is None or abs(cents) != job["amount_cents"]:
             logger.warning("Mercury amount mismatch for %s; untouched", key)
             return job, "amount_mismatch"
     target = _status_from_legs([debit.get("status"), credit.get("status")])
@@ -211,7 +212,8 @@ def run_once() -> dict:
     if source is None or dst not in accounts:
         return {"transfers_enabled": True, "synced": synced, "reconciliation": open_reconciliation, "injector": injected,
                 "processed": fail("Configured Mercury account not found.")}
-    if mercury.dollars_to_cents(source.get("availableBalance", 0)) < job["amount_cents"]:
+    balance = mercury._cents_or_none(source.get("availableBalance"))
+    if balance is None or balance < job["amount_cents"]:  # unknown fails closed
         return {"transfers_enabled": True, "synced": synced, "reconciliation": open_reconciliation, "injector": injected,
                 "processed": fail("Insufficient Mercury balance.")}
     if mercury.is_production() and injector.available_for_job(job) < job["amount_cents"]:

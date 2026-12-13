@@ -15,10 +15,16 @@ for Gelgem to deposit money or press buttons. One cycle, in order:
 
 The loop creates or enables no automation rule, sends no invoice,
 queues no hold, calls no worker, and moves no money. Plaid, email,
-invoices, notices and the journal credit nothing. At $0 a cycle is
-clean and honestly reports $0: that is the loop working, not money
-created. Dollars enter only when a bank or payer actually pays
-Mercury and Mercury shows the deposit settled.
+invoices, notices and the journal credit nothing. A cycle is CLEAN
+only when Mercury was actually polled, every enrolled balance came
+back, drift is zero on every account, nothing was truncated, and no
+malformed/unknown/mismatch record appeared; disabled, skipped,
+truncated or failed is said plainly and is never "verified" or $0.
+Parsing is reading correctly; mirroring is the copy matching. Plaid
+is the bridge that reads the source side, Mercury is the receiving
+side, and the two-sided mirror shows both without crediting anything.
+Dollars enter only when a bank or payer actually pays Mercury and
+Mercury shows the deposit settled.
 
 Repeat-safe: a second cycle over the same Mercury records adds no
 ledger entry, credit, notice change or receipt (the Injector's own
@@ -74,11 +80,6 @@ def _ledger_count() -> int:
         conn.close()
 
 
-def _pending() -> list[dict]:
-    return [r for r in ryan_structure.verification_requests(500)
-            if r["status"] == "PENDING"]
-
-
 def _doors() -> dict:
     gates = movements.gates()
     rules = injector_automation.status()
@@ -116,6 +117,167 @@ def _missing(doors: dict, held_cents: int, injector_result=None) -> list[str]:
     return missing
 
 
+
+BAD_OUTCOMES = ("malformed_transaction", "unknown_status",
+                "direction_mismatch", "account_mismatch",
+                "amount_mismatch")
+
+
+def _source_plaid(fresh_read=None) -> dict:
+    """Source side of the mirror. Plaid reads; it never credits, holds
+    or settles. Off/no-check balances are null, never $0."""
+    gate = plaid_readonly.enabled()
+    cfg = plaid_readonly.status()
+    latest = plaid_readonly.latest_source_check()
+    last = None
+    if latest is not None:
+        last = {"account_mask": latest["account_mask"],
+                "account_ref": latest["account_ref"],
+                "amount_checked_cents": latest["amount_cents"],
+                "available_cents": latest["available_cents"],
+                "currency": latest["currency"],
+                "result": latest["result"],
+                "checked_at": latest["checked_at"],
+                "age_seconds": latest["age_seconds"],
+                "stale": latest["stale"],
+                "time_valid": latest["time_valid"]}
+    if not gate:
+        state = "off"
+    elif not cfg["configured"]:
+        state = "not_configured"
+    elif fresh_read is not None:
+        state = "read" if fresh_read.get("result") == "read" else "unknown"
+    elif latest is None:
+        state = "no_check"
+    elif latest["stale"]:
+        state = "stale"
+    elif latest["result"] == "unknown" or latest["available_cents"] is None:
+        state = "unknown"
+    else:
+        state = "fresh"
+    # Sandbox dummy money can be read, but never completes or proves
+    # the production mirror.
+    known = bool(cfg["plaid_environment"] == "production" and (
+        (state == "read" and fresh_read and any(
+            a.get("available_cents") is not None
+            for a in fresh_read.get("accounts", [])))
+        or (state == "fresh" and last
+            and last["available_cents"] is not None)))
+    return {"state": state, "gate_enabled": gate,
+            "configured": cfg["configured"],
+            "environment": cfg["plaid_environment"],
+            "dummy_money": cfg["plaid_environment"] == "sandbox",
+            "current_balance_known": known,
+            "fresh_read": fresh_read, "last_source_check": last,
+            "information_only": True, "credits_ledger": False,
+            "external_hold": False, "paid_or_settled": False}
+
+
+def _account_mirror(a: dict, polled: bool) -> dict:
+    mercury_cents = a.get("mercury_available_cents") if polled else None
+    drift = a.get("drift_cents") if polled else None
+    return {"account_ref": a.get("account_ref"),
+            "account_last4": a.get("account_last4") or a.get("account"),
+            "role": a.get("role"),
+            "blaze_held_cents": a.get("held_cents"),
+            "blaze_available_cents": a.get("available_cents"),
+            "mercury_available_cents": mercury_cents,
+            "drift_cents": drift,
+            "matched": None if drift is None else drift == 0,
+            "truncated": a.get("truncated") if polled else None,
+            "outcomes": a.get("outcomes", {}) if polled else {}}
+
+
+def _receiving(pool: dict, result=None) -> dict:
+    """Receiving side. Status makes no Mercury call: not_polled, with
+    Mercury fields null -- local Blaze figures are not bank proof."""
+    if result is None or result.get("accounts") is None:
+        if result is not None and result.get("failed_unknown"):
+            state = "failed_unknown"
+        elif result is not None and result.get("skipped"):
+            state = "skipped"
+        else:
+            state = "not_polled"
+        accounts = [_account_mirror(a, False) for a in pool["accounts"]]
+        return {"state": state, "truncated": None, "outcomes": {},
+                "accounts": accounts,
+                "consolidated": {
+                    "blaze_held_cents": pool["held_cents"],
+                    "blaze_available_cents": pool["available_cents"],
+                    "mercury_available_cents": None, "drift_cents": None},
+                "detail": (result or {}).get("detail")}
+    accounts = [_account_mirror(a, True) for a in result["accounts"]]
+    outcomes = result.get("outcomes", {})
+    if not accounts or any(a["mercury_available_cents"] is None
+                           for a in accounts):
+        state = "unknown"
+    elif any(a["drift_cents"] for a in accounts):
+        state = "drift"
+    elif result.get("truncated") or any(outcomes.get(k) for k in BAD_OUTCOMES):
+        state = "unknown"
+    else:
+        state = "matched"
+    return {"state": state, "truncated": bool(result.get("truncated")),
+            "outcomes": outcomes, "accounts": accounts,
+            "consolidated": {
+                "blaze_held_cents": pool["held_cents"],
+                "blaze_available_cents": pool["available_cents"],
+                "mercury_available_cents": result.get("mercury_available_cents"),
+                "drift_cents": result.get("drift_cents")},
+            "detail": result.get("detail")}
+
+
+def _mirror(pool, result=None, fresh_read=None) -> dict:
+    source, receiving = _source_plaid(fresh_read), _receiving(pool, result)
+    complete = bool(source["state"] in ("fresh", "read")
+                    and source["current_balance_known"]
+                    and receiving["state"] == "matched"
+                    and not receiving["truncated"])
+    return {"source_plaid": source, "receiving_mercury": receiving,
+            "complete": complete,
+            "plain": ("Both sides read and the receiving copy matches "
+                      "Mercury. Plaid information credited nothing."
+                      if complete else
+                      f"Mirror incomplete: Plaid source is "
+                      f"{source['state']}, Mercury receiving is "
+                      f"{receiving['state']}. Nothing was credited by "
+                      "the mirror.")}
+
+
+def _cycle_state(result, journal) -> tuple[bool, str, list[str]]:
+    reasons = []
+    if result.get("failed_unknown"):
+        return False, "failed_unknown", ["Mercury read failed; outcome unknown"]
+    if result.get("skipped"):
+        return False, "skipped", ["another Injector cycle was in progress"]
+    if result.get("accounts") is None:
+        return False, "not_polled", [result.get("detail")
+                                     or "Mercury was not polled"]
+    accounts, outcomes = result["accounts"], result.get("outcomes", {})
+    if not accounts:
+        reasons.append("no enrolled account was polled")
+    if any(a.get("mercury_available_cents") is None for a in accounts):
+        reasons.append("a Mercury balance is missing/unknown")
+    if result.get("truncated"):
+        reasons.append("Mercury transaction window truncated")
+    if journal["truncated"]:
+        reasons.append("journal slice truncated")
+    bad = [k for k in BAD_OUTCOMES if outcomes.get(k)]
+    if bad:
+        reasons.append("unresolved records: " + ", ".join(bad))
+    drift = bool(result.get("drift")) or any(
+        a.get("drift_cents") for a in accounts)
+    if result.get("drift_cents") is None and accounts:
+        reasons.append("drift unknown")
+    if drift:
+        return False, "drift", reasons + ["Mercury and Blaze differ"]
+    if reasons:
+        state = ("incomplete" if result.get("truncated")
+                 or journal["truncated"] else "unknown")
+        return False, state, reasons
+    return True, "clean", []
+
+
 def status() -> dict:
     """Local state only; zero Plaid or Mercury calls."""
     _require_production()
@@ -124,12 +286,17 @@ def status() -> dict:
     missing = _missing(doors, pool["held_cents"])
     return {"integration_loop": "verification_and_bookkeeping",
             "environment": "production", "steps": list(STEPS),
-            "doors": doors, "pending_notices": len(_pending()),
+            "doors": doors,
+            "pending_notices": ryan_structure.pending_notice_count(),
             "held_cents": pool["held_cents"],
             "available_cents": pool["available_cents"],
             "journal_balanced": journal["balanced"],
+            "journal_balanced_by_construction": True,
+            "journal_truncated": journal["truncated"],
             "journal_entries": journal["entries_total"],
-            "drift_cents": None,
+            "drift_cents": None, "clean_cycle": False,
+            "cycle_state": "not_polled",
+            "mirror": _mirror(pool),
             "drift_detail": "Unknown in status: drift needs a Mercury "
                             "read, which only run-once makes.",
             "provider_calls": 0, "money_moved": False,
@@ -148,64 +315,105 @@ def run_once() -> dict:
             read = plaid_readonly.balances()
             plaid = {"on": True, "result": "read",
                      "accounts": read["accounts"],
+                     "refused_rows": read.get("refused_rows", 0),
+                     "plaid_environment": read["plaid_environment"],
+                     "dummy_money": read.get("dummy_money", False),
                      "checked_at": read["checked_at"],
+                     "enough_result": "not_evaluated",
                      "ledger_credit": "none"}
         except (plaid_readonly.PlaidReadOnlyError,
                 plaid_readonly.PlaidReadFailed) as exc:
             plaid = {"on": True, "result": "unknown", "accounts": [],
-                     "detail": str(exc), "ledger_credit": "none"}
+                     "detail": str(exc),
+                     "enough_result": "not_evaluated",
+                     "ledger_credit": "none"}
     else:
         plaid = {"on": False, "result": "off", "accounts": [],
                  "detail": "PLAID_READONLY_ENABLED is false; no Plaid "
-                           "call was made.", "ledger_credit": "none"}
+                           "call was made.",
+                 "enough_result": "not_evaluated", "ledger_credit": "none"}
     # 2. Notices say look now; they are never money.
-    notices_before = _pending()
+    notices_before = ryan_structure.pending_notice_count()
     settled_before, ledger_before = _settled_ids(), _ledger_count()
     pool_before = injector.pool_balance()
     # 3. Existing Injector path, verification only: no rule evaluation,
-    # no queue, no worker, no transfer.
-    result = injector.run_once(evaluate_automation=False)
-    notices_after = _pending()
+    # no queue, no worker, no transfer. A Mercury read failure is a
+    # structured unknown, never a 500 and never clean: records seen
+    # before the failure may have been applied, and a rerun is
+    # repeat-safe (idempotent credits), so rerun to learn the truth.
+    try:
+        result = injector.run_once(evaluate_automation=False)
+    except (mercury.MercuryRejected, mercury.MercuryUnknown) as exc:
+        result = {"injector_enabled": injector.injector_enabled(),
+                  "configured": True, "skipped": False,
+                  "failed_unknown": True, "outcomes": {},
+                  "detail": f"Mercury read failed ({exc}); outcome "
+                            "unknown, some records may have been "
+                            "applied before the failure. Rerun is "
+                            "repeat-safe."}
+    notices_after = ryan_structure.pending_notice_count()
+    notices_verified = int(result.get("notices_verified") or 0)
     # 4. Journal from the ledger as it now stands.
     journal = ryan_structure.journal(2000)
     pool = injector.pool_balance()
+    clean, cycle_state, reasons = _cycle_state(result, journal)
     # 5. Receipts only for records this cycle newly saw settled.
+    # Opaque ref in the URL; full Mercury IDs never leave here.
     newly = sorted(_settled_ids() - settled_before)
     receipts = []
     for txn in newly:
         found = ryan_structure.receipt(txn)
         if found is not None:
             receipts.append({
-                "transaction_id": txn,
+                "transaction_id": mercury.mask(txn),
+                "receipt_ref": found["receipt_ref"],
                 "amount_cents": found["amount_cents"],
                 "account": found["account"],
-                "receipt_endpoint": f"/v1/mercury/receipts/{txn}"})
+                "receipt_endpoint":
+                    f"/v1/mercury/receipts/{found['receipt_ref']}"})
     # 6. Doors, changes, next piece.
     doors = _doors()
     ledger_added = _ledger_count() - ledger_before
-    notices_verified = len(notices_before) - len(notices_after)
     changed = bool(ledger_added or newly or notices_verified or
                    pool["held_cents"] != pool_before["held_cents"])
     missing = _missing(doors, pool["held_cents"], result)
+    if clean and pool["held_cents"] == 0:
+        plain = ("The loop polled Mercury itself and Mercury is still "
+                 "$0. That is the loop working, not money created.")
+    elif clean:
+        plain = ("Mercury balances match what Blaze holds on every "
+                 "account; the journal is balanced by construction.")
+    else:
+        plain = (f"Cycle {cycle_state}, not clean: "
+                 + "; ".join(reasons)
+                 + ". Local Blaze figures alone are not bank proof.")
     return {
         "integration_loop": "verification_and_bookkeeping",
         "environment": "production", "started_at": started,
         "finished_at": db._now(), "steps": list(STEPS),
         "plaid_readonly": plaid,
-        "notices": {"pending_before": len(notices_before),
-                    "pending_after": len(notices_after),
+        "mirror": _mirror(pool, result,
+                          plaid if plaid["on"] else None),
+        "notices": {"pending_before": notices_before,
+                    "pending_after": notices_after,
                     "verified_this_cycle": notices_verified,
+                    "verification": result.get("notices_verification"),
                     "notice_credits_ledger": False},
         "injector": {
             "enabled": result.get("injector_enabled"),
             "configured": result.get("configured"),
             "skipped": result.get("skipped", False),
+            "failed_unknown": bool(result.get("failed_unknown")),
             "transactions_seen": result.get("transactions_seen"),
+            "truncated": result.get("truncated"),
             "outcomes": result.get("outcomes", {}),
+            "accounts": result.get("accounts", []),
             "intents_settled": result.get("intents_settled"),
             "automation_evaluated": False,
             "detail": result.get("detail")},
         "journal": {"balanced": journal["balanced"],
+                    "balanced_by_construction": True,
+                    "matches_bank": None,
                     "entries_total": journal["entries_total"],
                     "entries_returned": journal["entries_returned"],
                     "truncated": journal["truncated"],
@@ -226,11 +434,7 @@ def run_once() -> dict:
                     "held_cents_after": pool["held_cents"]},
         "doors": doors, "rules_created_or_enabled": 0,
         "invoices_sent": 0, "transfers_made": 0, "money_moved": False,
-        "clean_cycle": True,
-        "plain": ("The loop ran by itself and Mercury is still $0. "
-                  "That is the loop working, not money created."
-                  if pool["held_cents"] == 0 else
-                  "The loop verified Mercury itself and the journal "
-                  "matches the ledger."),
+        "clean_cycle": clean, "cycle_state": cycle_state,
+        "clean_reasons": reasons, "plain": plain,
         "next_missing_piece": missing[0],
         "next_missing_pieces": missing}

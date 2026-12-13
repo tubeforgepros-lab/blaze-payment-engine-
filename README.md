@@ -1166,8 +1166,8 @@ Bookkeeping endpoints (`ryan_structure.py`):
   reversed, own-leg and unknown records are refused.
 - `GET /v1/mercury/verification-requests` — signed webhook notices
   (webhooks still off by default) deduped into verification requests;
-  the next successful Injector cycle checks Mercury itself and marks
-  them verified. A notice credits and moves nothing, and email is
+  the next UNTRUNCATED Injector cycle checks Mercury itself and
+  marks them verified (a truncated cycle verifies nothing). A notice credits and moves nothing, and email is
   never read or trusted as money.
 - `POST /v1/mercury/invoices/{invoice_id}/link-deposit-intent` —
   links one invoice, verified through the existing
@@ -1194,10 +1194,63 @@ with zero provider calls.
 
 The loop creates or enables no automation rule (0 rules stay 0), sends
 no invoice, queues no hold, calls no worker, and moves no money. Plaid,
-email, invoices, notices and the journal credit nothing. At $0 it
-cycles cleanly and honestly reports $0 — that is the loop working, not
-money created. Gelgem does not need to deposit for the loop to run;
+email, invoices, notices and the journal credit nothing. A cycle is
+clean ONLY when Mercury was actually polled, every enrolled balance
+came back, drift is zero on every account, nothing was truncated and
+no malformed/unknown/mismatch record appeared. Disabled, unconfigured,
+skipped, truncated, drifting or failed says so plainly and is never
+"verified" and never $0. A clean $0 is the loop working, not money
+created. Gelgem does not need to deposit for the loop to run;
 dollars enter only when a bank or payer actually pays Mercury and
 Mercury shows the deposit settled. Free Render has no always-on
 process, so scheduled cycles need an external trigger or cron calling
 run-once; no schedule or paid service is created by this code.
+
+#### Parsing, mirroring, and the two-sided mirror
+
+Parsing means reading correctly: a missing balance is unknown (null),
+never $0; a missing accounts/transactions list is unknown, never
+empty; sub-cent amounts (0.999), booleans and huge amounts are refused,
+never rounded; non-USD Plaid balances are never shown as USD cents;
+bad or duplicate Plaid rows are counted as refused. Mirroring means
+the copy matches: Plaid is the bridge that reads the source side
+(information only — it credits nothing, holds nothing, settles
+nothing), and Mercury is the receiving side Blaze checks itself
+against, account by account.
+
+Loop status and run-once both carry a `mirror`: `source_plaid`
+(off / not_configured / no_check / fresh / stale / unknown / read, the
+latest production source check with age, balances null when off or
+unchecked) and `receiving_mercury` (matched / drift / unknown /
+not_polled / skipped / failed_unknown, per-account Blaze vs Mercury
+and drift), plus `complete` and a plain line. Status makes zero
+provider calls, so its Mercury side is always not_polled with null
+bank fields. Plaid off can still be a clean Mercury cycle, but the
+mirror is then incomplete. Journal totals cover all entries (slice
+totals are separate); debit equals credit by construction, which does
+not by itself prove the journal matches the bank — the drift check
+does that. Full Mercury transaction IDs do not leave the journal, CSV,
+receipts or loop URLs (masked, plus an opaque receipt ref; an
+operator-known exact ID still works for receipt lookup).
+
+#### Deploy and rollback (this layer)
+
+No new environment variable is required: the app starts with the
+existing production env, every new gate off (`PLAID_READONLY_ENABLED`
+unset/false, invoices/webhooks/rules unchanged). Requirements, lockfile
+and Render build/start commands are unchanged from the base. Deploy
+the approved commit on the existing production service, wait for Live,
+check `/health`, then operator `GET /v1/mercury/integration-loop/status`
+(zero provider calls) before any run-once. Migration 14 only adds
+tables. Rollback is redeploying the previous commit; the added tables
+stay in place unused (do not drop them), and no money, gate or rule is
+changed by either direction.
+
+Must fix before `INVOICES_ENABLED` is ever turned on: the Plaid source
+check is validated, then the invoice is created at Mercury, then the
+check is recorded as used — two concurrent creates with the same check
+could both pass validation and the second recording would fail after
+its invoice already exists. Claim the check atomically first. Invoice
+deposit-intent linking itself is serialized (Postgres advisory lock /
+SQLite immediate transaction). Invoices stay off until then and until
+Gelgem approves a specific real invoice.

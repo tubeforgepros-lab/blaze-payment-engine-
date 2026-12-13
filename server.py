@@ -1430,7 +1430,7 @@ class InvoiceLinkRequest(BaseModel):
 
 @app.post("/v1/mercury/invoices/{invoice_id}/link-deposit-intent",
           dependencies=[Depends(require_operator)])
-async def mercury_invoice_link(invoice_id: str,
+def mercury_invoice_link(invoice_id: str,
                                payload: InvoiceLinkRequest):
     """Link a gate-verified invoice to one deposit intent. No credit."""
     _mercury_guard()
@@ -1466,7 +1466,7 @@ async def plaid_readonly_status():
 
 @app.get("/v1/mercury/plaid-readonly/accounts",
          dependencies=[Depends(require_operator)])
-async def plaid_readonly_accounts():
+def plaid_readonly_accounts():
     """Masked source accounts, when the read-only gate is on."""
     _mercury_guard()
     return _plaid_readonly_errors(plaid_readonly.accounts)
@@ -1474,20 +1474,20 @@ async def plaid_readonly_accounts():
 
 @app.get("/v1/mercury/plaid-readonly/balances",
          dependencies=[Depends(require_operator)])
-async def plaid_readonly_balances():
+def plaid_readonly_balances():
     """Masked balances. Information only, never a Blaze credit."""
     _mercury_guard()
     return _plaid_readonly_errors(plaid_readonly.balances)
 
 
 class PlaidSourceCheckRequest(BaseModel):
-    amount_cents: int = Field(gt=0)
+    amount_cents: int = Field(gt=0, le=2**63 - 1, strict=True)
     account_ref: str | None = Field(default=None, max_length=64)
 
 
 @app.post("/v1/mercury/plaid-readonly/source-check",
           dependencies=[Depends(require_operator)])
-async def plaid_readonly_source_check(payload: PlaidSourceCheckRequest):
+def plaid_readonly_source_check(payload: PlaidSourceCheckRequest):
     """Enough / not enough / unknown; failed reads stay unknown."""
     _mercury_guard()
     return _plaid_readonly_errors(
@@ -1510,7 +1510,7 @@ async def integration_loop_status():
 
 @app.post("/v1/mercury/integration-loop/run-once",
           dependencies=[Depends(require_operator)])
-async def integration_loop_run_once():
+def integration_loop_run_once():
     """Plaid eyes -> notices -> Injector -> journal -> receipts."""
     _mercury_guard()
     return _structure_errors(integration_loop.run_once)

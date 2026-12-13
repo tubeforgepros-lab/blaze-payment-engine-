@@ -735,7 +735,8 @@ def execute_order(key):
             source.get("canSendRealTimePayments") is not True:
         return fail("Source account cannot send real-time payments "
                     "(canSendRealTimePayments; Column N.A. only).")
-    if mercury.dollars_to_cents(source.get("availableBalance", 0)) < total:
+    balance = mercury._cents_or_none(source.get("availableBalance"))
+    if balance is None or balance < total:  # unknown fails closed
         return fail("Insufficient Mercury balance.")
     if injector.available_for_movement(key) < total:
         return fail("Insufficient Injector pool source (injected ledger) balance: no credited "
@@ -867,8 +868,8 @@ def _sync_order_once(key):
                       == order["provider_request_id"]), None)
         if match is None or not match.get("id"):
             return public(order), "no_evidence"  # manual_review; hold spent
-        if abs(mercury.dollars_to_cents(match.get("amount", 0))) \
-                != int(order["amount_cents"]):
+        cents = mercury._cents_or_none(match.get("amount"))
+        if cents is None or abs(cents) != int(order["amount_cents"]):
             return public(order), "amount_mismatch"
         target = _TXN_STATUS.get(match.get("status"))
         if target is None:
@@ -885,8 +886,8 @@ def _sync_order_once(key):
                                           order["provider_transaction_id"])
         except Exception:
             return public(order), "read_error"  # no evidence, no change
-        if abs(mercury.dollars_to_cents(txn.get("amount", 0))) \
-                != int(order["amount_cents"]):
+        cents = mercury._cents_or_none(txn.get("amount"))
+        if cents is None or abs(cents) != int(order["amount_cents"]):
             return public(order), "amount_mismatch"  # never guess
         target = _TXN_STATUS.get(txn.get("status"))
         if target is None:

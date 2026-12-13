@@ -26,7 +26,10 @@ the Injector's stored references; accounts in receipts are masked.
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
+import re
+from datetime import datetime, timezone
 
 import db
 import mercury
@@ -70,6 +73,34 @@ def _require_production() -> None:
             "only: sandbox balances are dummy money.")
 
 
+def _mask_reference(reference) -> str | None:
+    """injection:...1234 -- full Mercury IDs never leave in journal/CSV."""
+    text = str(reference or "")
+    if not text:
+        return None
+    prefix, sep, rest = text.partition(":")
+    return f"{prefix}:{mercury.mask(rest)}" if sep else mercury.mask(text)
+
+
+def receipt_ref(transaction_id: str) -> str:
+    """Opaque receipt selector; not the Mercury transaction ID."""
+    return hashlib.sha256(
+        f"blaze-receipt:{transaction_id}".encode()).hexdigest()[:32]
+
+
+def pending_notice_count() -> int:
+    """SQL COUNT, not a capped 500-row list."""
+    _require_production(); mercury.init_mercury_db()
+    conn = db.get_conn()
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT COUNT(*) FROM injector_verification_requests "
+                    "WHERE status = 'PENDING'")
+        return int(cur.fetchone()[0])
+    finally:
+        conn.close()
+
+
 def journal(limit: int = 500) -> dict:
     """Balanced double-entry journal from existing ledger entries."""
     _require_production()
@@ -84,10 +115,20 @@ def journal(limit: int = 500) -> dict:
             "ORDER BY created_at, reference LIMIT ?"),
             ("mercury_production", limit))
         rows = cur.fetchall()
+        # Aggregates over ALL entries, not just the returned slice.
         cur.execute(db.q(
-            "SELECT COUNT(*) FROM ledger_entries WHERE account_id = ?"),
+            "SELECT COUNT(*), COALESCE(SUM(ABS(amount_cents)), 0) "
+            "FROM ledger_entries WHERE account_id = ?"),
             ("mercury_production",))
-        total = int(cur.fetchone()[0])
+        total, all_cents = (int(x) for x in cur.fetchone())
+        cur.execute(db.q(
+            "SELECT DISTINCT kind FROM ledger_entries "
+            "WHERE account_id = ?"), ("mercury_production",))
+        for (kind,) in cur.fetchall():
+            if kind not in _KIND_ACCOUNTS:
+                raise StructureError(
+                    f"Ledger kind {kind!r} has no journal mapping; "
+                    "refusing to guess its bookkeeping meaning.")
     finally:
         conn.close()
     entries, debits, credits = [], 0, 0
@@ -111,7 +152,7 @@ def journal(limit: int = 500) -> dict:
         credits += cents
         entries.append({
             "journal_entry_id": entry_id, "date": created_at,
-            "event": kind, "reference": reference,
+            "event": kind, "reference": _mask_reference(reference),
             "ledger_amount_cents": amount, "currency": db.CURRENCY,
             "lines": lines, "balanced": True})
     return {
@@ -122,8 +163,15 @@ def journal(limit: int = 500) -> dict:
         "chart_of_accounts": CHART_OF_ACCOUNTS,
         "entries": entries, "entries_returned": len(entries),
         "entries_total": total, "truncated": total > len(entries),
-        "total_debit_cents": debits, "total_credit_cents": credits,
-        "balanced": debits == credits}
+        # All-entry totals. Debit equals credit by construction (each
+        # ledger entry makes one equal pair); that proves bookkeeping
+        # shape, NOT that the journal matches the bank -- only the
+        # Injector drift check against Mercury can say that.
+        "total_debit_cents": all_cents, "total_credit_cents": all_cents,
+        "slice_debit_cents": debits, "slice_credit_cents": credits,
+        "balanced": debits == credits,
+        "balanced_by_construction": True,
+        "matches_bank": None}
 
 
 def journal_csv(limit: int = 500) -> str:
@@ -160,6 +208,15 @@ def receipt(transaction_id: str) -> dict | None:
     conn = db.get_conn()
     try:
         cur = conn.cursor()
+        # Exact operator-known ID, or the opaque receipt_ref the loop
+        # hands out (authenticated endpoint; no schema change).
+        cur.execute("SELECT transaction_id FROM mercury_injections "
+                    "WHERE environment = 'production'")
+        ids = [r[0] for r in cur.fetchall()]
+        if transaction_id not in ids:
+            transaction_id = next(
+                (i for i in ids if receipt_ref(i) == transaction_id),
+                transaction_id)
         cur.execute(db.q(
             "SELECT transaction_id, source_account_id, amount_cents, "
             "status, mercury_status, kind, provider_posted_at, "
@@ -187,7 +244,9 @@ def receipt(transaction_id: str) -> dict | None:
         conn.close()
     return {
         "receipt": "settled_mercury_deposit",
-        "transaction_id": txn, "amount_cents": int(amount),
+        "transaction_id": mercury.mask(txn),
+        "receipt_ref": receipt_ref(txn),
+        "amount_cents": int(amount),
         "currency": db.CURRENCY, "account": _masked_account(account_id),
         "mercury_status": mercury_status, "blaze_status": status,
         "kind": kind, "provider_posted_at": posted_at,
@@ -208,19 +267,49 @@ def link_invoice(invoice_id: str, deposit_intent_key: str) -> dict:
     later settled by a real Injector credit.
     """
     _require_production()
+    if (not isinstance(invoice_id, str)
+            or not re.fullmatch(r"[A-Za-z0-9_\-]{1,128}", invoice_id)):
+        raise StructureError("invoice_id is not a bounded Mercury ID.")
     invoice = mercury_services.get_invoice(invoice_id)
+    if str(invoice.get("id") or "") != invoice_id:
+        raise StructureError(
+            "Mercury returned a different invoice; refusing the link.")
+    status = str(invoice.get("status") or "").strip()
+    if not status or status.lower() in ("cancelled", "canceled",
+                                         "unknown", "void"):
+        raise StructureError(
+            f"Invoice status {status or 'empty'!r} cannot be linked.")
     mercury.init_mercury_db()
     conn = db.get_conn()
     try:
         cur = conn.cursor()
         db._begin(conn)
+        if db.database_url():  # serialize links; SQLite BEGIN IMMEDIATE
+            cur.execute("SELECT pg_advisory_xact_lock(727279)")
         cur.execute(db.q(
-            "SELECT status FROM deposit_intents "
+            "SELECT status, provider, expires_at FROM deposit_intents "
             "WHERE idempotency_key = ? AND environment = 'production'"),
             (deposit_intent_key,))
-        if cur.fetchone() is None:
+        intent = cur.fetchone()
+        if intent is None:
             conn.rollback()
             raise StructureError("No such deposit intent.")
+        i_status, provider, expires_at = intent
+        expired = i_status == "EXPIRED"
+        if i_status in ("CREATED", "AWAITING_SETTLEMENT"):
+            try:
+                when = datetime.fromisoformat(str(expires_at))
+                if when.tzinfo is None:
+                    when = when.replace(tzinfo=timezone.utc)
+                expired = when <= datetime.now(timezone.utc)
+            except (TypeError, ValueError):
+                expired = True
+        if (provider != "mercury_detection" or expired
+                or i_status in ("CANCELLED", "FAILED")):
+            conn.rollback()
+            raise StructureError(
+                "That deposit intent is not an open Mercury-detection "
+                f"intent (status {i_status}, provider {provider}).")
         cur.execute(db.q(
             "SELECT invoice_id, deposit_intent_key FROM "
             "mercury_invoice_deposit_links WHERE invoice_id = ? "
@@ -277,8 +366,7 @@ def structure() -> dict:
     """The four doors with exact missing pieces. No provider call."""
     _require_production()
     gates = movements.gates()
-    pending = sum(1 for r in verification_requests(500)
-                  if r["status"] == "PENDING")
+    pending = pending_notice_count()
     return {
         "structure": "ryan_mercury_structure",
         "environment": "production", "read_only": True,
