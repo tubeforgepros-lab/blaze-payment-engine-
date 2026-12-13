@@ -65,8 +65,9 @@ class MercuryDetectionProvider:
     def available_balance_cents(self, account_id: str) -> int | None:
         for account in mercury.get_accounts():
             if account.get("id") == account_id:
-                return mercury.dollars_to_cents(
-                    account.get("availableBalance", 0))
+                # Missing/malformed balance: None (unknown), never $0.
+                return mercury._cents_or_none(
+                    account.get("availableBalance"))
         return None
 
 

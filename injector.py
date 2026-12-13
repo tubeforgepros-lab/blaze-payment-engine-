@@ -204,11 +204,14 @@ def _own_leg_ids(cur) -> set:
     return ids
 
 
-def _ledger(cur, amount_cents, kind, reference, now) -> None:
+def _ledger(cur, amount_cents, kind, reference, now,
+            mercury_account_id=None) -> None:
     # The only via_injector=True caller in the repo: production credits
-    # exist only here (db.insert_ledger_entry authority note).
+    # exist only here (db.insert_ledger_entry authority note). The
+    # Mercury account names the journal sub-account (opaque ref only).
     db.insert_ledger_entry(cur, _ledger_account(), amount_cents, kind,
-                           reference, now, via_injector=True)
+                           reference, now, via_injector=True,
+                           mercury_account_id=mercury_account_id)
 
 
 # One state machine, two directions. Table/column/kind names below are
@@ -240,7 +243,9 @@ def _apply(txn: dict, source_id: str) -> tuple[str, bool]:
     correct in both directions. History is append-only.
     """
     txn_id, status = txn["id"], str(txn.get("status") or "")
-    amount = mercury.dollars_to_cents(txn.get("amount", 0))
+    if status not in ("pending", "sent", *_DEAD):
+        return "unknown_status", False  # never guessed, never clean
+    amount = mercury.dollars_to_cents(txn.get("amount"))
     d = _DIRECTIONS["deposit" if amount > 0 else "outflow"]
     table, cols = d["table"], d["cols"]
     now = db._now()
@@ -283,7 +288,7 @@ def _apply(txn: dict, source_id: str) -> tuple[str, bool]:
                  txn.get("kind"), txn.get("createdAt"), txn.get("postedAt"),
                  now, now, now if applied else None))
             if applied:
-                _ledger(cur, amount, d["kind"], f"{d['ref']}:{txn_id}", now)
+                _ledger(cur, amount, d["kind"], f"{d['ref']}:{txn_id}", now, source_id)
                 if amount > 0 and txn.get("kind") != "internalTransfer":
                     # Same txn: order settles iff credit does, only on
                     # the account the order named. A manual internal
@@ -304,7 +309,7 @@ def _apply(txn: dict, source_id: str) -> tuple[str, bool]:
                      now, now, txn_id, PENDING))
                 if cur.rowcount == 1:
                     _ledger(cur, amount, d["kind"],
-                            f"{d['ref']}:{txn_id}", now)
+                            f"{d['ref']}:{txn_id}", now, source_id)
                     if amount > 0 and txn.get("kind") != "internalTransfer":
                         settled = deposit_intents.settle_for_deposit(
                             cur, txn_id, amount, now, account_id=source_id)
@@ -331,7 +336,7 @@ def _apply(txn: dict, source_id: str) -> tuple[str, bool]:
                     # Opposite sign either way: deposit reversal debits,
                     # outflow reversal credits the money back.
                     _ledger(cur, -stored_amount, d["reversal_kind"],
-                            f"{d['reversal_ref']}:{txn_id}", now)
+                            f"{d['reversal_ref']}:{txn_id}", now, source_id)
                     if stored_amount > 0:
                         deposit_intents.fail_for_transaction(
                             cur, txn_id, "Settling deposit was reversed "
@@ -364,7 +369,8 @@ def _exclude_own_leg(txn_id: str) -> str:
             cur.execute("SELECT pg_advisory_xact_lock(727272)")
         outcome = "skipped_own_transfer_leg"
         for d in _DIRECTIONS.values():
-            cur.execute(db.q(f"SELECT amount_cents, status FROM {d['table']} "
+            cur.execute(db.q(f"SELECT amount_cents, status, "
+                             f"source_account_id FROM {d['table']} "
                              "WHERE transaction_id = ?"), (txn_id,))
             row = cur.fetchone()
             if row is None or row[1] not in (PENDING, d["applied"]):
@@ -375,7 +381,7 @@ def _exclude_own_leg(txn_id: str) -> str:
                         (OWN_TRANSFER, now, txn_id, row[1]))
             if cur.rowcount == 1 and row[1] == d["applied"]:
                 _ledger(cur, -int(row[0]), "MERCURY_OWN_LEG_CORRECTION",
-                        f"own-leg-correction:{txn_id}", now)
+                        f"own-leg-correction:{txn_id}", now, row[2])
                 deposit_intents.fail_for_transaction(
                     cur, txn_id, "Settling transaction was a Blaze own "
                     "transfer leg, not a deposit.", now)
@@ -513,10 +519,11 @@ def settle_internal_transfers() -> dict:
                 (key, src, dst, int(amount), now, now))
             if cur.rowcount == 1:
                 _ledger(cur, int(amount), "MERCURY_INTERNAL_CREDIT",
-                        f"internal-credit:{key}", now)
+                        f"internal-credit:{key}", now, dst)
                 credited += 1
         cur.execute(
-            "SELECT c.idempotency_key, c.amount_cents FROM "
+            "SELECT c.idempotency_key, c.amount_cents, "
+            "c.destination_account_id FROM "
             "injector_internal_credits c WHERE c.status = 'CREDITED' AND "
             "(EXISTS (SELECT 1 FROM mercury_transfer_jobs j WHERE "
             " j.idempotency_key = c.idempotency_key AND j.status IN "
@@ -524,7 +531,7 @@ def settle_internal_transfers() -> dict:
             " movement_orders m WHERE m.idempotency_key = "
             " c.idempotency_key AND m.status IN ('FAILED','REVERSED',"
             "'CANCELLED','REJECTED')))")
-        for key, amount in cur.fetchall():
+        for key, amount, dst in cur.fetchall():
             cur.execute(db.q(
                 "UPDATE injector_internal_credits SET status = 'REVERSED', "
                 "updated_at = ? WHERE idempotency_key = ? AND "
@@ -532,7 +539,7 @@ def settle_internal_transfers() -> dict:
             if cur.rowcount == 1:
                 _ledger(cur, -int(amount),
                         "MERCURY_INTERNAL_CREDIT_REVERSAL",
-                        f"internal-credit-reversal:{key}", now)
+                        f"internal-credit-reversal:{key}", now, dst)
                 reversed_ += 1
         conn.commit()
         return {"credited": credited, "reversed": reversed_}
@@ -958,7 +965,7 @@ def health() -> dict:
             **reconciliation()}
 
 
-def run_once(provider=None) -> dict:
+def run_once(provider=None, *, evaluate_automation=True) -> dict:
     """One read-only injector cycle. No secrets, no Mercury writes.
 
     Pages are streamed (processed, then dropped), reads retry bounded
@@ -990,12 +997,35 @@ def run_once(provider=None) -> dict:
     try:
         summary = _cycle(provider or
                          deposit_providers.MercuryDetectionProvider(),
-                         config)
+                         config,
+                         evaluate_automation=evaluate_automation)
     except Exception as exc:
         _record_cycle("FAILED", started, t0, error=exc)
         raise
     finally:
         lock.release()
+    # Webhook notices waiting when this cycle began were checked
+    # against Mercury itself -- but only an UNTRUNCATED cycle saw the
+    # whole window, so a truncated cycle verifies nothing (not
+    # per-resource: notices store only a masked resource ID, so
+    # untruncated-only is the honest rule). Notices arriving during
+    # the cycle stay pending; a notice never credits.
+    summary["notices_verified"] = 0
+    summary["notices_verification"] = (
+        "skipped_truncated_cycle" if summary.get("truncated")
+        else "untruncated_cycle")
+    if not summary.get("truncated"):
+        conn = db.get_conn()
+        try:
+            cur = conn.cursor()
+            cur.execute(db.q(
+                "UPDATE injector_verification_requests SET status = "
+                "'VERIFIED', verified_at = ? WHERE status = 'PENDING' "
+                "AND requested_at <= ?"), (db._now(), started))
+            summary["notices_verified"] = max(0, cur.rowcount or 0)
+            conn.commit()
+        finally:
+            conn.close()
     _record_cycle("OK", started, t0, seen=summary["transactions_seen"],
                   settled=summary["intents_settled"],
                   drift=summary["drift_cents"],
@@ -1008,7 +1038,7 @@ def run_once(provider=None) -> dict:
     return summary
 
 
-def _cycle(provider, config) -> dict:
+def _cycle(provider, config, *, evaluate_automation=True) -> dict:
     """Every enrolled account, one global cycle lock (run_once).
 
     A single lock rather than per-account locks, deliberately: own-leg
@@ -1052,9 +1082,16 @@ def _cycle(provider, config) -> dict:
             a_pages += 1
             a_seen += len(batch)
             for txn in batch:  # one page in memory, any history size
-                if not txn.get("id") or mercury.dollars_to_cents(
-                        txn.get("amount", 0)) == 0:
-                    outcome = "skipped_zero_or_unidentified"
+                cents = (mercury._cents_or_none(txn.get("amount"))
+                         if isinstance(txn, dict) else None)
+                if (not isinstance(txn, dict)
+                        or not isinstance(txn.get("id"), str)
+                        or not txn["id"] or cents is None):
+                    # Missing/bool/sub-cent/huge amount or no ID:
+                    # distinct from a real zero, and never clean.
+                    outcome = "malformed_transaction"
+                elif cents == 0:
+                    outcome = "zero_amount"
                 elif txn["id"] in own:
                     # Blaze's own legs, whichever enrolled account they
                     # sit on: spending is already counted as jobs/holds
@@ -1087,15 +1124,23 @@ def _cycle(provider, config) -> dict:
     # it queues are in the figures. Off by default; it makes no
     # provider call and credits nothing. Any automation failure is
     # reported by class and can never break or undo Injector crediting.
-    try:
+    if not evaluate_automation:
+        # Integration loop: verification and bookkeeping only. It must
+        # not queue, hold or move money, even if rules exist later.
+        automation = {"enabled": None, "evaluated": 0, "results": [],
+                      "skipped_by_integration_loop": True,
+                      "detail": "Automation not evaluated in this "
+                                "verification-only cycle."}
+    else:
+      try:
         import injector_automation
         automation = injector_automation.evaluate()
-    except Exception as exc:
-        logger.exception("Injector automation failed; credits stand")
-        automation = {"enabled": None, "error_class": type(exc).__name__,
-                      "detail": "Automation failed; Injector credits "
-                                "are unaffected and nothing was retried "
-                                "blindly (claims resume next cycle)."}
+      except Exception as exc:
+          logger.exception("Injector automation failed; credits stand")
+          automation = {"enabled": None, "error_class": type(exc).__name__,
+                        "detail": "Automation failed; Injector credits "
+                                  "are unaffected and nothing was retried "
+                                  "blindly (claims resume next cycle)."}
     recon = reconciliation(balances=balances)
     for row, account in zip(rows, recon["accounts"]):
         account.update(per_account[row["account_id"]])

@@ -138,6 +138,10 @@ def validate_environment() -> str:
         if (os.getenv("MERCURY_PRODUCTION_ENABLED") or "").strip().lower() != "true":
             raise MercuryConfigError(
                 "Production refused: MERCURY_PRODUCTION_ENABLED=true is required.")
+        # Legacy sandbox/Transfer Plaid secrets stay forbidden. The
+        # separate PLAID_READONLY_* names are the one narrow exception:
+        # plaid_readonly.py can only read masked accounts/balance, is
+        # off by default, and contains no Transfer or Auth-number code.
         forbidden = [n for n in ("MERCURY_SANDBOX_TOKEN", "PLAID_SECRET",
                      "PLAID_SANBOX_SECRET", "PLAID_SANDBOX_SECRET",
                      "PLAID_PRODUCTION_SECRET", "PLAID_ACCESS_TOKEN")
@@ -202,12 +206,43 @@ def cents_to_dollars(cents: int) -> float:
 
 
 def dollars_to_cents(value) -> int:
-    # Decimal, not float * 100: cent-exact well past 32-bit cents, so a
-    # very large balance is held exactly (all money columns are BIGINT;
-    # SQLite gives BIGINT integer affinity, i.e. signed 64-bit).
-    from decimal import Decimal, ROUND_HALF_UP
-    return int((Decimal(str(value)) * 100).quantize(
-        Decimal("1"), rounding=ROUND_HALF_UP))
+    """Strict dollars -> cents. Parsing means reading correctly:
+    bool, missing, non-finite, sub-cent (0.999 is not 100c) and
+    out-of-BIGINT amounts are refused as unknown, never rounded or
+    defaulted to $0. Exact trailing zeros (1.100) are fine."""
+    from decimal import Decimal, InvalidOperation
+    if value is None or isinstance(value, bool) or not isinstance(
+            value, (int, float, str, Decimal)):
+        raise MercuryUnknown("Mercury amount is missing or malformed; "
+                             "balance unknown, not $0.")
+    try:
+        amount = value if isinstance(value, Decimal) else Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        raise MercuryUnknown("Mercury amount is malformed; unknown, not $0.")
+    cents = amount * 100
+    if (not amount.is_finite() or cents != cents.to_integral_value()
+            or abs(cents) > 2**63 - 1):
+        raise MercuryUnknown("Mercury amount is not exact BIGINT cents; "
+                             "unknown, not rounded.")
+    return int(cents)
+
+
+def _cents_or_none(value):
+    try:
+        return dollars_to_cents(value)
+    except MercuryUnknown:
+        return None
+
+
+def _list_field(data, name: str) -> list[dict]:
+    """A present empty list is a real answer; a missing/malformed
+    envelope is unknown, never an empty account/transaction list."""
+    rows = data.get(name) if isinstance(data, dict) else None
+    if not isinstance(rows, list) or not all(
+            isinstance(r, dict) for r in rows):
+        raise MercuryUnknown(f"Mercury returned no usable {name} list; "
+                             "unknown, not empty.")
+    return rows
 
 
 def _redact(text: str) -> str:
@@ -276,7 +311,7 @@ def _request(method: str, path: str, body: dict | None = None) -> dict:
 
 
 def get_accounts() -> list[dict]:
-    return _request("GET", "/accounts").get("accounts", [])
+    return _list_field(_request("GET", "/accounts"), "accounts")
 
 
 def create_transfer(source_id, destination_id, amount_cents, key) -> dict:
@@ -301,8 +336,9 @@ def list_transactions(account_id, *, start, end, limit=1000, offset=0) -> list[d
     from urllib.parse import urlencode
     query = urlencode({"limit": int(limit), "offset": int(offset),
                        "start": start, "end": end, "order": "asc"})
-    return _request("GET", f"/account/{account_id}/transactions?{query}"
-                    ).get("transactions", [])
+    return _list_field(_request(
+        "GET", f"/account/{account_id}/transactions?{query}"),
+        "transactions")
 
 
 def account_ref(account_id: str) -> str:
@@ -328,8 +364,9 @@ def public_account(a: dict) -> dict:
                 a.get("canSendRealTimePayments")
                 if isinstance(a.get("canSendRealTimePayments"), bool)
                 else None),
-            "available_balance_cents": dollars_to_cents(a.get("availableBalance", 0)),
-            "current_balance_cents": dollars_to_cents(a.get("currentBalance", 0))}
+            # Missing/malformed balance is null (unknown), never $0.
+            "available_balance_cents": _cents_or_none(a.get("availableBalance")),
+            "current_balance_cents": _cents_or_none(a.get("currentBalance"))}
 
 
 # --- storage -------------------------------------------------------------
@@ -681,6 +718,59 @@ def init_mercury_db() -> None:
                    UNIQUE (rule_id, trigger_key))""",
                  """CREATE INDEX IF NOT EXISTS injector_automation_events_rule
                     ON injector_automation_events (rule_id, created_at)"""],
+            # Ryan structure (ryan_structure.py): a signed webhook
+            # notice leaves one deduped verification request, checked
+            # by the next successful Injector cycle; it credits and
+            # moves nothing. Invoice links name one verified Mercury
+            # invoice and one deposit intent; a receipt uses the link
+            # only after that intent settles by a real Injector credit.
+            14: ["""CREATE TABLE IF NOT EXISTS injector_verification_requests (
+                   event_id TEXT PRIMARY KEY,
+                   event_type TEXT NOT NULL,
+                   resource_id_masked TEXT,
+                   status TEXT NOT NULL,
+                   requested_at TEXT NOT NULL,
+                   verified_at TEXT)""",
+                 """CREATE TABLE IF NOT EXISTS mercury_invoice_deposit_links (
+                   invoice_id TEXT PRIMARY KEY,
+                   invoice_number TEXT,
+                   deposit_intent_key TEXT NOT NULL UNIQUE,
+                   created_at TEXT NOT NULL)""",
+                 """CREATE TABLE IF NOT EXISTS plaid_readonly_source_checks (
+                   check_id TEXT PRIMARY KEY,
+                   plaid_environment TEXT NOT NULL,
+                   account_ref TEXT,
+                   account_mask TEXT,
+                   amount_cents BIGINT NOT NULL,
+                   available_cents BIGINT,
+                   currency TEXT,
+                   result TEXT NOT NULL,
+                   detail TEXT NOT NULL,
+                   checked_at TEXT NOT NULL)""",
+                 """CREATE TABLE IF NOT EXISTS mercury_invoice_plaid_checks (
+                   invoice_id TEXT PRIMARY KEY,
+                   check_id TEXT NOT NULL UNIQUE,
+                   created_at TEXT NOT NULL)"""],
+            # Dual-layer ledger (journal_chart.py / dual_ledger.py):
+            # persisted double-entry lines, written by the single
+            # ledger writer in the same transaction as each entry.
+            # db.init_db creates the same table IF NOT EXISTS (sandbox
+            # writers never init Mercury); this records the version.
+            # Backfill derives lines only from existing entries.
+            15: ["""CREATE TABLE IF NOT EXISTS journal_lines (
+                   line_id TEXT PRIMARY KEY,
+                   ledger_entry_id TEXT NOT NULL,
+                   ledger_account_id TEXT NOT NULL,
+                   line_no INTEGER NOT NULL,
+                   account_code TEXT NOT NULL,
+                   mercury_account_ref TEXT,
+                   debit_cents BIGINT NOT NULL CHECK (debit_cents >= 0),
+                   credit_cents BIGINT NOT NULL CHECK (credit_cents >= 0),
+                   created_at TEXT NOT NULL,
+                   CHECK ((debit_cents > 0) <> (credit_cents > 0)),
+                   UNIQUE (ledger_entry_id, line_no))""",
+                 """CREATE INDEX IF NOT EXISTS journal_lines_account
+                    ON journal_lines (ledger_account_id, account_code)"""],
         }
         for version in sorted(migrations):
             if version not in applied:
@@ -853,7 +943,7 @@ def _compatible_pair(accounts: list[dict]) -> tuple[dict, dict]:
             "(same routing number).")
     def rank(pair):
         src, dst = pair
-        balance = dollars_to_cents(src.get("availableBalance", 0))
+        balance = _cents_or_none(src.get("availableBalance")) or 0  # rank only
         return (balance < 100, src.get("kind") != "checking", -balance,
                 dst.get("kind") != "savings", src["id"], dst["id"])
     return min(pairs, key=rank)
@@ -1299,7 +1389,8 @@ def create_job(key: str, amount_cents: int, *,
         # never credit production (db.insert_ledger_entry authority).
         db.insert_ledger_entry(
             cur, f"mercury_{mercury_env()}", -amount_cents,
-             f"MERCURY_{mercury_env().upper()}_QUEUED", f"mercury:{key}", now)
+             f"MERCURY_{mercury_env().upper()}_QUEUED", f"mercury:{key}", now,
+             mercury_account_id=source_id)
         cur.execute(db.q(
             "INSERT INTO mercury_holds (idempotency_key, environment, "
             "amount_cents, status, job_status, created_at, updated_at, "

@@ -24,21 +24,25 @@ import time
 from collections import defaultdict, deque
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
 import db
 import deposit_intents
 import deposit_providers
+import dual_ledger
 import fiat_proof
 import injector
 import injector_automation
+import integration_loop
 import mercury
 import mercury_services
 import mercury_worker
 import money_sources
 import movements
+import plaid_readonly
 import reconciliation
+import ryan_structure
 import stripe_depositor
 import tasks
 
@@ -1359,3 +1363,179 @@ async def mercury_fiat_proof():
         return fiat_proof.report()
     except mercury.MercuryConfigError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
+
+
+# --- Ryan structure: journal, receipts, invoice link, readiness -------
+# Bookkeeping and proof only. No manual cash entry and no
+# email reading, no gate/rule/rail change, no money moved. The invoice
+# link reaches Mercury only through the existing INVOICES_ENABLED gate.
+
+def _structure_errors(fn):
+    try:
+        return fn()
+    except ryan_structure.StructureError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    except mercury.MercuryConfigError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+
+
+@app.get("/v1/mercury/ryan-structure",
+         dependencies=[Depends(require_operator)])
+async def mercury_ryan_structure():
+    """Four doors and exact missing pieces. Zero provider calls."""
+    _mercury_guard()
+    return _structure_errors(ryan_structure.structure)
+
+
+@app.get("/v1/mercury/journal", dependencies=[Depends(require_operator)])
+async def mercury_journal(limit: int = 500, offset: int = 0):
+    """One page of the persisted double-entry journal; SQL totals."""
+    _mercury_guard()
+    return _structure_errors(
+        lambda: ryan_structure.journal(limit, offset))
+
+
+@app.get("/v1/mercury/journal.csv",
+         dependencies=[Depends(require_operator)])
+async def mercury_journal_csv(limit: int = 500, offset: int = 0):
+    _mercury_guard()
+    return PlainTextResponse(
+        _structure_errors(
+            lambda: ryan_structure.journal_csv(limit, offset)),
+        media_type="text/csv")
+
+
+@app.get("/v1/mercury/receipts/{transaction_id}",
+         dependencies=[Depends(require_operator)])
+async def mercury_receipt(transaction_id: str):
+    """Receipt only for a settled Injector credit; pending refused."""
+    _mercury_guard()
+    found = _structure_errors(
+        lambda: ryan_structure.receipt(transaction_id))
+    if found is None:
+        raise HTTPException(status_code=404,
+                            detail="No such Mercury deposit record.")
+    return found
+
+
+@app.get("/v1/mercury/verification-requests",
+         dependencies=[Depends(require_operator)])
+async def mercury_verification_requests(limit: int = 100):
+    """Webhook notices waiting for, or checked by, an Injector cycle."""
+    _mercury_guard()
+    return {"requests": _structure_errors(
+        lambda: ryan_structure.verification_requests(limit))}
+
+
+class InvoiceLinkRequest(BaseModel):
+    deposit_intent_key: str = Field(min_length=1, max_length=128)
+
+
+@app.post("/v1/mercury/invoices/{invoice_id}/link-deposit-intent",
+          dependencies=[Depends(require_operator)])
+def mercury_invoice_link(invoice_id: str,
+                               payload: InvoiceLinkRequest):
+    """Link a gate-verified invoice to one deposit intent. No credit."""
+    _mercury_guard()
+    return _movement_errors(lambda: _structure_errors(
+        lambda: ryan_structure.link_invoice(
+            invoice_id, payload.deposit_intent_key)))
+
+
+# --- Plaid read-only: the eyes, never the hands ------------------------
+# OFF by default. Masked accounts/balance and a source check only; no
+# Transfer/Auth-number code, no ledger credit, no external hold, and
+# nothing is marked paid or settled. Dollars still move only when the
+# source bank or payer pays Mercury.
+
+def _plaid_readonly_errors(fn):
+    try:
+        return fn()
+    except plaid_readonly.PlaidReadOnlyError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except plaid_readonly.PlaidReadFailed as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+    except mercury.MercuryConfigError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+
+
+@app.get("/v1/mercury/plaid-readonly/status",
+         dependencies=[Depends(require_operator)])
+async def plaid_readonly_status():
+    """Gate and configuration names only. Zero Plaid calls."""
+    _mercury_guard()
+    return _plaid_readonly_errors(plaid_readonly.status)
+
+
+@app.get("/v1/mercury/plaid-readonly/accounts",
+         dependencies=[Depends(require_operator)])
+def plaid_readonly_accounts():
+    """Masked source accounts, when the read-only gate is on."""
+    _mercury_guard()
+    return _plaid_readonly_errors(plaid_readonly.accounts)
+
+
+@app.get("/v1/mercury/plaid-readonly/balances",
+         dependencies=[Depends(require_operator)])
+def plaid_readonly_balances():
+    """Masked balances. Information only, never a Blaze credit."""
+    _mercury_guard()
+    return _plaid_readonly_errors(plaid_readonly.balances)
+
+
+class PlaidSourceCheckRequest(BaseModel):
+    amount_cents: int = Field(gt=0, le=2**63 - 1, strict=True)
+    account_ref: str | None = Field(default=None, max_length=64)
+
+
+@app.post("/v1/mercury/plaid-readonly/source-check",
+          dependencies=[Depends(require_operator)])
+def plaid_readonly_source_check(payload: PlaidSourceCheckRequest):
+    """Enough / not enough / unknown; failed reads stay unknown."""
+    _mercury_guard()
+    return _plaid_readonly_errors(
+        lambda: plaid_readonly.source_check(
+            payload.amount_cents, payload.account_ref))
+
+
+# --- Integration loop: keep looking, never invent ----------------------
+# One verification/bookkeeping cycle. No rules evaluated, no invoice
+# sent, no hold queued, no worker called, no money moved. At $0 it
+# reports $0 cleanly; dollars enter only when a bank/payer pays Mercury.
+
+@app.get("/v1/mercury/integration-loop/status",
+         dependencies=[Depends(require_operator)])
+async def integration_loop_status():
+    """Local loop state and doors. Zero provider calls."""
+    _mercury_guard()
+    return _structure_errors(integration_loop.status)
+
+
+@app.post("/v1/mercury/integration-loop/run-once",
+          dependencies=[Depends(require_operator)])
+def integration_loop_run_once():
+    """Plaid eyes -> notices -> Injector -> journal -> receipts."""
+    _mercury_guard()
+    return _structure_errors(integration_loop.run_once)
+
+
+# --- Gelgem's dual-layer ledger: native balance + track tracking ------
+# Read-only local views (plus the idempotent journal backfill). Zero
+# provider calls, no gate/rule/rail change, no money moved.
+
+@app.get("/v1/mercury/dual-ledger",
+         dependencies=[Depends(require_operator)])
+async def mercury_dual_ledger():
+    """Layer 1 balance + journal, layer 2 tracking, orchestration."""
+    _mercury_guard()
+    return _structure_errors(dual_ledger.status)
+
+
+@app.get("/v1/mercury/dual-ledger/tracking",
+         dependencies=[Depends(require_operator)])
+async def mercury_dual_ledger_tracking(limit: int = 100,
+                                       offset: int = 0):
+    """Layer 2: one bounded, masked page across all tracking tables."""
+    _mercury_guard()
+    return _structure_errors(
+        lambda: dual_ledger.tracking(limit, offset))
