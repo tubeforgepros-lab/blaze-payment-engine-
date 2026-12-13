@@ -288,7 +288,7 @@ def get_conn():
     if url:
         import psycopg
 
-        return psycopg.connect(url)
+        return psycopg.connect(url, connect_timeout=10)
     conn = sqlite3.connect(sqlite_path(), timeout=30, isolation_level=None)
     conn.execute("PRAGMA foreign_keys = ON")
     return conn
@@ -305,6 +305,15 @@ def _begin(conn) -> None:
         conn.execute("BEGIN IMMEDIATE")
 
 
+def _lock_init(conn, cur) -> None:
+    # One initializer at a time: concurrent first boots otherwise race
+    # CREATE/ALTER migrations on Postgres (and DDL on SQLite).
+    if database_url():
+        cur.execute("SELECT pg_advisory_xact_lock(727281)")
+    else:
+        _begin(conn)
+
+
 def _lock_pool(cur) -> None:
     if database_url():
         cur.execute(
@@ -319,6 +328,7 @@ def init_db() -> None:
     conn = get_conn()
     try:
         cur = conn.cursor()
+        _lock_init(conn, cur)
         cur.execute(
             """CREATE TABLE IF NOT EXISTS ledger_accounts (
                    account_id TEXT PRIMARY KEY,
@@ -657,7 +667,7 @@ def reconciliation_summary() -> dict:
         row = cur.fetchone()
         return {"pool_balance_cents": row[0] if row else 0,
                 "by_status": by_status,
-                "needs_attention": [j["idempotency_key"] for j in list_jobs((UNKNOWN,))]}
+                "needs_attention": [j["idempotency_key"] for j in list_jobs((UNKNOWN, SUBMITTING))]}
     finally:
         conn.close()
 

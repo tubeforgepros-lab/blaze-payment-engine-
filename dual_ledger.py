@@ -84,7 +84,7 @@ def tracking(limit: int = 100, offset: int = 0) -> dict:
     """Layer 2, one bounded page, masked IDs, opaque account refs."""
     _require_production()
     limit = max(1, min(int(limit), 500))
-    offset = max(0, int(offset))
+    offset = max(0, min(int(offset), 2**63 - 1))
     conn = db.get_conn()
     try:
         cur = conn.cursor()

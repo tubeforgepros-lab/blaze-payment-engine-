@@ -124,8 +124,10 @@ def _mask_recipient(r: dict) -> dict:
 def _check_address(address):
     if address is None:
         return
+    if not isinstance(address, dict):
+        raise MovementError("Address must be an object.")
     missing = [k for k in ("address1", "city", "region", "postalCode",
-                           "country") if not (address or {}).get(k)]
+                           "country") if not address.get(k)]
     if missing:
         raise MovementError(f"Address is missing {missing}.")
 
@@ -154,14 +156,18 @@ def create_recipient(body: dict):
                "electronicRoutingInfo", "domesticWireRoutingInfo",
                "realTimePaymentRoutingInfo", "checkInfo", "requireApproval")
     body = {k: v for k, v in (body or {}).items() if k in allowed}
-    if not 1 <= len(str(body.get("name") or "")) <= 299:
+    if not isinstance(body.get("name"), str) \
+            or not 1 <= len(body["name"]) <= 299:
         raise MovementError("name (1-299 characters) is required.")
-    if not isinstance(body.get("emails"), list) or not body["emails"]:
+    if (not isinstance(body.get("emails"), list) or not body["emails"]
+            or any(not isinstance(e, str) for e in body["emails"])):
         raise MovementError("emails (a non-empty array) is required.")
     for field in _ROUTING:
         info = body.get(field)
         if info is None:
             continue
+        if not isinstance(info, dict):
+            raise MovementError(f"{field} must be an object.")
         if not (info.get("accountNumber") and info.get("routingNumber")):
             raise MovementError(f"{field} needs accountNumber and "
                                 "routingNumber.")
@@ -170,7 +176,9 @@ def create_recipient(body: dict):
             raise MovementError("electronicAccountType is not a documented "
                                 "Mercury account type.")
         _check_address(info.get("address"))
-    if body.get("checkInfo"):
+    if body.get("checkInfo") is not None:
+        if not isinstance(body["checkInfo"], dict):
+            raise MovementError("checkInfo must be an object.")
         _check_address(body["checkInfo"].get("address"))
     # Pass-through only: bank numbers are in this one request, never in
     # our database, logs or response (masked below, 202 included).
@@ -361,12 +369,29 @@ def create_invoice(body: dict):
     missing = [k for k in required if body.get(k) is None]
     if missing:
         raise MovementError(f"Invoice is missing {missing}.")
-    for item in body["lineItems"] or []:
-        if not all(k in item for k in ("name", "unitPrice", "quantity")):
+    if not isinstance(body["lineItems"], list) or not body["lineItems"]:
+        raise MovementError("lineItems must not be empty.")
+    for item in body["lineItems"]:
+        if not isinstance(item, dict) or not all(
+                k in item for k in ("name", "unitPrice", "quantity")):
             raise MovementError("Each lineItem needs name, unitPrice, "
                                 "quantity.")
-    if not body["lineItems"]:
-        raise MovementError("lineItems must not be empty.")
+        price, qty = item["unitPrice"], item["quantity"]
+        cents = (mercury._cents_or_none(price)
+                 if isinstance(price, (int, float))
+                 and not isinstance(price, bool) else None)
+        if (not isinstance(item["name"], str) or not item["name"]
+                or cents is None or cents <= 0
+                or not isinstance(qty, (int, float))
+                or isinstance(qty, bool) or qty != qty
+                or qty in (float("inf"), float("-inf")) or qty <= 0):
+            raise MovementError("Each lineItem needs a name, a positive "
+                                "exact-cent unitPrice and a positive "
+                                "quantity.")
+    for field in ("creditCardEnabled", "achDebitEnabled",
+                  "useRealAccountNumber"):
+        if not isinstance(body[field], bool):
+            raise MovementError(f"{field} must be true or false.")
     # Optional Plaid read-only eyes: require/record a fresh masked
     # source check before preparing this invoice. The check is not a
     # hold, payment or credit, no payer is invented, and DontSend
@@ -434,7 +459,7 @@ def receive_webhook(raw: bytes, signature: str | None, *, now=None) -> dict:
     expected = hmac.new(secret.encode(),
                         timestamp.encode() + b"." + raw,
                         hashlib.sha256).hexdigest()
-    if not given or not hmac.compare_digest(expected, given):
+    if not given or not hmac.compare_digest(expected.encode(), given.encode()):
         raise MovementError("Invalid webhook signature.")
     try:
         payload = json.loads(raw.decode() or "{}")

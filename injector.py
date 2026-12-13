@@ -347,6 +347,15 @@ def _apply(txn: dict, source_id: str) -> tuple[str, bool]:
                 outcome = "amount_mismatch"
                 logger.warning("Injector: applied transaction %s amount changed",
                                mercury.mask(txn_id))
+            elif not (stored_status == d["applied"] and status == "sent"
+                      or stored_status == REVERSED and status in _DEAD
+                      or stored_status == OWN_TRANSFER):
+                # Reversed/dead money reappearing, applied money going
+                # back to pending, or any other flip: never silently
+                # clean, never rewritten on a guess.
+                outcome = "status_mismatch"
+                logger.warning("Injector: transaction %s status flip %s/%s",
+                               mercury.mask(txn_id), stored_status, status)
         conn.commit()
         return outcome, settled
     except Exception:

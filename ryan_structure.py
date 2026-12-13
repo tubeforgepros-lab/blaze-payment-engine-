@@ -109,13 +109,24 @@ def journal_totals() -> dict:
             "COALESCE(SUM(credit_cents), 0) FROM journal_lines "
             "WHERE ledger_account_id = ?"), ("mercury_production",))
         journaled, lines, debits, credits = (int(x) for x in cur.fetchone())
+        # Per entry, not just aggregates: swapped journal pairs or a
+        # pair for the wrong amount must not read as balanced.
         cur.execute(db.q(
-            "SELECT COUNT(*) FROM (SELECT ledger_entry_id FROM "
-            "journal_lines WHERE ledger_account_id = ? "
-            "GROUP BY ledger_entry_id HAVING COUNT(*) <> 2 OR "
-            "SUM(debit_cents) <> SUM(credit_cents)) t"),
-            ("mercury_production",))
+            "SELECT COUNT(*) FROM ledger_entries e JOIN ("
+            "SELECT ledger_entry_id, COUNT(*) n, SUM(debit_cents) d, "
+            "SUM(credit_cents) c FROM journal_lines "
+            "WHERE ledger_account_id = ? GROUP BY ledger_entry_id) j "
+            "ON j.ledger_entry_id = e.entry_id "
+            "WHERE e.account_id = ? AND (j.n <> 2 OR j.d <> j.c "
+            "OR j.d <> ABS(e.amount_cents))"),
+            ("mercury_production", "mercury_production"))
         unbalanced = int(cur.fetchone()[0])
+        cur.execute(db.q(
+            "SELECT COUNT(DISTINCT ledger_entry_id) FROM journal_lines "
+            "WHERE ledger_account_id = ? AND ledger_entry_id NOT IN "
+            "(SELECT entry_id FROM ledger_entries WHERE account_id = ?)"),
+            ("mercury_production", "mercury_production"))
+        orphans = int(cur.fetchone()[0])
         cur.execute(db.q(
             "SELECT kind, COUNT(*) FROM ledger_entries WHERE "
             "account_id = ? GROUP BY kind"), ("mercury_production",))
@@ -128,11 +139,11 @@ def journal_totals() -> dict:
             "entries_missing_lines": missing, "lines_total": lines,
             "total_debit_cents": debits, "total_credit_cents": credits,
             "ledger_abs_cents": ledger_cents,
-            "unbalanced_entries": unbalanced,
+            "unbalanced_entries": unbalanced, "orphan_journal_entries": orphans,
             "unknown_kinds": unknown,
             "unknown_kind_entries": sum(unknown.values()),
             "balanced": bool(not missing and not unknown
-                             and not unbalanced and debits == credits
+                             and not unbalanced and not orphans and debits == credits
                              and debits == ledger_cents),
             "balanced_by_construction": True, "matches_bank": None,
             "truncated": False, "totals_source": "SQL aggregates over "
@@ -143,7 +154,7 @@ def journal(limit: int = 500, offset: int = 0) -> dict:
     """One bounded page of the persisted double-entry journal."""
     totals = journal_totals()
     limit = max(1, min(int(limit), 2000))
-    offset = max(0, int(offset))
+    offset = max(0, min(int(offset), 2**63 - 1))
     conn = db.get_conn()
     try:
         cur = conn.cursor()

@@ -122,7 +122,7 @@ def _missing(doors: dict, held_cents: int, injector_result=None) -> list[str]:
 
 BAD_OUTCOMES = ("malformed_transaction", "unknown_status",
                 "direction_mismatch", "account_mismatch",
-                "amount_mismatch")
+                "amount_mismatch", "status_mismatch")
 
 
 def _source_plaid(fresh_read=None) -> dict:

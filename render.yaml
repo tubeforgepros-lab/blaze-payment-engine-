@@ -1,8 +1,10 @@
+# SANDBOX service only. Production is the separate render.production.yaml
+# template; never put production secrets in this service.
 services:
   - type: web
     name: blaze-payment-engine
     env: python
-    buildCommand: pip install -r requirements.txt
+    buildCommand: pip install --require-hashes -r requirements.lock
     startCommand: uvicorn server:app --host 0.0.0.0 --port $PORT
     healthCheckPath: /health
     envVars:
@@ -12,6 +14,16 @@ services:
         value: sandbox
       - key: MAX_PAYOUT_CENTS
         value: "10000"
+      - key: BLAZE_RATE_LIMIT_PER_MINUTE
+        value: "60"
+      # Mercury sandbox in the same sandbox service (README); transfers
+      # stay off until the owner's explicit $1 drill approval.
+      - key: MERCURY_ENV
+        value: sandbox
+      - key: MERCURY_TRANSFERS_ENABLED
+        value: "false"
+      - key: MERCURY_MAX_TRANSFER_CENTS
+        value: "1000"
       # Set in the host secret store. A managed Postgres DATABASE_URL is
       # required for any shared deployment; SQLite is local-dev only.
       - key: DATABASE_URL
@@ -27,4 +39,11 @@ services:
       - key: PLAID_ACCOUNT_ID
         sync: false
       - key: PLAID_LEGAL_NAME
+        sync: false
+      - key: MERCURY_SANDBOX_TOKEN
+        sync: false
+      # Optional pair; both only if automatic sandbox setup is not wanted.
+      - key: MERCURY_SOURCE_ACCOUNT_ID
+        sync: false
+      - key: MERCURY_DESTINATION_ACCOUNT_ID
         sync: false

@@ -224,22 +224,32 @@ def _request(method: str, path: str, body: dict | None = None,
         req.add_header("Idempotency-Key", idempotency_key[:255])
     try:
         with urllib.request.urlopen(req, timeout=15) as resp:
-            return json.loads(resp.read().decode() or "{}")
+            data = json.loads(resp.read().decode() or "{}")
+        if not isinstance(data, dict):
+            raise StripeUnknown("Stripe response is not a JSON object. "
+                                "Outcome unknown; retry only with the "
+                                "same idempotency key.")
+        return data
     except urllib.error.HTTPError as exc:
         raw = exc.read().decode(errors="replace")[:500]
         key = os.getenv("STRIPE_SECRET_KEY") or ""
         if key:
             raw = raw.replace(key, "[redacted]")
         try:
-            detail = json.loads(raw).get("error", {}).get("message") or raw
+            parsed = json.loads(raw)
+            error = parsed.get("error") if isinstance(parsed, dict) else None
+            detail = (error.get("message") if isinstance(error, dict)
+                      else None) or raw
         except ValueError:
             detail = raw
-        if exc.code == 429 or exc.code >= 500:
+        if exc.code in (408, 409, 429) or exc.code >= 500:
             raise StripeUnknown(
                 f"Stripe {exc.code}: {detail}. Outcome unknown; retry "
                 "only with the same idempotency key.") from None
         raise StripeRejected(f"Stripe {exc.code}: {detail}") from None
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+    except StripeUnknown:
+        raise
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
         raise StripeUnknown(
             f"Stripe network error ({type(exc).__name__}). Outcome "
             "unknown; retry only with the same idempotency key.") from None
@@ -349,6 +359,12 @@ def create_deposit(key: str, amount_cents: int,
             "verification_method": "automatic"}}
     session = _request("POST", "/v1/checkout/sessions", body,
                        idempotency_key=f"blaze-checkout-{key}")
+    if (not isinstance(session, dict)
+            or not isinstance(session.get("id"), str) or not session["id"]
+            or not isinstance(session.get("url"), str) or not session["url"]):
+        raise StripeUnknown("Stripe Checkout response not recognised; "
+                            "no deposit row recorded. Retry only with "
+                            "the same idempotency key.")
     now = db._now()
     conn = db.get_conn()
     try:
@@ -404,9 +420,11 @@ def _set_deposit(cur, key, status_, *, payment_intent=None, fee=None,
         "fee_cents = COALESCE(?, fee_cents), "
         "net_cents = COALESCE(?, net_cents), "
         "failure_reason = COALESCE(?, failure_reason), updated_at = ? "
-        "WHERE idempotency_key = ? AND status != 'MERCURY_CREDITED'"),
+        "WHERE idempotency_key = ? AND status != 'MERCURY_CREDITED' "
+        "AND NOT (status = 'SUCCEEDED' AND ? IN "
+        "('PROCESSING','FAILED','AWAITING_PAYMENT','EXPIRED','CANCELLED'))"),
         (status_, payment_intent, fee, net,
-         failure[:300] if failure else None, db._now(), key))
+         failure[:300] if failure else None, db._now(), key, status_))
 
 
 def sync_deposit(key: str) -> dict | None:
@@ -444,12 +462,19 @@ def sync_deposit(key: str) -> dict | None:
                "requires_payment_method": "AWAITING_PAYMENT",
                "requires_action": "AWAITING_PAYMENT",
                "requires_confirmation": "AWAITING_PAYMENT",
-               "canceled": "CANCELLED"}.get(pi.get("status"), "PROCESSING")
+               "canceled": "CANCELLED"}.get(
+                   pi.get("status") if isinstance(pi, dict) else None)
+    if status_ is None:
+        return get_deposit(key)  # unrecognised: never guess PROCESSING
     charge = pi.get("latest_charge")
     bt = charge.get("balance_transaction") if isinstance(charge, dict) else None
     fee = bt.get("fee") if isinstance(bt, dict) else None
     net = bt.get("net") if isinstance(bt, dict) else None
-    err = (pi.get("last_payment_error") or {}).get("message")
+    fee = fee if isinstance(fee, int) and not isinstance(fee, bool) else None
+    net = net if isinstance(net, int) and not isinstance(net, bool) else None
+    last_error = pi.get("last_payment_error")
+    err = last_error.get("message") if isinstance(last_error, dict) else None
+    err = err if isinstance(err, str) else None
     if err and status_ == "AWAITING_PAYMENT":
         status_ = "FAILED"
     conn = db.get_conn()
@@ -485,7 +510,11 @@ def _iso(epoch) -> str | None:
 
 
 def _upsert_payout(cur, payout: dict, env: str, key=None) -> None:
-    if not payout.get("id") or not isinstance(payout.get("amount"), int):
+    if (not isinstance(payout, dict)
+            or not isinstance(payout.get("id"), str) or not payout["id"]
+            or not isinstance(payout.get("amount"), int)
+            or isinstance(payout["amount"], bool)
+            or not 0 < payout["amount"] <= 2**63 - 1):
         return
     now = db._now()
     cur.execute(db.q(
@@ -554,6 +583,12 @@ def create_manual_payout(key: str, amount_cents: int,
                       {"amount": amount_cents, "currency": "usd",
                        "metadata": {"blaze_manual_payout": key}},
                       idempotency_key=f"blaze-payout-{key}")
+    if (not isinstance(payout, dict)
+            or not isinstance(payout.get("id"), str) or not payout["id"]
+            or payout.get("amount") != amount_cents):
+        raise StripeUnknown("Stripe payout response not recognised; "
+                            "no payout row recorded. Retry only with "
+                            "the same idempotency key.")
     conn = db.get_conn()
     try:
         cur = conn.cursor()
@@ -597,7 +632,7 @@ def verify_signature(raw: bytes, header: str | None, *,
         raise StripeError("Stripe webhook timestamp outside tolerance.")
     expected = hmac.new(secret.encode(), f"{ts}.".encode() + raw,
                         hashlib.sha256).hexdigest()
-    if not any(hmac.compare_digest(expected, v) for v in parts["v1"]):
+    if not any(hmac.compare_digest(expected.encode(), v.encode()) for v in parts["v1"]):
         raise StripeError("Stripe webhook signature mismatch.")
 
 
@@ -621,12 +656,18 @@ def receive_webhook(raw: bytes, header: str | None) -> dict:
         event = json.loads(raw.decode())
     except (ValueError, UnicodeDecodeError):
         raise StripeError("Webhook body is not JSON.") from None
-    event_id, event_type = event.get("id"), str(event.get("type") or "")
-    if not event_id:
+    if not isinstance(event, dict):
+        raise StripeError("Webhook body is not an object.")
+    event_id = event.get("id")
+    event_type = event.get("type") if isinstance(event.get("type"), str) else ""
+    if not isinstance(event_id, str) or not event_id:
         raise StripeError("Webhook event has no id.")
-    if bool(event.get("livemode")) != (stripe_env() == "live"):
+    if not isinstance(event.get("livemode"), bool) \
+            or event["livemode"] != (stripe_env() == "live"):
         raise StripeError("Webhook livemode does not match STRIPE_ENV.")
-    obj = (event.get("data") or {}).get("object") or {}
+    data = event.get("data")
+    obj = data.get("object") if isinstance(data, dict) else None
+    obj = obj if isinstance(obj, dict) else {}
     mercury.init_mercury_db()
     conn = db.get_conn()
     try:
@@ -645,8 +686,11 @@ def receive_webhook(raw: bytes, header: str | None) -> dict:
         if event_type.startswith("payout."):
             _upsert_payout(cur, obj, stripe_env())
         else:
-            key = ((obj.get("metadata") or {}).get("blaze_deposit_intent")
+            metadata = obj.get("metadata")
+            key = ((metadata.get("blaze_deposit_intent")
+                    if isinstance(metadata, dict) else None)
                    or obj.get("client_reference_id"))
+            key = key if isinstance(key, str) else None
             if not key:  # fall back to IDs Blaze already recorded
                 cur.execute(db.q(
                     "SELECT idempotency_key FROM stripe_deposits WHERE "
@@ -667,7 +711,10 @@ def receive_webhook(raw: bytes, header: str | None) -> dict:
                     payment_intent=pi if isinstance(pi, str) else
                     obj.get("id") if event_type.startswith("payment_intent.")
                     else None,
-                    failure=(obj.get("last_payment_error") or {}).get("message"))
+                    failure=(obj["last_payment_error"].get("message")
+                             if isinstance(obj.get("last_payment_error"), dict)
+                             and isinstance(obj["last_payment_error"].get("message"), str)
+                             else None))
         conn.commit()
         return {"received": True, "duplicate": False, "type": event_type,
                 "credits_ledger": False}

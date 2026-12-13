@@ -54,16 +54,25 @@ def sync_job(key: str) -> dict | None:
     except Exception:
         logger.exception("Status sync failed for %s; leaving job untouched", key)
         return job
-    if not transfer:
+    if not isinstance(transfer, dict) or not transfer:
         return job  # no provider evidence; never guess
 
-    # Evidence must be about this job and this amount.
+    # Evidence must name a transfer, be about this job, and carry
+    # this exact amount; missing fields are not evidence.
     known_id = job.get("provider_transfer_id")
-    if known_id and transfer.get("id") and transfer["id"] != known_id:
+    if not isinstance(transfer.get("id"), str) or not transfer["id"]:
+        logger.warning("Transfer evidence without an ID for %s", key)
+        return job
+    if known_id and transfer["id"] != known_id:
         logger.warning("Transfer ID mismatch for %s; manual review", key)
         return job
-    amount = transfer.get("amount")
-    if amount is not None and str(amount) != tasks.cents_to_amount(job["amount_cents"]):
+    known_auth = job.get("provider_authorization_id")
+    if (transfer.get("authorization_id") is not None
+            and (not isinstance(transfer["authorization_id"], str)
+                 or known_auth and transfer["authorization_id"] != known_auth)):
+        logger.warning("Authorization ID mismatch for %s; manual review", key)
+        return job
+    if str(transfer.get("amount")) != tasks.cents_to_amount(job["amount_cents"]):
         logger.warning("Transfer amount mismatch for %s; manual review", key)
         return job
 
@@ -77,7 +86,8 @@ def sync_job(key: str) -> dict | None:
         logger.warning("Refusing %s -> %s for %s", job["status"], target, key)
         return job
 
-    failure = transfer.get("failure_reason") or {}
+    failure = transfer.get("failure_reason")
+    failure = failure if isinstance(failure, dict) else {}
     reason = None
     if target in _RELEASES:
         code = failure.get("ach_return_code") or failure.get("description") or ""

@@ -111,8 +111,8 @@ def _positive_env(name, default):
         value = int(raw)
     except ValueError:
         raise MercuryConfigError(f"{name} is not an integer.")
-    if value <= 0:
-        raise MercuryConfigError(f"{name} must be positive.")
+    if value <= 0 or value > 2**63 - 1:
+        raise MercuryConfigError(f"{name} must be positive BIGINT.")
     return value
 
 
@@ -197,7 +197,7 @@ def _token() -> str:
 
 
 def mask(value: str | None) -> str | None:
-    return f"...{value[-4:]}" if value else None
+    return f"...{value[-4:]}" if isinstance(value, str) and value else None
 
 
 def cents_to_dollars(cents: int) -> float:
@@ -296,7 +296,11 @@ def _request(method: str, path: str, body: dict | None = None) -> dict:
                  "Accept": "application/json"})
     try:
         with urllib.request.urlopen(req, timeout=20) as resp:
-            return json.loads(resp.read().decode() or "{}")
+            data = json.loads(resp.read().decode() or "{}")
+        if not isinstance(data, dict):
+            raise MercuryUnknown("Mercury response is not a JSON object; "
+                                 "outcome unknown, never guessed.")
+        return data
     except urllib.error.HTTPError as exc:
         try:
             detail = _error_detail(exc.read().decode(errors="replace"))
@@ -306,6 +310,8 @@ def _request(method: str, path: str, body: dict | None = None) -> dict:
         if exc.code in (400, 401, 403, 404, 422):
             raise MercuryRejected(message)
         raise MercuryUnknown(message)
+    except MercuryUnknown:
+        raise
     except Exception as exc:
         raise MercuryUnknown(f"Mercury request outcome unknown: {type(exc).__name__}")
 
@@ -376,6 +382,7 @@ def init_mercury_db() -> None:
     conn = db.get_conn()
     try:
         cur = conn.cursor()
+        db._lock_init(conn, cur)
         cur.execute(
             """CREATE TABLE IF NOT EXISTS mercury_sandbox_config (
                    config_id TEXT PRIMARY KEY,
@@ -1578,4 +1585,4 @@ def reconciliation_summary() -> dict:
         conn.close()
     return {"environment": mercury_env(), "by_status": by,
             "daily_total_cents": daily, "daily_max_cents": daily_max_cents(),
-            "needs_attention": list_jobs((UNKNOWN, FAILED), 50)}
+            "needs_attention": list_jobs((UNKNOWN, FAILED, SUBMITTING), 50)}

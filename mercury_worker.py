@@ -47,14 +47,33 @@ _BAD = {"failed": mercury.FAILED, "cancelled": mercury.FAILED,
 
 
 def _status_from_legs(statuses: list[str]) -> str | None:
+    # Any unrecognised leg, or sent contradicted by a dead leg, is
+    # ambiguity, not evidence: never settle or release on it.
+    if not statuses or any(s not in _BAD and s not in ("sent", "pending")
+                           for s in statuses):
+        return None
+    if any(s in _BAD for s in statuses) and "sent" in statuses:
+        return None
     for s in statuses:
         if s in _BAD:
             return _BAD[s]
-    if statuses and all(s == "sent" for s in statuses):
+    if all(s == "sent" for s in statuses):
         return mercury.SETTLED
-    if any(s == "pending" for s in statuses):
-        return mercury.SUBMITTED
-    return None  # unrecognised: never guess
+    return mercury.SUBMITTED
+
+
+def _legs_evidence(legs, amount_cents) -> bool:
+    """Both legs are objects with non-empty string IDs and the exact
+    job amount (sign convention is undocumented)."""
+    for leg in legs:
+        if not isinstance(leg, dict):
+            return False
+        if not isinstance(leg.get("id"), str) or not leg["id"]:
+            return False
+        cents = mercury._cents_or_none(leg.get("amount"))
+        if cents is None or abs(cents) != amount_cents:
+            return False
+    return True
 
 
 def _sync_job_once(key: str):
@@ -85,12 +104,12 @@ def _sync_job_once(key: str):
         # Transient or not, a failed READ is no evidence about money.
         logger.exception("Mercury sync failed for %s; leaving untouched", key)
         return job, "read_error"
-    # Evidence must match this amount (sign convention is undocumented).
-    for leg in (debit, credit):
-        cents = mercury._cents_or_none(leg.get("amount"))
-        if cents is None or abs(cents) != job["amount_cents"]:
-            logger.warning("Mercury amount mismatch for %s; untouched", key)
-            return job, "amount_mismatch"
+    # Evidence must be both recorded legs, for this exact amount.
+    if (not _legs_evidence((debit, credit), job["amount_cents"])
+            or debit["id"] != job["debit_transaction_id"]
+            or credit["id"] != job["credit_transaction_id"]):
+        logger.warning("Mercury leg mismatch for %s; untouched", key)
+        return job, "amount_mismatch"
     target = _status_from_legs([debit.get("status"), credit.get("status")])
     if target is None:
         return job, "unrecognised_status"  # never guess, never settle
@@ -236,10 +255,20 @@ def run_once() -> dict:
                 mercury.transition(key, (mercury.SUBMITTING,), mercury.UNKNOWN,
                                    failure_reason="Provider outcome unknown; "
                                                   "reconciliation required.")}
-    debit = result.get("debitTransaction") or {}
-    credit = result.get("creditTransaction") or {}
-    target = _status_from_legs([debit.get("status"), credit.get("status")]) \
-        or mercury.SUBMITTED
+    debit = result.get("debitTransaction") if isinstance(result, dict) else None
+    credit = result.get("creditTransaction") if isinstance(result, dict) else None
+    target = (_status_from_legs([debit.get("status"), credit.get("status")])
+              if _legs_evidence((debit, credit), job["amount_cents"])
+              else None)
+    if target is None:
+        # A 2xx without both leg IDs, exact amounts and recognised,
+        # uncontradicted statuses proves neither execution nor
+        # non-execution: UNKNOWN with the hold spent, never retried.
+        return {"transfers_enabled": True, "synced": synced, "reconciliation": open_reconciliation, "injector": injected, "processed":
+                mercury.transition(key, (mercury.SUBMITTING,), mercury.UNKNOWN,
+                                  failure_reason="Mercury transfer response "
+                                                 "not recognised; manual "
+                                                 "reconciliation required.")}
     processed = mercury.transition(key, (mercury.SUBMITTING,), target,
                                    debit_id=debit.get("id"),
                                    credit_id=credit.get("id"))

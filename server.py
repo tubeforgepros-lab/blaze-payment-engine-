@@ -24,6 +24,7 @@ import time
 from collections import defaultdict, deque
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
@@ -48,6 +49,23 @@ import tasks
 
 logger = logging.getLogger("blaze")
 app = FastAPI(title="Blaze Payment Engine")
+
+
+@app.exception_handler(RequestValidationError)
+async def _validation_error(request: Request, exc: RequestValidationError):
+    # FastAPI echoes the offending input; NaN/Infinity are not JSON
+    # compliant and would turn a clean 422 into a 500. Report the
+    # location and message only, never the raw value.
+    return JSONResponse(status_code=422, content={"detail": [
+        {"type": e.get("type"), "loc": list(e.get("loc") or ()),
+         "msg": e.get("msg")} for e in exc.errors()]})
+
+
+@app.exception_handler(mercury.MercuryConfigError)
+async def _mercury_config_error(request: Request, exc):
+    # Bad operator configuration (e.g. a non-integer cap) is a clean
+    # 503 wherever a route did not already map it itself.
+    return JSONResponse(status_code=503, content={"detail": str(exc)})
 _rate_hits = defaultdict(deque)
 
 def reset_rate_limits():
@@ -64,6 +82,9 @@ async def safety_middleware(request: Request, call_next):
         try: limit = int(os.getenv("BLAZE_RATE_LIMIT_PER_MINUTE", "60"))
         except ValueError: limit = 60
         now = time.monotonic(); key = (request.client.host if request.client else "?", request.url.path)
+        if len(_rate_hits) > 10000:  # bound memory; drop expired keys
+            for k in [k for k, v in _rate_hits.items() if not v or v[-1] <= now - 60]:
+                del _rate_hits[k]
         hits = _rate_hits[key]
         while hits and hits[0] <= now - 60: hits.popleft()
         if len(hits) >= max(limit, 1):
@@ -82,7 +103,7 @@ payout_config_check = tasks.ensure_payout_config
 sandbox_setup_executor = tasks.create_sandbox_destination
 sandbox_simulate_executor = tasks.simulate_sandbox_settled
 
-_KEY_RE = re.compile(r"^[A-Za-z0-9._-]{8,128}$")
+_KEY_RE = re.compile(r"^[A-Za-z0-9._-]{8,128}\Z")
 DEFAULT_MAX_PAYOUT_CENTS = 10_000  # $100 sandbox cap unless configured
 MAX_SANDBOX_FUNDING_CENTS = 10_000  # $100 fake money per call, hard cap
 
@@ -91,7 +112,7 @@ def require_operator(x_api_key: str | None = Header(default=None)) -> None:
     configured = os.getenv("BLAZE_API_KEY")
     if not configured:
         raise HTTPException(status_code=503, detail="Operator auth is not configured.")
-    if not x_api_key or not hmac.compare_digest(x_api_key, configured):
+    if not x_api_key or not hmac.compare_digest(x_api_key.encode(), configured.encode()):
         raise HTTPException(status_code=401, detail="Invalid or missing API key.")
 
 
@@ -107,15 +128,15 @@ def max_payout_cents() -> int:
         value = int(raw)
     except ValueError:
         raise HTTPException(status_code=503, detail="MAX_PAYOUT_CENTS is not an integer.")
-    if value <= 0:
-        raise HTTPException(status_code=503, detail="MAX_PAYOUT_CENTS must be positive.")
+    if value <= 0 or value > 2**63 - 1:
+        raise HTTPException(status_code=503, detail="MAX_PAYOUT_CENTS must be positive BIGINT.")
     return value
 
 
 class PayoutRequest(BaseModel):
     idempotency_key: str = Field(min_length=8, max_length=128)
     # Integer cents only: floats and decimal strings are rejected by type.
-    amount_cents: int = Field(gt=0, strict=True)
+    amount_cents: int = Field(gt=0, le=2**63 - 1, strict=True)
 
 
 class SandboxFundRequest(BaseModel):
@@ -212,11 +233,25 @@ async def create_payout(payload: PayoutRequest):
             failure_reason="Provider outcome unknown; reconciliation required.",
         )
 
+    if (not isinstance(result, dict)
+            or not isinstance(result.get("provider_transfer_id"), str)
+            or not result["provider_transfer_id"]
+            or result.get("provider_authorization_id") is not None
+            and not isinstance(result["provider_authorization_id"], str)):
+        # No usable transfer ID proves neither execution nor
+        # non-execution: keep the reservation for reconciliation.
+        return db.transition_job(
+            payload.idempotency_key,
+            (db.SUBMITTING,),
+            db.UNKNOWN,
+            failure_reason="Provider response not recognised; "
+                           "reconciliation required.",
+        )
     return db.transition_job(
         payload.idempotency_key,
         (db.SUBMITTING,),
         db.SUBMITTED,
-        authorization_id=result.get("provider_authorization_id"),
+        authorization_id=result.get("provider_authorization_id") or None,
         transfer_id=result.get("provider_transfer_id"),
     )
 
@@ -511,12 +546,12 @@ async def mercury_worker_run_once():
 class ProductionConfirmRequest(BaseModel):
     source_account_ref: str = Field(min_length=16, max_length=16)
     destination_account_ref: str = Field(min_length=16, max_length=16)
-    confirm: bool = False
+    confirm: bool = Field(default=False, strict=True)
 
 
 class UnknownResolveRequest(BaseModel):
     resolution: str
-    confirm: bool = False
+    confirm: bool = Field(default=False, strict=True)
     debit_transaction_id: str | None = None
     credit_transaction_id: str | None = None
     note: str = Field(default="", max_length=200)
@@ -607,7 +642,7 @@ async def mercury_injections():
 
 class DepositIntentRequest(BaseModel):
     idempotency_key: str = Field(min_length=8, max_length=128)
-    amount_cents: int = Field(gt=0, strict=True)
+    amount_cents: int = Field(gt=0, le=2**63 - 1, strict=True)
     provider: str = "mercury_detection"
     destination_account_ref: str | None = Field(default=None, min_length=16,
                                                 max_length=16)
@@ -712,7 +747,7 @@ async def injector_health():
 class MovementRequest(BaseModel):
     idempotency_key: str = Field(min_length=8, max_length=128)
     rail: str
-    amount_cents: int = Field(gt=0, strict=True)
+    amount_cents: int = Field(gt=0, le=2**63 - 1, strict=True)
     recipient_id: str | None = None
     purpose_category: str | None = None
     purpose_additional_info: str | None = Field(default=None, max_length=280)
@@ -726,7 +761,7 @@ class MovementRequest(BaseModel):
 
 
 class ConfirmRequest(BaseModel):
-    confirm: bool = False
+    confirm: bool = Field(default=False, strict=True)
 
 
 def _movement_errors(fn):
@@ -1004,14 +1039,14 @@ async def invoices_update(invoice_id: str, payload: dict):
 
 class StripeDepositRequest(BaseModel):
     idempotency_key: str = Field(min_length=8, max_length=128)
-    amount_cents: int = Field(gt=0, strict=True)
+    amount_cents: int = Field(gt=0, le=2**63 - 1, strict=True)
     payment_method_types: list[str] | None = None
 
 
 class StripeManualPayoutRequest(BaseModel):
     idempotency_key: str = Field(min_length=8, max_length=128)
-    amount_cents: int = Field(gt=0, strict=True)
-    confirm: bool = False
+    amount_cents: int = Field(gt=0, le=2**63 - 1, strict=True)
+    confirm: bool = Field(default=False, strict=True)
 
 
 def _stripe_errors(fn):
@@ -1158,7 +1193,7 @@ async def injector_sources():
 
 class EnrollRequest(BaseModel):
     account_ref: str = Field(min_length=16, max_length=16)
-    confirm: bool = False
+    confirm: bool = Field(default=False, strict=True)
 
 
 def _registry_errors(fn):
@@ -1238,14 +1273,14 @@ class AutomationRuleRequest(BaseModel):
     purpose_category: str | None = None
     purpose_additional_info: str | None = Field(default=None, max_length=280)
     charge_type: str | None = None
-    fixed_amount_cents: int | None = Field(default=None, gt=0, strict=True)
+    fixed_amount_cents: int | None = Field(default=None, gt=0, le=2**63 - 1, strict=True)
     percent_basis_points: int | None = Field(default=None, strict=True)
-    min_keep_cents: int = Field(default=0, ge=0, strict=True)
-    threshold_cents: int | None = Field(default=None, gt=0, strict=True)
-    cooldown_seconds: int = Field(default=0, ge=0, strict=True)
-    allow_internal_credits: bool = False
-    dry_run: bool = False
-    confirm: bool = False
+    min_keep_cents: int = Field(default=0, ge=0, le=2**63 - 1, strict=True)
+    threshold_cents: int | None = Field(default=None, gt=0, le=2**63 - 1, strict=True)
+    cooldown_seconds: int = Field(default=0, ge=0, le=2**63 - 1, strict=True)
+    allow_internal_credits: bool = Field(default=False, strict=True)
+    dry_run: bool = Field(default=False, strict=True)
+    confirm: bool = Field(default=False, strict=True)
 
 
 def _automation_errors(fn):

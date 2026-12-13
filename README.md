@@ -11,7 +11,7 @@ Plaid-only ledger backend for a **single configured destination account**.
 - Payouts are claimed in the database by idempotency key in the same transaction that reserves funds. Same key + same request returns the original job; same key + different request is a conflict.
 - `SUBMITTED` means Plaid accepted a transfer, **not** final ACH settlement. An ambiguous provider error becomes `UNKNOWN`, keeps its reservation, and must be reconciled — never blindly retried or refunded.
 - Stripe routes, duplicate handlers, the fabricated sandbox-token shortcut, and the Plaid Link/exchange/UI routes that returned access tokens have been removed. The sandbox destination comes from the one-time sandbox setup below (or both destination env vars); a real encrypted-token onboarding flow is future work.
-- `index.html` is an unserved demo shell with fake figures. Do not deploy or trust it.
+- The old unserved `index.html` demo shell with fake figures was removed in the 2026-12-12 local rebuild; this service is API-only.
 
 ## Run locally (sandbox)
 
@@ -57,9 +57,9 @@ Sync never creates a transfer.
 - `POST /v1/reconciliation/sync` — operator only, sweep open jobs.
 - `GET /v1/reconciliation` — operator only, balances by status + UNKNOWN list.
 
-CI is not yet enabled in this branch: the GitHub App push including
-`.github/workflows/tests.yml` was refused (403), so add that workflow
-with workflows permission to run the mock-only suite on push/PR.
+CI: `.github/workflows/tests.yml` (added in the 2026-12-12 local
+rebuild) runs the mock-only suite on push/PR with no secrets. It takes
+effect only once an owner with workflows permission pushes it.
 
 ## One-time sandbox setup (tranche 3)
 

@@ -109,7 +109,7 @@ QUEUED = "QUEUED"              # internal job + hold exist; worker sends
 ORDER_CREATED = "ORDER_CREATED"  # external CREATED order; human approves
 DRY_RUN = "DRY_RUN"            # would-do record; nothing queued or moved
 _LOCK = 727276  # Postgres advisory lock key, one evaluation at a time
-_RULE_RE = re.compile(r"^[A-Za-z0-9._-]{8,64}$")
+_RULE_RE = re.compile(r"^[A-Za-z0-9._-]{8,64}\Z")
 
 _RULE_COLS = ("rule_id, request_hash, environment, enabled, dry_run, "
               "trigger_type, source_account_id, action_rail, "
@@ -287,6 +287,10 @@ def create_rule(rule_id, *, trigger_type, source_account_ref,
     if int(min_keep_cents) < 0 or int(cooldown_seconds) < 0:
         raise AutomationError("min_keep_cents and cooldown_seconds "
                               "must not be negative.")
+    if any(v is not None and abs(int(v)) > 2**63 - 1 for v in (
+            fixed_amount_cents, min_keep_cents, threshold_cents,
+            cooldown_seconds)):
+        raise AutomationError("Rule amounts and cooldown must fit BIGINT.")
     if trigger_type == "threshold":
         if threshold_cents is None or int(threshold_cents) < 1:
             raise AutomationError("A threshold rule needs "

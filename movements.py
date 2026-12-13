@@ -769,12 +769,14 @@ def execute_order(key):
                              "(incl. 409/429/5xx/network); hold spent, "
                              "manual reconciliation required, never retried.")
         return public(out)
+    if not isinstance(result, dict):
+        result = {}
     if r["approval"]:
         request_id = result.get("requestId") or result.get("id")
         target = _APPROVAL_STATUS.get(result.get("status"))
-        if not request_id or target is None:
+        if not isinstance(request_id, str) or not request_id or target is None:
             out, _ = _transition(key, (SUBMITTING,), UNKNOWN,
-                                 request_id=request_id,
+                                 request_id=request_id if isinstance(request_id, str) else None,
                                  failure_reason="Approval response not "
                                  "recognised; manual review.")
             return public(out)
@@ -782,9 +784,13 @@ def execute_order(key):
                              request_id=request_id)
         return public(out)
     txn_id, target = result.get("id"), _TXN_STATUS.get(result.get("status"))
-    if not txn_id or target is None:
+    cents = mercury._cents_or_none(result.get("amount"))
+    if (not isinstance(txn_id, str) or not txn_id or target is None
+            or cents is None or abs(cents) != int(order["amount_cents"])):
+        # Missing/wrong amount is not evidence of this order, even
+        # with a recognised status: UNKNOWN, hold spent, no retry.
         out, _ = _transition(key, (SUBMITTING,), UNKNOWN,
-                             transaction_id=txn_id,
+                             transaction_id=txn_id if isinstance(txn_id, str) else None,
                              failure_reason="Transaction response not "
                              "recognised; manual review.")
         return public(out)
@@ -848,6 +854,8 @@ def _sync_order_once(key):
             result = mercury._request("GET", path)
         except Exception:
             return public(order), "read_error"
+        if not isinstance(result, dict):
+            return public(order), "read_error"
         target = _APPROVAL_STATUS.get(result.get("status"))
         if target is None:
             return public(order), "unrecognised_status"
@@ -865,9 +873,12 @@ def _sync_order_once(key):
                 end=(today + timedelta(days=1)).isoformat(), limit=1000, offset=0)
         except Exception:
             return public(order), "read_error"
-        match = next((t for t in txns if t.get("requestId")
-                      == order["provider_request_id"]), None)
-        if match is None or not match.get("id"):
+        match = next((t for t in txns if isinstance(t, dict)
+                      and t.get("requestId")
+                      == order["provider_request_id"]), None) \
+            if isinstance(txns, list) else None
+        if match is None or not isinstance(match.get("id"), str) \
+                or not match["id"]:
             return public(order), "no_evidence"  # manual_review; hold spent
         cents = mercury._cents_or_none(match.get("amount"))
         if cents is None or abs(cents) != int(order["amount_cents"]):
@@ -887,8 +898,12 @@ def _sync_order_once(key):
                                           order["provider_transaction_id"])
         except Exception:
             return public(order), "read_error"  # no evidence, no change
+        if not isinstance(txn, dict):
+            return public(order), "read_error"
         cents = mercury._cents_or_none(txn.get("amount"))
-        if cents is None or abs(cents) != int(order["amount_cents"]):
+        if (txn.get("id") is not None
+                and txn["id"] != order["provider_transaction_id"]
+                or cents is None or abs(cents) != int(order["amount_cents"])):
             return public(order), "amount_mismatch"  # never guess
         target = _TXN_STATUS.get(txn.get("status"))
         if target is None:

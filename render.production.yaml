@@ -16,6 +16,14 @@ services:
       - {key: MERCURY_MAX_TRANSFER_CENTS, value: "100"}
       - {key: MERCURY_DAILY_MAX_CENTS, value: "100"}
       - {key: DOCS_ENABLED, value: "false"}
+      - {key: BLAZE_RATE_LIMIT_PER_MINUTE, value: "60"}
+      # Injector only reads (code default true); automation and Plaid
+      # read-only stay explicitly off until separate owner approvals.
+      - {key: INJECTOR_ENABLED, value: "true"}
+      - {key: INJECTOR_AUTOMATION_ENABLED, value: "false"}
+      - {key: INJECTOR_AUTOMATION_MAX_CENTS, value: "100"}
+      - {key: INJECTOR_AUTOMATION_DAILY_MAX_CENTS, value: "100"}
+      - {key: PLAID_READONLY_ENABLED, value: "false"}
       # Movement layer: all external gates false, $1 caps (README).
       - {key: MOVEMENTS_EXTERNAL_ENABLED, value: "false"}
       - {key: MOVEMENT_APPROVAL_ENABLED, value: "false"}
