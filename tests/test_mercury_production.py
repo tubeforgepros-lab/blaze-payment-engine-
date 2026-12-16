@@ -24,10 +24,12 @@ def fake(monkeypatch):
     monkeypatch.setattr(mercury,"create_transfer",f.transfer)
     monkeypatch.setattr(mercury,"get_transaction",f.transaction)
     # Injector: one credited real deposit matching the fake $500 balance,
-    # so the production spend rule can pass. Mock only, no network.
+    # in the SOURCE account only -- the same transaction on both enrolled
+    # accounts is a duplicate_in_feed pool-reconciliation blocker, and the
+    # worker now gates on that before claiming. Mock only, no network.
     monkeypatch.setattr(mercury,"list_transactions",lambda *a,**k:[
         {"id":"deposit-prod-0001","amount":500.00,"status":"sent",
-         "kind":"externalTransfer"}] if k.get("offset",0)==0 else [])
+         "kind":"externalTransfer"}] if a and a[0]==SRC and k.get("offset",0)==0 else [])
     return f
 
 def prod(monkeypatch, token="secret-token:mercury_production_TESTONLY"):

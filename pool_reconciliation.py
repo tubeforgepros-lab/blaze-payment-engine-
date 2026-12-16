@@ -5,7 +5,10 @@ Injector provider, backfills a missing pool seed only through
 injector._apply (the sole production credit authority, keyed by the
 Mercury transaction ID, so reruns credit at most once), and reports
 duplicates, missing records, amount mismatches, UNKNOWN and stuck
-claims/jobs. It never sends or resends a transfer, never approves or
+claims/jobs, any SUBMITTING job however fresh (an ambiguous
+in-flight write, not something to wait 24 hours to notice), and a
+feed truncated by the page cap (an incomplete read proves nothing).
+It never sends or resends a transfer, never approves or
 enables a rule or gate, and never treats a manual/simulated ledger
 seed as Mercury money. Report and audit output carry only hashed
 transaction refs, never full provider or account IDs.
@@ -48,7 +51,7 @@ def reconcile_pool(provider=None, *, stuck_after_seconds=86_400,
     today = now.date()
     start = (today - timedelta(days=injector.lookback_days())).isoformat()
     end = (today + timedelta(days=1)).isoformat()
-    findings, seen, backfilled = [], {}, 0
+    findings, seen, backfilled, truncated = [], {}, 0, False
 
     def flag(kind, ref, **kw):
         findings.append({"type": kind, "ref": _ref(ref), **kw})
@@ -98,6 +101,15 @@ def reconcile_pool(provider=None, *, stuck_after_seconds=86_400,
                          pool_amount_cents=int(before[0]) if before else None)
             if len(batch) < size:
                 break
+            if page == pages - 1:
+                # Full final page: more may exist beyond the cap, so
+                # this account was not fully read. Conservative in
+                # the same way as the Injector -- an exactly-full
+                # last page blocks until the cap or window changes,
+                # rather than passing as a complete reconciliation.
+                truncated = True
+                flag("reconciliation_truncated", account_id,
+                     pages_read=pages, page_size=size)
 
     conn = db.get_conn()
     try:
@@ -169,14 +181,23 @@ def reconcile_pool(provider=None, *, stuck_after_seconds=86_400,
         if status == mercury.UNKNOWN:
             flag("unknown_transfer", key, amount_cents=amount,
                  detail="Manual review only; never blindly resent.")
-        elif status in (mercury.QUEUED, mercury.SUBMITTING,
-                        mercury.SUBMITTED) and _old(
-                            updated, stuck_after_seconds, now):
+        elif status == mercury.SUBMITTING:
+            # Any age, including seconds old: a write may or may not
+            # have reached Mercury, so no other money stage may run
+            # on top of it. Only QUEUED/SUBMITTED wait out the stuck
+            # threshold, because the worker is their remedy.
+            flag("submitting_transfer", key, amount_cents=amount,
+                 status=status,
+                 detail="Ambiguous in-flight write; manual review "
+                        "only, never blindly resent.")
+        elif status in (mercury.QUEUED, mercury.SUBMITTED) and _old(
+                updated, stuck_after_seconds, now):
             flag("stuck_transfer", key, amount_cents=amount, status=status)
 
     report = {"backfilled_pool_seeds": backfilled,
               "settled_deposits_seen": len(seen),
               "findings": findings,
+              "truncated": truncated,
               "clean": not findings,
               "transfers_sent": 0, "rules_enabled": 0,
               "detail": "Missing settled seeds backfilled once by "
@@ -184,6 +205,7 @@ def reconcile_pool(provider=None, *, stuck_after_seconds=86_400,
                         "flagged for review, never resent or enabled."}
     mercury.audit("pool_reconciliation",
                   {"backfilled": backfilled, "seen": len(seen),
+                   "truncated": truncated,
                    "findings": len(findings),
                    "types": sorted({f["type"] for f in findings})})
     return report

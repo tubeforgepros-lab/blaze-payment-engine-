@@ -1499,17 +1499,45 @@ def hold_totals() -> dict:
         conn.close()
 
 
-def claim_next_queued() -> dict | None:
-    """Atomically claim the oldest QUEUED job (QUEUED -> SUBMITTING)."""
+def claim_next_queued(rule_id: str | None = None) -> dict | None:
+    """Atomically claim the oldest QUEUED job (QUEUED -> SUBMITTING).
+
+    Refuses (None) while ANY job is SUBMITTING or UNKNOWN, however
+    fresh: a SUBMITTING job is a write that may be in flight or may
+    have landed just before a crash, and UNKNOWN is manual-only, so
+    no second transfer may start beside either. The check and the
+    claim are one transaction -- SQLite's BEGIN IMMEDIATE write lock,
+    or on Postgres the same advisory lock create_job takes, held to
+    commit -- so two claimers can never both see a clear table and
+    claim different jobs.
+
+    ``rule_id`` scopes the claim to jobs that rule actually queued:
+    the job's idempotency key must be an injector_automation_events
+    action_key for that rule. The SUBMITTING/UNKNOWN refusal stays
+    global -- another rule's ambiguous write blocks this rule too.
+    Default (None) is the unscoped oldest QUEUED job, as before.
+    """
     init_mercury_db()
     conn = db.get_conn()
     try:
         cur = conn.cursor()
         db._begin(conn)
+        if db.database_url():
+            cur.execute("SELECT pg_advisory_xact_lock(727271)")
+        cur.execute(db.q("SELECT 1 FROM mercury_transfer_jobs "
+                         "WHERE status IN (?, ?) LIMIT 1"),
+                    (SUBMITTING, UNKNOWN))
+        if cur.fetchone() is not None:
+            conn.commit()
+            return None
         lock = " FOR UPDATE SKIP LOCKED" if db.database_url() else ""
+        scope = (" AND idempotency_key IN (SELECT action_key FROM "
+                 "injector_automation_events WHERE rule_id = ?)"
+                 if rule_id is not None else "")
         cur.execute(db.q(f"SELECT {_COLS} FROM mercury_transfer_jobs "
-                         f"WHERE status = ? ORDER BY created_at LIMIT 1{lock}"),
-                    (QUEUED,))
+                         f"WHERE status = ?{scope} "
+                         f"ORDER BY created_at LIMIT 1{lock}"),
+                    (QUEUED,) + ((rule_id,) if rule_id is not None else ()))
         row = cur.fetchone()
         if row is None:
             conn.commit()
@@ -1544,6 +1572,47 @@ def list_jobs(statuses, limit=200) -> list[dict]:
         conn.close()
 
 
+def _resolve_manually(key, resolution, from_status, event, *,
+                      confirm=False, debit_id=None, credit_id=None,
+                      note="") -> dict | None:
+    """The one human drill for an ambiguous write. Never a resend:
+    there is deliberately no resolution that requeues the job, so a
+    blind retry of a write that may have landed is not expressible."""
+    validate_environment()
+    if confirm is not True:
+        raise MercuryConfigError("Explicit confirm=true is required.")
+    if transfers_enabled():
+        raise MercuryConfigError(
+            f"Disable transfers before resolving {from_status}.")
+    job = get_job(key)
+    if job is None:
+        return None
+    if job["status"] != from_status:
+        raise MercuryConfigError(
+            f"Only {from_status} jobs can be manually resolved this way.")
+    if resolution == "not_executed":
+        target = FAILED
+        out = transition(key, (from_status,), FAILED,
+                         failure_reason="Manually verified not executed in Mercury.")
+    elif (resolution == "executed"
+          and isinstance(debit_id, str) and debit_id.strip()
+          and isinstance(credit_id, str) and credit_id.strip()):
+        target = SUBMITTED
+        out = transition(key, (from_status,), SUBMITTED, debit_id=debit_id,
+                         credit_id=credit_id)
+    else:
+        raise MercuryConfigError(
+            "Use not_executed, or executed with both transaction IDs.")
+    if out is None or out["status"] != target:
+        # The job moved under us; the human's evidence was about a
+        # state that no longer exists, so record nothing as resolved.
+        raise MercuryConfigError(
+            f"Job is no longer {from_status}; nothing was resolved.")
+    audit(event, {"idempotency_key": key, "from_status": from_status,
+                  "resolution": resolution, "note": (note or "")[:200]})
+    return out
+
+
 def resolve_unknown(key, resolution, *, confirm=False, debit_id=None,
                     credit_id=None, note="") -> dict | None:
     """Human drill only: dashboard checked first, transfers off.
@@ -1551,28 +1620,29 @@ def resolve_unknown(key, resolution, *, confirm=False, debit_id=None,
     not_executed -> FAILED; executed requires both Mercury transaction
     IDs and returns to SUBMITTED so sync, not a human guess, settles it.
     """
-    validate_environment()
-    if confirm is not True:
-        raise MercuryConfigError("Explicit confirm=true is required.")
-    if transfers_enabled():
-        raise MercuryConfigError("Disable transfers before resolving UNKNOWN.")
-    job = get_job(key)
-    if job is None:
-        return None
-    if job["status"] != UNKNOWN:
-        raise MercuryConfigError("Only UNKNOWN jobs can be manually resolved.")
-    if resolution == "not_executed":
-        out = transition(key, (UNKNOWN,), FAILED,
-                         failure_reason="Manually verified not executed in Mercury.")
-    elif resolution == "executed" and debit_id and credit_id:
-        out = transition(key, (UNKNOWN,), SUBMITTED, debit_id=debit_id,
-                         credit_id=credit_id)
-    else:
-        raise MercuryConfigError(
-            "Use not_executed, or executed with both transaction IDs.")
-    audit("unknown_manually_resolved",
-          {"idempotency_key": key, "resolution": resolution, "note": note[:200]})
-    return out
+    return _resolve_manually(key, resolution, UNKNOWN,
+                             "unknown_manually_resolved", confirm=confirm,
+                             debit_id=debit_id, credit_id=credit_id,
+                             note=note)
+
+
+def resolve_submitting(key, resolution, *, confirm=False, debit_id=None,
+                       credit_id=None, note="") -> dict | None:
+    """Human drill for a stuck SUBMITTING job, transfers off.
+
+    SUBMITTING blocks every other claim (claim_next_queued) because
+    the write may be in flight, or may have landed just before a
+    crash -- so the only way out is a human checking Mercury first,
+    exactly as for UNKNOWN: not_executed -> FAILED (hold released),
+    executed with BOTH leg IDs -> SUBMITTED (sync settles it on
+    provider evidence). Never resent, never requeued blindly; a
+    genuinely unexecuted transfer is a new job under a new key, made
+    deliberately. Audited as submitting_manually_resolved.
+    """
+    return _resolve_manually(key, resolution, SUBMITTING,
+                             "submitting_manually_resolved", confirm=confirm,
+                             debit_id=debit_id, credit_id=credit_id,
+                             note=note)
 
 
 def reconciliation_summary() -> dict:

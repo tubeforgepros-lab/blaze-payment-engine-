@@ -24,6 +24,9 @@ SYNCED = {"injector_enabled": True, "configured": True,
 AUTOMATION_OFF = {"enabled": False, "evaluated": 0, "results": []}
 TRANSFERS_OFF = {"transfers_enabled": False, "synced": [],
                  "processed": None, "reconciliation": {"items": 0}}
+ACH_OFF = {"status": "skipped", "reason": "disabled", "enabled": False,
+           "provider_calls": 0, "seeds": 0,
+           "pool_seeded_by_adapter": False}
 
 
 class Lock:
@@ -46,7 +49,8 @@ class Harness:
         self.lock_calls = 0
         self.lock_available = True
         self.environment = "production"
-        self.behaviour = {"reconciliation": dict(CLEAN),
+        self.behaviour = {"plaid_auth_funding": dict(ACH_OFF),
+                          "reconciliation": dict(CLEAN),
                           "injector": dict(SYNCED),
                           "automation": dict(AUTOMATION_OFF),
                           "transfer_worker": dict(TRANSFERS_OFF)}
@@ -58,6 +62,9 @@ class Harness:
                             self.audits.append((event, detail)))
         monkeypatch.setattr(wa.injector, "_acquire_cycle_lock",
                             self._acquire)
+        monkeypatch.setattr(wa.plaid_auth_funding, "run_cycle",
+                            lambda **kw: self._stage(
+                                "plaid_auth_funding", kw))
         monkeypatch.setattr(wa.pool_reconciliation, "reconcile_pool",
                             lambda **kw: self._stage("reconciliation", kw))
         monkeypatch.setattr(wa.injector, "run_once",
@@ -121,14 +128,28 @@ def test_sandbox_and_lock_contention_run_nothing(h):
 def test_stage_order_one_automation_and_handed_over_sync(h):
     report = wa.run_once()
     assert report["status"] == "ok"
-    assert h.calls == ["reconciliation", "injector", "automation",
-                       "transfer_worker"]
+    assert h.calls == ["plaid_auth_funding", "reconciliation",
+                       "injector", "automation", "transfer_worker"]
+    assert report["stages"]["plaid_auth_funding"]["status"] == "skipped"
     assert report["stage_order"] == h.calls
     # Automation is evaluated once, as its own stage, never inside
     # the Injector; the worker gets that sync instead of rerunning it.
     assert h.kwargs["injector"] == {"evaluate_automation": False}
+    # Money stages are scoped to the pool rule and handed this
+    # cycle's reconciliation report, never a second recon read.
+    pool_rule = wa.injector_automation.POOL_RULE_ID
+    assert h.kwargs["automation"] == {
+        "rule_ids": (pool_rule,),
+        "reconciliation_report": h.behaviour["reconciliation"]}
+    assert h.kwargs["automation"]["reconciliation_report"] is \
+        h.behaviour["reconciliation"]
     assert h.kwargs["transfer_worker"]["injector_summary"] is \
         h.behaviour["injector"]
+    assert h.kwargs["transfer_worker"]["reconciliation_report"] is \
+        h.behaviour["reconciliation"]
+    assert h.kwargs["transfer_worker"]["rule_id"] == pool_rule
+    assert set(h.kwargs["transfer_worker"]) == {
+        "injector_summary", "reconciliation_report", "rule_id"}
     assert [event for event, _ in h.audits] == ["worker_aggregator_cycle"]
     assert report["audit"] == "recorded" and h.lock.released == 1
 
@@ -149,7 +170,7 @@ def test_blocking_findings_stop_automation_and_transfer(h, finding):
     assert report["money_stage_blocked"] is True
     assert report["block_reasons"] == ["reconciliation_blocking_findings"]
     # The read/credit sync still runs; no queueing, no transfer.
-    assert h.calls == ["reconciliation", "injector"]
+    assert h.calls == ["plaid_auth_funding", "reconciliation", "injector"]
     assert report["blocking_findings"][0]["type"] == finding["type"]
     assert h.lock.released == 1
 
@@ -234,12 +255,12 @@ def test_stage_failure_is_isolated_and_next_cycle_recovers(h):
     assert failed["stages"]["injector"] == {
         "status": "error", "error_class": "RuntimeError"}
     assert failed["block_reasons"] == ["injector_error"]
-    assert h.calls == ["reconciliation", "injector"]  # no money stage
+    assert h.calls == ["plaid_auth_funding", "reconciliation", "injector"]  # no money stage
     assert h.lock.released == 1  # released, so recovery can run
 
     recovered = wa.run_once()
     assert recovered["status"] == "ok"
-    assert h.calls[2:] == list(wa._STAGES)
+    assert h.calls[3:] == list(wa._STAGES)
 
 
 @pytest.mark.parametrize("stage", ["reconciliation", "automation",
@@ -268,7 +289,7 @@ def test_incomplete_or_mismatched_sync_blocks_money(h, sync, reasons):
     report = wa.run_once()
     assert report["status"] == "blocked"
     assert report["block_reasons"] == reasons
-    assert h.calls == ["reconciliation", "injector"]
+    assert h.calls == ["plaid_auth_funding", "reconciliation", "injector"]
 
 
 @pytest.mark.parametrize("automation,reasons", [
@@ -351,6 +372,25 @@ def test_worker_default_still_injects_first(monkeypatch):
                         lambda **kw: calls.append(kw) or dict(SYNCED))
     mercury_worker.run_once()
     assert calls == [{}]
+
+
+@pytest.mark.parametrize("reason", ["originator_missing", "ach_returned",
+                                    "ach_anomaly"])
+def test_enabled_ach_without_originator_or_return_blocks_money(h, reason):
+    # Plaid Auth/Balance alone move no money: enabled ACH funding
+    # with no approved originator (or a returned ACH) stops the
+    # money stages, while the read/credit sync still runs.
+    h.behaviour["plaid_auth_funding"] = {
+        "status": "blocked", "reason": reason, "enabled": True,
+        "originator_configured": False, "seeds": 0,
+        "pool_seeded_by_adapter": False,
+        "event": {"event_ref": "fake-event-full-ref"}}
+    report = wa.run_once()
+    assert report["status"] == "blocked"
+    assert report["block_reasons"] == ["plaid_auth_funding_" + reason]
+    assert report["money_stage_blocked"] is True
+    assert h.calls == ["plaid_auth_funding", "reconciliation", "injector"]
+    assert "fake-event-full-ref" not in json.dumps(report)
 
 
 def test_interval_default_floor_and_loop(monkeypatch):

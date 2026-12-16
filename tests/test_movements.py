@@ -214,7 +214,10 @@ def test_double_spend_movement_blocks_transfer(client, feed, monkeypatch):
     monkeypatch.setenv("MERCURY_TRANSFERS_ENABLED", "true")
     mercury.create_job("transfer-key-1", 100)
     out = mercury_worker.run_once()
-    assert out["processed"]["status"] == "FAILED" and feed.fake.calls == []
+    # Pool fully held by the movement: transient, so the transfer
+    # stays QUEUED with its hold active and nothing is written.
+    assert out["processed"]["status"] == "QUEUED" and feed.fake.calls == []
+    assert out["blocked_reasons"] == ["insufficient_injector_pool"]
 
 def test_double_spend_transfer_blocks_movement(client, feed, monkeypatch):
     funded(client, feed, monkeypatch)

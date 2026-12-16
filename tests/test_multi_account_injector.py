@@ -213,7 +213,8 @@ def test_balance_in_b_never_funds_a_job_or_rail(client, feed, monkeypatch):
     monkeypatch.setenv("MERCURY_TRANSFERS_ENABLED", "true")
     mercury.create_job("internal-test-1", 100)  # default SRC, $0 injected
     out = mercury_worker.run_once()
-    assert out["processed"]["status"] == "FAILED" and feed.fake.calls == []
+    assert out["processed"]["status"] == "QUEUED" and feed.fake.calls == []
+    assert out["blocked_reasons"] == ["insufficient_injector_pool"]
     monkeypatch.setenv("MERCURY_TRANSFERS_ENABLED", "false")
     for key, account in (("movement-src-1", None), ("movement-dst-1", DST)):
         body = {"idempotency_key": key, "rail": "ach", "amount_cents": 100,

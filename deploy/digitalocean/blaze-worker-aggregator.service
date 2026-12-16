@@ -1,0 +1,37 @@
+# TEMPLATE ONLY - disabled by default, not installed or enabled by
+# anything in this repo. See WORKERS_AND_CRONS.md. Copying this file
+# to /etc/systemd/system/ does NOT enable it; do not run
+# `systemctl enable` or `systemctl start` on the timer without Meg's
+# separate explicit approval, and keep WORKER_AGGREGATOR_ENABLED=false
+# (plus every money gate off, $1 caps) in the environment file until
+# that approval names the exact enable step.
+#
+# This is the ONLY scheduled live-money entry point. It supersedes any
+# independent Injector / mercury_worker / injector_automation cron,
+# interval loop or timer: one locked cycle of pool reconciliation ->
+# Injector pull (Mercury reads, idempotent pool seeding by settled
+# Mercury transaction ID) -> scoped pool-rule evaluation -> internal
+# transfer worker -> audit. Never add a second timer for a stage.
+[Unit]
+Description=Blaze worker aggregator, one locked cycle (disabled template)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=blaze
+Group=blaze
+WorkingDirectory=/opt/blaze
+# Root-owned, mode 0600, created by the operator on the droplet only.
+# Names are in .env.example; no value belongs in this repo.
+EnvironmentFile=/etc/blaze/worker-aggregator.env
+ExecStart=/opt/blaze/.venv/bin/python /opt/blaze/worker_aggregator.py --once
+# A cycle that cannot finish must not stack up behind the timer; the
+# aggregator lock already makes an overlap skip, this bounds the run.
+TimeoutStartSec=10min
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+# No [Install] section on purpose: the service is started only by its
+# timer, and the timer ships disabled.

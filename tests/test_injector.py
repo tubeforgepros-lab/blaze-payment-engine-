@@ -126,15 +126,18 @@ def test_spend_needs_both_balances_and_own_legs_excluded(client, feed, monkeypat
                               json={"idempotency_key": k, "amount_cents": 100})
     assert q("mercury-prod-1").status_code == 200
     out = mercury_worker.run_once()
-    assert out["processed"]["status"] == "FAILED"
+    # Transient pre-write condition: not terminally consumed.
+    assert out["processed"]["status"] == "QUEUED"
+    assert out["blocked_reasons"] == ["insufficient_injector_pool"]
     assert "injected" in out["processed"]["failure_reason"]
+    assert mercury.list_holds()[0]["status"] == "ACTIVE"
     assert feed.fake.calls == []  # no injection, no transfer
-    # Deposit lands; the worker's own injector cycle credits it first.
-    # FAILED job above must not consume it. Daily cap counts only live jobs.
+    # Deposit lands; the worker's own injector cycle credits it first,
+    # and the SAME queued job (still inside the daily cap) now sends.
     feed.txns = [dep("deposit-cccc-0001", 500.00)]
-    assert q("mercury-prod-2").status_code == 200
     out = mercury_worker.run_once()
     assert out["processed"]["status"] == "SUBMITTED" and len(feed.fake.calls) == 1
+    assert out["processed"]["idempotency_key"] == "mercury-prod-1"
     # Blaze's own legs appear in the feed: never re-injected.
     feed.txns += [{"id": "credit-1", "amount": 1.00, "status": "sent"},
                   {"id": "debit-1", "amount": -1.00, "status": "sent"}]
@@ -236,8 +239,10 @@ def test_outflows_block_spending(client, feed, monkeypatch):
                        json={"idempotency_key": "mercury-prod-1",
                              "amount_cents": 100}).status_code == 200
     out = mercury_worker.run_once()
-    assert out["processed"]["status"] == "FAILED"
+    assert out["processed"]["status"] == "QUEUED"  # transient, not consumed
+    assert out["blocked_reasons"] == ["insufficient_injector_pool"]
     assert "injected" in out["processed"]["failure_reason"]
+    assert mercury.list_holds()[0]["status"] == "ACTIVE"
     assert feed.fake.calls == []  # $26 in, $26 out: nothing to spend
 
 def test_late_learned_own_leg_corrected_not_double_counted(client, feed, monkeypatch):

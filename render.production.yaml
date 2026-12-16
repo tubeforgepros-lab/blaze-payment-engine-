@@ -55,34 +55,25 @@ services:
       - {key: DATABASE_URL, sync: false}
       - {key: BLAZE_API_KEY, sync: false}
       - {key: MERCURY_PRODUCTION_TOKEN, sync: false}
-# Background Injector options are PAID Render resources - NOT created,
-# owner approves any purchase first. Pick ONE (the cycle lock makes an
-# accidental overlap safe, but paying for both is waste). Same repo,
-# branch and env as the web service above, transfers stay "false";
-# INJECTOR_ENABLED defaults true because the Injector only reads.
-# Option A, cron (cheapest, one cycle per run):
-#  - type: cron
-#    name: blaze-injector-cron
-#    env: python
-#    schedule: "*/15 * * * *"
-#    buildCommand: pip install --require-hashes -r requirements.lock
-#    startCommand: python injector.py --once
-# Option B, always-on worker (loop survives cycle errors with backoff;
-# also consider mercury_worker.py, whose cycle injects first):
-#  - type: worker
-#    name: blaze-injector-worker
-#    env: python
-#    buildCommand: pip install --require-hashes -r requirements.lock
-#    startCommand: python injector.py --interval 300
-# Until one is approved, free triggers remain POST
-# /v1/mercury/injector/run-once and the worker run-once cycle.
-# Option C, aggregator cron (worker_aggregator.py; instead of A/B, not
-# as well): one cycle of pool reconciliation -> Injector sync ->
-# automation evaluation -> existing transfer worker, under one lock,
-# blocking findings stop the money stage. Commented and disabled:
+# Background scheduling is a PAID Render resource - NOT created, owner
+# approves any purchase first. SUPERSEDED, do not recreate: the old
+# independent Injector cron, Injector interval worker, mercury_worker
+# loop and injector_automation loop templates. For live money there is
+# exactly ONE scheduled entry point, the aggregator below, so no cron
+# can evaluate rules or claim a transfer without the same cycle's pool
+# reconciliation and Injector sync first (see WORKERS_AND_CRONS.md).
+# The operator run-once endpoints remain manual diagnostics, never a
+# schedule. Same repo, branch and env as the web service above,
+# transfers stay "false"; INJECTOR_ENABLED defaults true because the
+# Injector only reads.
+# Aggregator cron (the only option): one locked cycle of pool
+# reconciliation -> Injector pull (Mercury reads; idempotent pool
+# seeding by settled Mercury transaction ID) -> scoped pool-rule
+# evaluation -> internal transfer worker -> audit, blocking findings
+# stop the money stage. Commented and disabled:
 # WORKER_AGGREGATOR_ENABLED stays "false", as do automation and
-# transfers above, until separate owner approvals. Same repo, branch
-# and env as the web service, plus that one key.
+# transfers above, until separate owner approvals. Read-only stale
+# check, no provider call: python liveliness.py
 #  - type: cron
 #    name: blaze-worker-aggregator-cron
 #    env: python
@@ -92,3 +83,4 @@ services:
 #    envVars:
 #      - {key: WORKER_AGGREGATOR_ENABLED, value: "false"}
 #      - {key: WORKER_AGGREGATOR_INTERVAL_SECONDS, value: "300"}
+#      - {key: LIVELINESS_STALE_AFTER_SECONDS, value: "900"}

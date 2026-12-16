@@ -59,6 +59,10 @@ class LedgerCreditRefused(Exception):
     """A production ledger credit was attempted outside the Injector."""
 
 
+class DatabaseConfigError(RuntimeError):
+    """Production has no DATABASE_URL; SQLite is refused, not used."""
+
+
 # --- ledger credit authority ---------------------------------------------
 # Audited ledger_entries writers (2026-12-11, every .py in this repo):
 #   db.claim_payout      PAYOUT_RESERVATION  negative, Plaid sandbox pool
@@ -101,10 +105,17 @@ PRODUCTION_CREDIT_KINDS = frozenset(
     k for k, sign in _INJECTOR_SIGNS.items() if sign >= 0)
 
 
+def production_deployment() -> bool:
+    """Env only (db must not import mercury): MERCURY_ENV or
+    ENVIRONMENT saying production, case-insensitively."""
+    return any((os.getenv(name) or "").strip().lower() == "production"
+               for name in ("MERCURY_ENV", "ENVIRONMENT"))
+
+
 def production_ledger() -> bool:
-    """Env only (db must not import mercury). Mercury production, or any
-    non-sandbox Plaid setting, makes this a real-money ledger."""
-    return ((os.getenv("MERCURY_ENV") or "sandbox").strip().lower() == "production"
+    """A production deployment, or any non-sandbox Plaid setting,
+    makes this a real-money ledger."""
+    return (production_deployment()
             or (os.getenv("PLAID_ENV") or "sandbox").strip().lower() != "sandbox")
 
 
@@ -273,7 +284,15 @@ def _now() -> str:
 
 
 def database_url() -> str | None:
-    return os.getenv("DATABASE_URL") or None
+    return (os.getenv("DATABASE_URL") or "").strip() or None
+
+
+def sqlite_in_production_allowed() -> bool:
+    """Test-only escape, never a deployment setting: the mock suite
+    exercises production code paths against a tmp SQLite file (see
+    tests/conftest.py). Only exactly "true" counts."""
+    return ((os.getenv("BLAZE_ALLOW_SQLITE_IN_PRODUCTION") or "")
+            .strip().lower() == "true")
 
 
 def sqlite_path() -> str:
@@ -289,6 +308,18 @@ def get_conn():
         import psycopg
 
         return psycopg.connect(url, connect_timeout=10)
+    if production_deployment() and not sqlite_in_production_allowed():
+        # Fail closed, here in the one connection path every table
+        # goes through: a production process that lost its
+        # DATABASE_URL must stop, not quietly start a fresh, empty,
+        # ephemeral SQLite ledger that has forgotten every credit,
+        # hold and idempotency key.
+        raise DatabaseConfigError(
+            "DATABASE_URL is required in production (MERCURY_ENV or "
+            "ENVIRONMENT is production); refusing to fall back to "
+            "SQLite. BLAZE_ALLOW_SQLITE_IN_PRODUCTION=true exists "
+            "for the mock test suite only and must never be set in "
+            "a deployment.")
     conn = sqlite3.connect(sqlite_path(), timeout=30, isolation_level=None)
     conn.execute("PRAGMA foreign_keys = ON")
     return conn

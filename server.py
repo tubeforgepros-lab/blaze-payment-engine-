@@ -613,6 +613,29 @@ async def mercury_resolve_unknown(idempotency_key: str, payload: UnknownResolveR
     return job
 
 
+@app.post("/v1/mercury/transfers/{idempotency_key}/resolve-submitting",
+          dependencies=[Depends(require_operator)])
+async def mercury_resolve_submitting(idempotency_key: str, payload: UnknownResolveRequest):
+    """Manual stuck-SUBMITTING drill after checking Mercury dashboard.
+
+    Same shape and rules as resolve-unknown: operator only, explicit
+    confirm=true, transfers off; not_executed -> FAILED, executed
+    needs both Mercury leg IDs and returns to SUBMITTED for sync to
+    settle on provider evidence. Never resent or requeued blindly.
+    """
+    _mercury_guard()
+    try:
+        job = mercury.resolve_submitting(
+            idempotency_key, payload.resolution, confirm=payload.confirm,
+            debit_id=payload.debit_transaction_id,
+            credit_id=payload.credit_transaction_id, note=payload.note)
+    except mercury.MercuryConfigError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    if job is None:
+        raise HTTPException(status_code=404, detail="Mercury transfer not found.")
+    return job
+
+
 @app.post("/v1/mercury/injector/run-once", dependencies=[Depends(require_operator)])
 async def mercury_injector_run_once():
     """One read-only Injector cycle: credit deposits, record external

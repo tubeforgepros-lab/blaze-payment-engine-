@@ -13,7 +13,10 @@ sole credit authority (db.insert_ledger_entry). At $0 every rule
 simply does nothing. Dry-run records what a rule WOULD do with real
 credited money and queues/moves nothing; it invents no balance.
 
-This module makes NO provider call, ever. A live firing only queues
+This module makes NO provider write, ever. An enabled evaluation
+first checks pool reconciliation (a supplied same-cycle report, or a
+fresh read-only Mercury check via money_safety) and queues nothing on
+a blocking finding. A live firing only queues
 through the existing local paths, with their holds and gates:
 
 - internal_transfer -> mercury.create_job (durable job + pool hold;
@@ -241,7 +244,10 @@ def status() -> dict:
                               "then rules, then the existing worker "
                               "(POST /transfer only when every gate, "
                               "cap and balance check passes); "
-                              "evaluation itself calls no provider",
+                              "evaluation queues nothing until pool "
+                              "reconciliation passes (supplied report "
+                              "or fresh read-only Mercury reads), and "
+                              "itself writes to no provider",
             "real_money_required": True,
             "detail": "The engine runs by itself inside Blaze; dollars "
                       "must be real. No seed, fake credit or simulation "
@@ -812,10 +818,39 @@ def bootstrap_pool_rule() -> dict:
             "enabled": bool(rule["enabled"]), "rule": rule}
 
 
-def evaluate() -> dict:
-    """One evaluation of every enabled rule. No provider call.
+def _blocking_finding_summary(finding) -> dict:
+    """Type/ref/status only: reconciliation refs are already hashed,
+    and no rule, account or transaction identifier leaves here."""
+    if isinstance(finding, str):
+        return {"type": finding}
+    if not isinstance(finding, dict):
+        return {"type": "malformed_finding"}
+    out = {"type": str(finding.get("type") or "malformed_finding")}
+    for key in ("ref", "status"):
+        if finding.get(key) is not None:
+            out[key] = finding[key]
+    return out
 
-    Kill switch off is a hard stop before any rule is even read.
+
+def evaluate(rule_ids=None, reconciliation_report=None) -> dict:
+    """One evaluation of the enabled rules, reconciliation first.
+
+    Kill switch off is a hard stop before any rule is even read and
+    before any reconciliation read (the disabled pool-rule bootstrap
+    above it is unchanged). While enabled in production, pool
+    reconciliation is checked under the automation lock, before any
+    rule is evaluated or queued: ``reconciliation_report`` when the
+    caller ran it this same cycle (worker_aggregator), otherwise a
+    fresh read-only check. That fresh check is safe inside
+    injector.run_once -- pool reconciliation credits only through
+    injector._apply and never re-enters the Injector or automation
+    cycle -- and a check that raises queues nothing. Any blocking
+    finding stops the whole evaluation: no rule evaluated, no claim,
+    hold, job or order created, UNKNOWN still manual-only.
+
+    ``rule_ids`` scopes the evaluation to those enabled rules only
+    (an empty scope evaluates none); None keeps every enabled rule.
+    No provider write either way.
     """
     bootstrap_pool_rule()
     if not automation_enabled():
@@ -830,16 +865,50 @@ def evaluate() -> dict:
                 "results": [], "detail": "Another automation evaluation "
                                          "is in progress; skipped."}
     try:
-        conn = db.get_conn()
-        try:
-            cur = conn.cursor()
-            cur.execute(f"SELECT {_RULE_COLS} FROM "
-                        "injector_automation_rules WHERE environment = "
-                        "'production' AND enabled = 1 "
-                        "ORDER BY created_at, rule_id")
-            rules = [_dict(_RULE_COLS, r) for r in cur.fetchall()]
-        finally:
-            conn.close()
+        # Lazy: money_safety reads the pool/Injector, so importing it
+        # at module top would risk a cycle back into this module.
+        import money_safety
+        _report, blockers = money_safety.check_reconciliation(
+            reconciliation_report)
+        if blockers:
+            findings = [_blocking_finding_summary(f) for f in blockers]
+            types = sorted({f["type"] for f in findings})
+            mercury.audit("injector_automation_reconciliation_blocked",
+                          {"blocking_finding_types": types,
+                           "blocking_findings": len(findings)})
+            return {"enabled": True, "evaluated": 0, "results": [],
+                    "blocked": True,
+                    "block_reasons": ["reconciliation_blocking_findings"],
+                    "blocking_finding_types": types,
+                    "blocking_findings": findings,
+                    "transfers_enabled": mercury.transfers_enabled(),
+                    "detail": "Pool reconciliation reported blocking "
+                              "findings; no rule evaluated and nothing "
+                              "claimed, held or queued. Resolve them "
+                              "(UNKNOWN is manual-only) and the next "
+                              "cycle reconsiders the same triggers."}
+        scope = None
+        if rule_ids is not None:
+            scope = ((rule_ids,) if isinstance(rule_ids, str)
+                     else tuple(rule_ids))
+        rules = []
+        if scope is None or scope:
+            conn = db.get_conn()
+            try:
+                cur = conn.cursor()
+                sql = (f"SELECT {_RULE_COLS} FROM "
+                       "injector_automation_rules WHERE environment = "
+                       "'production' AND enabled = 1")
+                args = ()
+                if scope is not None:
+                    sql += (" AND rule_id IN ("
+                            + ", ".join("?" * len(scope)) + ")")
+                    args = scope
+                cur.execute(db.q(sql + " ORDER BY created_at, rule_id"),
+                            args)
+                rules = [_dict(_RULE_COLS, r) for r in cur.fetchall()]
+            finally:
+                conn.close()
         results = []
         for rule in rules:  # sequential: each hold is seen by the next
             try:

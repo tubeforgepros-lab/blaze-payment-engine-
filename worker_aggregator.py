@@ -1,28 +1,54 @@
-"""One default-off worker cycle over Blaze's existing Mercury pieces.
+"""The ACH aggregator: Blaze's top entry point, default off.
 
-This module is an orchestrator, not a money rail. It creates no
-ledger entry, rule, job or transfer of its own, calls no provider
-directly, enables no gate, and changes no cap. One enabled cycle is,
-in this exact order:
+Hierarchy (files keep their names; this module is the top of the
+stack, and the only scheduled entry point):
 
-1. ``pool_reconciliation.reconcile_pool`` -- Mercury evidence vs the
+    cron / systemd timer (one scheduler, disabled templates)
+      -> ACH aggregator (this module, one cross-process lock)
+        -> Plaid Auth/Balance + approved ACH pull and settlement
+           reconciliation (plaid_auth_funding.py, off, client-less)
+        -> pool reconciliation (blocking findings stop money)
+        -> Injector pool seeding (the sole credit authority, once
+           per settled Mercury transaction) and scoped rules
+        -> internal transfer worker
+        -> one audit row; liveliness.py reads it afterwards
+
+Being on top bypasses nothing: every gate, $1 default cap,
+idempotency key and reconciliation block is enforced inside the
+stage that owns it, exactly as if called directly, and no stage
+may be scheduled independently beside this cycle. This module
+itself creates no ledger entry, rule, job or transfer, calls no
+provider directly, enables no gate, and changes no cap. One
+enabled cycle is, in this exact order:
+
+1. ``plaid_auth_funding.run_cycle`` -- the external-bank ACH funding
+   adapter, OFF by default (PLAID_AUTH_FUNDING_ENABLED=false: no
+   provider call, no database touch). Plaid Auth/Balance verify and
+   read only; the one ACH pull path is an approved ACH originator
+   (Plaid Transfer or a contracted originator), which does not
+   exist in this repo, so enabled-but-unwired is
+   blocked/originator_missing and an unacknowledged returned ACH
+   blocks too. It records settled evidence and links refs only;
+   it never seeds or credits -- step 3's Injector does that, once,
+   from the real settled Mercury deposit.
+2. ``pool_reconciliation.reconcile_pool`` -- Mercury evidence vs the
    pool; a missing settled seed is backfilled only through the
    Injector's existing once-only credit authority, everything else
    is flagged. Manual/simulated seeds are reported and never fund.
-2. ``injector.run_once(evaluate_automation=False)`` -- the existing
+3. ``injector.run_once(evaluate_automation=False)`` -- the existing
    read/credit sync, with automation deliberately NOT evaluated
-   inside it, so step 3 is the one automation evaluation.
-3. ``injector_automation.evaluate`` -- bootstraps the pool rule
+   inside it, so step 4 is the one automation evaluation.
+4. ``injector_automation.evaluate`` -- bootstraps the pool rule
    DISABLED if its opaque refs are configured, then honours
    INJECTOR_AUTOMATION_ENABLED (false by default), each rule's own
    enabled flag, rail gates and caps exactly as it already does.
-4. ``mercury_worker.run_once(injector_summary=...)`` -- the existing
-   internal-transfer worker, handed step 2's summary so it does not
+5. ``mercury_worker.run_once(injector_summary=...)`` -- the existing
+   internal-transfer worker, handed step 3's summary so it does not
    run a second Injector/automation cycle inside itself. It still
    sweeps open jobs, honours MERCURY_TRANSFERS_ENABLED and every
    cap/enrollment/real-balance/pool check, and sends at most the
    one job it would have sent anyway.
-5. One aggregated audit row and status report: counts, statuses and
+6. One aggregated audit row and status report: counts, statuses and
    hashed refs only -- never a full account, transaction, job or
    rule identifier, and never a stage's free-text detail.
 
@@ -43,9 +69,11 @@ mismatch (amount/account/direction/status, claim and job amounts),
 unknown_transfer (UNKNOWN is manual-only, never resent or worked
 around), malformed_transaction, duplicate_in_feed,
 duplicate_pool_seed, missing_at_mercury, claim_missing_pool_seed,
-queued_claim_missing_job, a stuck SUBMITTING transfer (an ambiguous
-in-flight write), a stuck transfer with no recognised status, and
-any finding type this module does not recognise. Exactly three
+queued_claim_missing_job, a SUBMITTING transfer of any age (an
+ambiguous in-flight write), a reconciliation truncated by the page
+cap, a stuck transfer with no recognised status, and any finding
+type this module does not recognise. The classification itself is
+money_safety's, shared with every other money stage. Exactly three
 things do not block, because blocking them would deadlock the very
 cycle that remedies them or punish money that was never counted:
 manual_seed_ignored (never funding, by construction), stuck_claim
@@ -63,6 +91,11 @@ CLI only, deliberately: no server endpoint, so this adds no new
 HTTP surface. ``python worker_aggregator.py --once`` for cron, or
 ``--interval`` seconds (default WORKER_AGGREGATOR_INTERVAL_SECONDS,
 300, minimum 30) for a worker. Both are no-ops while disabled.
+Every report carries ``exit_code``, and ``--once`` exits with it,
+so cron can tell the outcomes apart without parsing prose: 0 only
+for ok or disabled, 1 for blocked or skipped (fail-closed, nothing
+moved, a human or the next cycle must clear it), 2 for an error, an
+audit error, or a status this module does not recognise.
 """
 
 from __future__ import annotations
@@ -80,24 +113,21 @@ import injector
 import injector_automation
 import mercury
 import mercury_worker
+import money_safety
+import plaid_auth_funding
 import pool_reconciliation
 
 logger = logging.getLogger("blaze.worker_aggregator")
 
 _LOCK = 727278  # Postgres advisory lock key, one aggregator cycle
-_STAGES = ("reconciliation", "injector", "automation",
-           "transfer_worker")
+_STAGES = ("plaid_auth_funding", "reconciliation", "injector",
+           "automation", "transfer_worker")
 
-# Reconciliation finding types that stop the money stages. Anything
-# unrecognised blocks too; see _is_blocking for the three exceptions.
-BLOCKING_FINDINGS = frozenset({
-    "amount_mismatch", "account_mismatch", "direction_mismatch",
-    "status_mismatch", "claim_amount_mismatch", "job_amount_mismatch",
-    "unknown_transfer", "malformed_transaction", "duplicate_in_feed",
-    "duplicate_pool_seed", "missing_at_mercury",
-    "claim_missing_pool_seed", "queued_claim_missing_job",
-})
-NONBLOCKING_FINDINGS = frozenset({"manual_seed_ignored", "stuck_claim"})
+# Reconciliation finding types that stop the money stages: the one
+# shared classification in money_safety, re-exported here. Anything
+# unrecognised blocks too; see money_safety for the three exceptions.
+BLOCKING_FINDINGS = money_safety.BLOCKING_FINDINGS
+NONBLOCKING_FINDINGS = money_safety.NONBLOCKING_FINDINGS
 # The same integrity signals, if the Injector sync sees them first.
 BLOCKING_INJECTOR_OUTCOMES = frozenset({
     "amount_mismatch", "account_mismatch", "direction_mismatch",
@@ -124,18 +154,32 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _is_blocking(finding) -> bool:
-    if not isinstance(finding, dict):
-        return True
-    kind = finding.get("type")
-    if kind in NONBLOCKING_FINDINGS:
-        return False
-    if kind == "stuck_transfer":
-        # QUEUED/SUBMITTED are what the worker is for; SUBMITTING is
-        # an ambiguous in-flight write, and no status proves nothing.
-        return finding.get("status") not in (mercury.QUEUED,
-                                             mercury.SUBMITTED)
-    return True  # BLOCKING_FINDINGS, and anything unrecognised
+_is_blocking = money_safety.is_blocking
+
+
+def exit_code_for(report) -> int:
+    """0 ok/disabled, 1 blocked/skipped, 2 error of any kind.
+
+    An audit error is 2 whatever the cycle status was -- a cycle
+    nobody can prove happened is not a success -- and a missing or
+    unrecognised status is 2 rather than a guess.
+    """
+    if not isinstance(report, dict):
+        return 2
+    audit = report.get("audit")
+    if isinstance(audit, str) and audit.startswith("error"):
+        return 2
+    status = report.get("status")
+    if status in ("ok", "disabled"):
+        return 0
+    if status in ("blocked", "skipped"):
+        return 1
+    return 2  # "error", and anything unrecognised
+
+
+def _with_exit_code(report: dict) -> dict:
+    report["exit_code"] = exit_code_for(report)
+    return report
 
 
 def _finding_summary(finding) -> dict:
@@ -143,7 +187,8 @@ def _finding_summary(finding) -> dict:
         return {"type": "malformed_finding"}
     allowed = ("type", "ref", "status", "count", "amount_cents",
                 "mercury_amount_cents", "pool_amount_cents",
-                "claim_amount_cents", "job_amount_cents")
+                "claim_amount_cents", "job_amount_cents",
+                "pages_read", "page_size")
     out = {k: finding[k] for k in allowed if k in finding}
     if finding.get("rule_id"):
         out["rule_ref"] = _ref(finding["rule_id"])
@@ -155,6 +200,16 @@ def _counts(values) -> dict:
     for value in values:
         out[value] = out.get(value, 0) + 1
     return out
+
+
+def _plaid_auth_summary(report: dict) -> dict:
+    # Counts, gates and a reason code only: no event, enrollment,
+    # account or transaction reference, and no free-text detail.
+    return {k: report.get(k) for k in (
+        "enabled", "reason", "originator_kind", "originator_configured",
+        "ach_initiated", "polled", "settled", "returned", "linked",
+        "anomalies", "blocking_returns", "seeds",
+        "pool_seeded_by_adapter")}
 
 
 def _injector_summary(report: dict) -> dict:
@@ -223,26 +278,30 @@ def run_once() -> dict:
             "blocking_findings": [], "nonblocking_findings": [],
             "block_reasons": [], "money_stage_blocked": False}
     if not base["enabled"]:
-        return {**base, "status": "disabled", "finished_at": _now(),
-                "detail": "WORKER_AGGREGATOR_ENABLED is not true; no "
-                          "lock, no stage, no audit, nothing moved."}
+        return _with_exit_code(
+            {**base, "status": "disabled", "finished_at": _now(),
+             "detail": "WORKER_AGGREGATOR_ENABLED is not true; no "
+                       "lock, no stage, no audit, nothing moved."})
     try:
         environment = mercury.validate_environment()
     except Exception as exc:
-        return {**base, "status": "error", "finished_at": _now(),
-                "error_class": type(exc).__name__,
-                "detail": "Environment refused; no stage ran."}
+        return _with_exit_code(
+            {**base, "status": "error", "finished_at": _now(),
+             "error_class": type(exc).__name__,
+             "detail": "Environment refused; no stage ran."})
     if environment != "production":
-        return {**base, "status": "blocked", "finished_at": _now(),
-                "block_reasons": ["production_only"],
-                "money_stage_blocked": True,
-                "detail": "Production only; sandbox dummy money never "
-                          "enters this cycle. No stage ran."}
+        return _with_exit_code(
+            {**base, "status": "blocked", "finished_at": _now(),
+             "block_reasons": ["production_only"],
+             "money_stage_blocked": True,
+             "detail": "Production only; sandbox dummy money never "
+                       "enters this cycle. No stage ran."})
     lock = injector._acquire_cycle_lock(_LOCK, "worker-aggregator")
     if lock is None:
-        return {**base, "status": "skipped", "finished_at": _now(),
-                "detail": "Another aggregator cycle holds the lock; "
-                          "skipped, no stage ran twice."}
+        return _with_exit_code(
+            {**base, "status": "skipped", "finished_at": _now(),
+             "detail": "Another aggregator cycle holds the lock; "
+                       "skipped, no stage ran twice."})
 
     report = {**base, "status": "ok"}
     stages, reasons = report["stages"], report["block_reasons"]
@@ -271,11 +330,30 @@ def run_once() -> dict:
         return raw
 
     try:
+        # ACH funding evidence first, so a settled deposit the
+        # Injector is about to see is already on record. Disabled
+        # (the default) is a skipped no-op; enabled without an
+        # approved originator, or with a returned ACH or anomaly,
+        # blocks the money stages below while the read/credit sync
+        # still runs. This stage never seeds: the Injector does.
+        plaid_ach = run("plaid_auth_funding",
+                        plaid_auth_funding.run_cycle,
+                        _plaid_auth_summary)
+        if plaid_ach is not None:
+            if plaid_ach.get("status") == "skipped":
+                stages["plaid_auth_funding"]["status"] = "skipped"
+            elif plaid_ach.get("status") != "ok":
+                stages["plaid_auth_funding"]["status"] = "blocked"
+                reason = plaid_ach.get("reason")
+                reasons.append("plaid_auth_funding_" + (
+                    reason if isinstance(reason, str) and reason
+                    else "blocked"))
         recon = run("reconciliation", pool_reconciliation.reconcile_pool,
                     lambda r: {
                         "backfilled_pool_seeds": r.get("backfilled_pool_seeds"),
                         "settled_deposits_seen": r.get("settled_deposits_seen"),
                         "clean": r.get("clean"),
+                        "truncated": bool(r.get("truncated")),
                         "findings": len(r.get("findings") or []),
                         "finding_types": _counts(
                             f.get("type") if isinstance(f, dict)
@@ -289,11 +367,15 @@ def run_once() -> dict:
                 report["status"] = "error"
                 recon = None
             else:
+                # The whole report, not just its findings: a
+                # truncated reconciliation blocks even if its
+                # findings list forgot to say so.
                 report["blocking_findings"] = [
-                    _finding_summary(f) for f in findings if _is_blocking(f)]
+                    _finding_summary(f)
+                    for f in money_safety.blocking_findings(recon)]
                 report["nonblocking_findings"] = [
-                    _finding_summary(f) for f in findings
-                    if not _is_blocking(f)]
+                    _finding_summary(f)
+                    for f in money_safety.nonblocking_findings(recon)]
                 if report["blocking_findings"]:
                     reasons.append("reconciliation_blocking_findings")
 
@@ -322,8 +404,14 @@ def run_once() -> dict:
                     reasons.append("injector_blocking_outcomes")
 
         if injected is not None and not reasons:
-            automation = run("automation", injector_automation.evaluate,
-                             _automation_summary)
+            # Scoped to the pool rule, on this cycle's reconciliation:
+            # no other rule queues here and no second recon read runs.
+            automation = run(
+                "automation",
+                lambda: injector_automation.evaluate(
+                    rule_ids=(injector_automation.POOL_RULE_ID,),
+                    reconciliation_report=recon),
+                _automation_summary)
             if automation is not None:
                 if automation.get("skipped"):
                     stages["automation"]["status"] = "skipped"
@@ -334,7 +422,9 @@ def run_once() -> dict:
             if not reasons:
                 run("transfer_worker",
                     lambda: mercury_worker.run_once(
-                        injector_summary=injected),
+                        injector_summary=injected,
+                        reconciliation_report=recon,
+                        rule_id=injector_automation.POOL_RULE_ID),
                     _worker_summary)
 
         report["money_stage_blocked"] = (
@@ -360,6 +450,8 @@ def run_once() -> dict:
                     for f in report["nonblocking_findings"]}),
                 "backfilled_pool_seeds": stages["reconciliation"].get(
                     "backfilled_pool_seeds"),
+                "reconciliation_truncated": stages[
+                    "reconciliation"].get("truncated"),
                 "automation_outcomes": stages["automation"].get(
                     "outcomes", {}),
                 "transfers_enabled": stages["transfer_worker"].get(
@@ -377,7 +469,7 @@ def run_once() -> dict:
             "blocking_refs": [f.get("ref")
                               for f in report["blocking_findings"]]},
             sort_keys=True))
-        return report
+        return _with_exit_code(report)  # after audit: its error is 2
     finally:
         lock.release()
 
@@ -393,10 +485,12 @@ def run_forever(interval=None, *, max_cycles=None, sleep=time.sleep,
     while max_cycles is None or len(reports) < max_cycles:
         try:
             report = cycle()
+            if not isinstance(report, dict):
+                raise TypeError("aggregator cycle returned no report dict")
         except Exception as exc:
             logger.exception("Worker aggregator cycle failed")
             report = {"status": "error", "error_class": type(exc).__name__}
-        reports.append(report)
+        reports.append(_with_exit_code(report))
         print(json.dumps(report, default=str, sort_keys=True))
         if max_cycles is not None and len(reports) >= max_cycles:
             break
@@ -404,21 +498,38 @@ def run_forever(interval=None, *, max_cycles=None, sleep=time.sleep,
     return reports
 
 
-def main() -> None:
+def main(argv=None) -> int:
+    """CLI. ``--once`` prints one JSON report, ``exit_code``
+    included, and returns that code (see exit_code_for); an
+    unexpected failure is a JSON error report and 2, never a
+    traceback-only exit cron could read as success. The interval
+    loop prints each cycle's report with its own ``exit_code`` and
+    returns 0 only if it is ever asked to stop."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--once", action="store_true",
-                        help="one aggregator cycle, then exit (cron)")
+                        help="one aggregator cycle, then exit (cron): "
+                             "0 ok/disabled, 1 blocked/skipped, "
+                             "2 error or audit error")
     parser.add_argument("--interval", type=int, default=None,
                         help="seconds between cycles (default "
                              "WORKER_AGGREGATOR_INTERVAL_SECONDS or 300, "
                              "minimum 30)")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO)
     if args.once:
-        print(json.dumps(run_once(), default=str, sort_keys=True))
-        return
+        try:
+            report = run_once()
+            if not isinstance(report, dict):
+                raise TypeError("aggregator cycle returned no report dict")
+        except Exception as exc:
+            logger.exception("Worker aggregator cycle failed")
+            report = {"status": "error", "error_class": type(exc).__name__}
+        report = _with_exit_code(report)
+        print(json.dumps(report, default=str, sort_keys=True))
+        return report["exit_code"]
     run_forever(args.interval)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

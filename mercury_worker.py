@@ -1,8 +1,15 @@
 """Blaze background worker: Mercury internal transfers.
 
-One cycle: reconcile open jobs, then claim at most one QUEUED job,
-check the Mercury balance and cap, call POST /transfer
+One cycle: reconcile open jobs, then (production, transfers on)
+gate on pool reconciliation in here -- supplied same-cycle report or
+a fresh money_safety check, so CLI/API cannot bypass it -- claim at
+most one QUEUED job (never beside a SUBMITTING or UNKNOWN job, and
+only that rule's jobs when rule_id is given), check the Mercury
+balance and cap, call POST /transfer
 exactly once with the job's idempotency key, and record both legs.
+A transient production condition found before that write returns
+the job to QUEUED with its hold active; only a definite provider
+write rejection is FAILED, and an ambiguous write is UNKNOWN.
 Reconciliation is a bounded READ loop (reconciliation_loop.py): after
 that one gated write, and for already-open SUBMITTED jobs, the worker
 goes back to Mercury and polls both legs with backoff+jitter inside
@@ -163,7 +170,47 @@ def poll_job(key: str, *, cfg=None, deadline=None, sleep=None, clock=None,
 _INJECTOR_UNSET = object()
 
 
-def run_once(*, injector_summary=_INJECTOR_UNSET) -> dict:
+def _reconciliation_gate(report):
+    """(report, blocking findings) from money_safety, fail-closed.
+
+    Lazily imported: money_safety lazily imports pool_reconciliation,
+    which imports the Injector, so nothing here cycles at module
+    load. A supplied report is checked as-is; no report means a
+    fresh pool reconciliation. A truncated report blocks even if
+    its findings forgot to say so (money_safety already ensures
+    this; kept explicit here), and a check that itself fails is a
+    blocker, never a pass: unproven evidence sends nothing.
+    """
+    try:
+        import money_safety
+
+        report, blockers = money_safety.check_reconciliation(report)
+    except Exception as exc:
+        logger.exception("Pool reconciliation check failed; "
+                         "no transfer claimed")
+        return report, [{"type": "reconciliation_error",
+                         "error_class": type(exc).__name__}]
+    blockers = list(blockers or [])
+    if isinstance(report, dict) and report.get("truncated") and not any(
+            isinstance(f, dict)
+            and f.get("type") == "reconciliation_truncated"
+            for f in blockers):
+        blockers.append({"type": "reconciliation_truncated"})
+    return report, blockers
+
+
+def _blocker_reasons(blockers) -> list[str]:
+    reasons = []
+    for finding in blockers:
+        reason = (str(finding.get("type")) if isinstance(finding, dict)
+                  else str(finding))
+        if reason not in reasons:
+            reasons.append(reason)
+    return reasons
+
+
+def run_once(*, injector_summary=_INJECTOR_UNSET,
+             reconciliation_report=None, rule_id=None) -> dict:
     """One worker cycle. Returns a summary with no secrets.
 
     injector_summary is for worker_aggregator.py only: it has just
@@ -174,6 +221,27 @@ def run_once(*, injector_summary=_INJECTOR_UNSET) -> dict:
     waives nothing below: a skipped cycle still claims nothing, and
     the gates, caps, enrollment, real Mercury balance and Injector
     pool are all still checked against the database and Mercury.
+
+    In production with transfers enabled, pool reconciliation gates
+    the claim itself, in here, so no caller can bypass it: the
+    aggregator may hand over its same-cycle reconciliation_report,
+    and every other caller (direct CLI, POST worker/run-once) gets a
+    fresh money_safety check instead. Blocking or truncated findings
+    claim and send nothing. rule_id scopes the claim to jobs that
+    rule queued (mercury.claim_next_queued); the SUBMITTING/UNKNOWN
+    refusal stays global. Sandbox gets no reconciliation gate and,
+    with the default rule_id, is unchanged.
+
+    A transient production condition found after the claim but
+    before any write -- cap, Mercury read error/rejection,
+    unenrolled or missing account, insufficient or unknown balance,
+    insufficient Injector pool -- returns the job to QUEUED with its
+    hold still active, so a later cycle can send the same job once
+    the condition clears; nothing was attempted, so nothing is
+    terminally consumed. Only the write itself is terminal or
+    ambiguous: a definite provider rejection is FAILED, anything
+    else UNKNOWN. Sandbox keeps failing pre-write conditions, as
+    before.
     """
     mercury.validate_environment()
     # Behind the scenes, production only: inject any real deposit that
@@ -208,13 +276,41 @@ def run_once(*, injector_summary=_INJECTOR_UNSET) -> dict:
         return {"transfers_enabled": False, "synced": synced, "reconciliation": open_reconciliation,
                 "injector": injected,
                 "processed": None, "detail": "Mercury transfers are disabled."}
+    # Production money gate, before any claim: supplied same-cycle
+    # report or a fresh pool reconciliation, so the direct CLI/API
+    # path cannot bypass what the aggregator checks. Only with
+    # transfers enabled -- a disabled cycle above still just syncs.
+    pool_report = None
+    if mercury.is_production():
+        pool_report, blockers = _reconciliation_gate(reconciliation_report)
+        if blockers:
+            reasons = _blocker_reasons(blockers)
+            return {"transfers_enabled": True, "synced": synced,
+                    "reconciliation": open_reconciliation,
+                    "injector": injected, "processed": None,
+                    "blocked": True, "blocked_reasons": reasons,
+                    "block_reasons": reasons,
+                    "blocking_findings": blockers,
+                    "pool_reconciliation": pool_report,
+                    "detail": "Pool reconciliation blocks this transfer "
+                              "cycle (" + ", ".join(reasons) + "); no "
+                              "transfer claimed or sent."}
+
+    def done(processed, **extra):
+        return {"transfers_enabled": True, "synced": synced,
+                "reconciliation": open_reconciliation, "injector": injected,
+                **({"pool_reconciliation": pool_report}
+                   if pool_report is not None else {}),
+                "processed": processed, **extra}
+
     config = mercury.configured_accounts()
     if config is None:
         raise mercury.MercuryConfigError(
             "Mercury accounts are not configured for this environment.")
-    job = mercury.claim_next_queued()
+    max_cents = mercury.max_transfer_cents()  # bad cap env: claim nothing
+    job = mercury.claim_next_queued(rule_id=rule_id)
     if job is None:
-        return {"transfers_enabled": True, "synced": synced, "reconciliation": open_reconciliation, "injector": injected, "processed": None}
+        return done(None)
     key = job["idempotency_key"]
     src, dst = mercury.job_accounts(key)
     src = src or config["source_account_id"]
@@ -224,52 +320,72 @@ def run_once(*, injector_summary=_INJECTOR_UNSET) -> dict:
         return mercury.transition(key, (mercury.SUBMITTING,), mercury.FAILED,
                                   failure_reason=reason)
 
-    if job["amount_cents"] > mercury.max_transfer_cents():
-        return {"transfers_enabled": True, "synced": synced, "reconciliation": open_reconciliation, "injector": injected,
-                "processed": fail("Amount exceeds MERCURY_MAX_TRANSFER_CENTS.")}
+    def pre_write(code, reason):
+        # Nothing was written to Mercury yet. Production: the job goes
+        # back to QUEUED, hold still ACTIVE (mercury.transition), for
+        # a later cycle -- a transient condition never terminally
+        # consumes a funded job. Sandbox keeps its definite FAILED.
+        if not mercury.is_production():
+            return done(fail(reason))
+        out = mercury.transition(key, (mercury.SUBMITTING,), mercury.QUEUED,
+                                 failure_reason=reason)
+        mercury.audit("transfer_pre_write_blocked",
+                      {"idempotency_key": key, "reason": code,
+                       "detail": reason[:200]})
+        return done(out, blocked=True, blocked_reasons=[code],
+                    block_reasons=[code],
+                    detail=reason + " Job returned to QUEUED with its "
+                                    "hold active; no write was made.")
+
+    if job["amount_cents"] > max_cents:
+        return pre_write("cap_exceeded",
+                         "Amount exceeds MERCURY_MAX_TRANSFER_CENTS.")
     try:
         accounts = {a["id"]: a for a in mercury.get_accounts()}
     except mercury.MercuryRejected as exc:
-        return {"transfers_enabled": True, "synced": synced, "reconciliation": open_reconciliation, "injector": injected,
-                "processed": fail(str(exc))}
+        # A rejected READ proves nothing about the transfer, which
+        # was never attempted: transient, unlike a rejected write.
+        return pre_write("mercury_read_rejected", str(exc))
     except Exception:
-        # No transfer was attempted yet, so failing is safe and definite.
-        return {"transfers_enabled": True, "synced": synced, "reconciliation": open_reconciliation, "injector": injected,
-                "processed": fail("Could not check Mercury balance; "
-                                  "no transfer attempted.")}
+        return pre_write("mercury_read_error",
+                         "Could not check Mercury balance; "
+                         "no transfer attempted.")
     if mercury.is_production() and not {src, dst} <= {
             r["account_id"] for r in mercury.enrolled_accounts()}:
-        return {"transfers_enabled": True, "synced": synced, "reconciliation": open_reconciliation, "injector": injected,
-                "processed": fail("Job account is no longer enrolled; "
-                                  "no transfer attempted.")}
+        return pre_write("account_unenrolled",
+                         "Job account is no longer enrolled; "
+                         "no transfer attempted.")
     source = accounts.get(src)
     if source is None or dst not in accounts:
-        return {"transfers_enabled": True, "synced": synced, "reconciliation": open_reconciliation, "injector": injected,
-                "processed": fail("Configured Mercury account not found.")}
+        return pre_write("account_not_found",
+                         "Configured Mercury account not found.")
     balance = mercury._cents_or_none(source.get("availableBalance"))
-    if balance is None or balance < job["amount_cents"]:  # unknown fails closed
-        return {"transfers_enabled": True, "synced": synced, "reconciliation": open_reconciliation, "injector": injected,
-                "processed": fail("Insufficient Mercury balance.")}
+    if balance is None:  # unknown fails closed, but is not terminal
+        return pre_write("unknown_mercury_balance",
+                         "Mercury balance unknown; no transfer attempted.")
+    if balance < job["amount_cents"]:
+        return pre_write("insufficient_mercury_balance",
+                         "Insufficient Mercury balance.")
     if mercury.is_production() and injector.available_for_job(job) < job["amount_cents"]:
         # Real balance is not enough: Blaze spends only money the
         # Injector saw arrive and credited. Sandbox keeps dummy rules.
-        return {"transfers_enabled": True, "synced": synced, "reconciliation": open_reconciliation, "injector": injected,
-                "processed": fail("Insufficient Injector pool source (injected ledger) balance: "
-                                  "no credited Mercury deposit in THIS "
-                                  "account covers this transfer; other "
-                                  "enrolled balances do not fund it.")}
+        return pre_write("insufficient_injector_pool",
+                         "Insufficient Injector pool source (injected ledger) balance: "
+                         "no credited Mercury deposit in THIS "
+                         "account covers this transfer; other "
+                         "enrolled balances do not fund it.")
     try:
         result = mercury.create_transfer(src, dst,
                                          job["amount_cents"], key)
     except mercury.MercuryRejected as exc:
-        return {"transfers_enabled": True, "synced": synced, "reconciliation": open_reconciliation, "injector": injected,
-                "processed": fail(str(exc))}
+        # The WRITE was definitely rejected: terminal, never requeued.
+        return done(fail(str(exc)))
     except Exception:
         logger.exception("Mercury transfer %s outcome unknown", key)
-        return {"transfers_enabled": True, "synced": synced, "reconciliation": open_reconciliation, "injector": injected, "processed":
-                mercury.transition(key, (mercury.SUBMITTING,), mercury.UNKNOWN,
-                                   failure_reason="Provider outcome unknown; "
-                                                  "reconciliation required.")}
+        return done(mercury.transition(
+            key, (mercury.SUBMITTING,), mercury.UNKNOWN,
+            failure_reason="Provider outcome unknown; "
+                           "reconciliation required."))
     debit = result.get("debitTransaction") if isinstance(result, dict) else None
     credit = result.get("creditTransaction") if isinstance(result, dict) else None
     target = (_status_from_legs([debit.get("status"), credit.get("status")])
@@ -279,11 +395,11 @@ def run_once(*, injector_summary=_INJECTOR_UNSET) -> dict:
         # A 2xx without both leg IDs, exact amounts and recognised,
         # uncontradicted statuses proves neither execution nor
         # non-execution: UNKNOWN with the hold spent, never retried.
-        return {"transfers_enabled": True, "synced": synced, "reconciliation": open_reconciliation, "injector": injected, "processed":
-                mercury.transition(key, (mercury.SUBMITTING,), mercury.UNKNOWN,
-                                  failure_reason="Mercury transfer response "
-                                                 "not recognised; manual "
-                                                 "reconciliation required.")}
+        return done(mercury.transition(
+            key, (mercury.SUBMITTING,), mercury.UNKNOWN,
+            failure_reason="Mercury transfer response "
+                           "not recognised; manual "
+                           "reconciliation required."))
     processed = mercury.transition(key, (mercury.SUBMITTING,), target,
                                    debit_id=debit.get("id"),
                                    credit_id=credit.get("id"))
@@ -297,10 +413,8 @@ def run_once(*, injector_summary=_INJECTOR_UNSET) -> dict:
         "kind": "internal_transfer", "idempotency_key": key,
         "attempts": poll["attempts"], "read_errors": poll["read_errors"],
         "stopped": poll["stopped"], "status": poll["status"]})
-    return {"transfers_enabled": True, "synced": synced,
-            "reconciliation": {**open_reconciliation,
-                               "processed_poll": poll},
-            "injector": injected, "processed": processed}
+    return done(processed, reconciliation={**open_reconciliation,
+                                           "processed_poll": poll})
 
 
 def main() -> None:

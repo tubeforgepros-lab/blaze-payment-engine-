@@ -301,9 +301,22 @@ def test_failed_job_releases_hold_and_legacy_backfill(client, feed, monkeypatch)
     assert client.post("/v1/mercury/transfers", headers=KEY, json={
         "idempotency_key": "mercury-prod-1", "amount_cents": 100}).status_code == 200
     assert injector.pool_balance()["available_cents"] == 900
-    feed.fake.balance = 0.0  # real balance gone: worker fails it, hold frees
+    feed.fake.balance = 0.0  # real balance gone: transient, job requeued
     out = mercury_worker.run_once()
-    assert out["processed"]["status"] == "FAILED" and feed.fake.calls == []
+    assert out["processed"]["status"] == "QUEUED" and feed.fake.calls == []
+    assert out["blocked_reasons"] == ["insufficient_mercury_balance"]
+    pool = injector.pool_balance()
+    assert pool["reserved_cents"] == 100 and pool["available_cents"] == 900
+    assert mercury.list_holds()[0]["status"] == "ACTIVE"
+    # Balance back, but the WRITE is definitely rejected: that is the
+    # terminal outcome, and only it frees the hold.
+    feed.fake.balance = 10.00
+    writes = []
+    def rejected(*a):
+        writes.append(a); raise mercury.MercuryRejected("Mercury HTTP 400")
+    monkeypatch.setattr(mercury, "create_transfer", rejected)
+    out = mercury_worker.run_once()
+    assert out["processed"]["status"] == "FAILED" and len(writes) == 1
     pool = injector.pool_balance()
     assert pool["reserved_cents"] == 0 and pool["available_cents"] == 1000
     assert mercury.list_holds()[0]["status"] == "RELEASED"

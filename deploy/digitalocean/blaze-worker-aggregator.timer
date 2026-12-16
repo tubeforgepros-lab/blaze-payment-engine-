@@ -1,0 +1,24 @@
+# TEMPLATE ONLY - DISABLED by default. Installing this file and
+# running `systemctl daemon-reload` leaves it disabled and inactive;
+# only an explicit `systemctl enable --now` would schedule anything,
+# and that needs Meg's separate explicit approval first (see
+# WORKERS_AND_CRONS.md). WORKER_AGGREGATOR_ENABLED=false also makes
+# every cycle a no-op, so the timer and the kill switch must BOTH be
+# deliberately turned on, in that approved step and no other.
+[Unit]
+Description=Blaze worker aggregator every 15 minutes (disabled template)
+
+[Timer]
+Unit=blaze-worker-aggregator.service
+OnCalendar=*:0/15
+# Small spread so the cycle never lands exactly on the quarter hour
+# with everything else; the aggregator lock handles any overlap.
+RandomizedDelaySec=30s
+# Deliberately NOT Persistent: a droplet that was off must not fire a
+# catch-up money cycle at boot. The next regular tick, or a human
+# running one approved --once, is the recovery path, and
+# `python liveliness.py` (read-only) is how staleness is noticed.
+Persistent=false
+
+[Install]
+WantedBy=timers.target

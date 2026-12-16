@@ -303,7 +303,8 @@ def test_uninjected_balance_cannot_fund_transfer_or_movement(
     monkeypatch.setenv("MERCURY_TRANSFERS_ENABLED", "true")
     mercury.create_job("transfer-src-1", 100)
     out = mercury_worker.run_once()
-    assert out["processed"]["status"] == "FAILED"
+    assert out["processed"]["status"] == "QUEUED"  # transient, not consumed
+    assert out["blocked_reasons"] == ["insufficient_injector_pool"]
     assert "Injector pool source" in out["processed"]["failure_reason"]
     assert feed.fake.calls == []  # no Mercury transfer write
     monkeypatch.delenv("MERCURY_TRANSFERS_ENABLED")
@@ -318,4 +319,7 @@ def test_uninjected_balance_cannot_fund_transfer_or_movement(
     out = movements.execute_order("movement-src-1")
     assert out["status"] == "FAILED" and "Injector pool source" in out["failure_reason"]
     assert writes == []  # no movement write either
-    assert money_sources.registry()["pool"]["available_cents"] == 0
+    # The requeued transfer's $1 hold is still active against a $0
+    # pool: shown negative, never clamped, and nothing spendable.
+    assert money_sources.registry()["pool"]["available_cents"] == -100
+    assert money_sources.registry()["pool"]["reserved_cents"] == 100
