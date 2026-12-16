@@ -35,6 +35,7 @@ import dual_ledger
 import fiat_proof
 import injector
 import injector_automation
+import pool_reconciliation
 import integration_loop
 import mercury
 import mercury_services
@@ -1280,6 +1281,10 @@ class AutomationRuleRequest(BaseModel):
     cooldown_seconds: int = Field(default=0, ge=0, le=2**63 - 1, strict=True)
     allow_internal_credits: bool = Field(default=False, strict=True)
     dry_run: bool = Field(default=False, strict=True)
+    min_trigger_cents: int | None = Field(default=None, gt=0, le=2**63 - 1, strict=True)
+    max_trigger_cents: int | None = Field(default=None, gt=0, le=2**63 - 1, strict=True)
+    rule_daily_max_cents: int | None = Field(default=None, gt=0, le=2**63 - 1, strict=True)
+    exact_trigger_amount: bool = Field(default=False, strict=True)
     confirm: bool = Field(default=False, strict=True)
 
 
@@ -1384,6 +1389,15 @@ async def automation_run_once():
     real/injected balance check."""
     _mercury_guard()
     return _automation_errors(injector_automation.cycle)
+
+
+@app.post("/v1/mercury/injector/pool-reconciliation/run-once",
+          dependencies=[Depends(require_operator)])
+async def pool_reconciliation_run_once():
+    """Mercury reads + idempotent pool-seed backfill + flags. Sends,
+    resends, approves and enables nothing."""
+    _mercury_guard()
+    return _automation_errors(pool_reconciliation.reconcile_pool)
 
 
 @app.get("/v1/mercury/fiat-proof", dependencies=[Depends(require_operator)])

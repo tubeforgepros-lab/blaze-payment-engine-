@@ -778,6 +778,12 @@ def init_mercury_db() -> None:
                    UNIQUE (ledger_entry_id, line_no))""",
                  """CREATE INDEX IF NOT EXISTS journal_lines_account
                     ON journal_lines (ledger_account_id, account_code)"""],
+            # Bounded exact-deposit pool rules. Nullable/defaulted, so
+            # existing rules and a retained old deploy keep their meaning.
+            16: ["ALTER TABLE injector_automation_rules ADD COLUMN min_trigger_cents BIGINT",
+                 "ALTER TABLE injector_automation_rules ADD COLUMN max_trigger_cents BIGINT",
+                 "ALTER TABLE injector_automation_rules ADD COLUMN rule_daily_max_cents BIGINT",
+                 "ALTER TABLE injector_automation_rules ADD COLUMN exact_trigger_amount INTEGER NOT NULL DEFAULT 0"],
         }
         for version in sorted(migrations):
             if version not in applied:

@@ -118,7 +118,9 @@ _RULE_COLS = ("rule_id, request_hash, environment, enabled, dry_run, "
               "percent_basis_points, min_keep_cents, threshold_cents, "
               "threshold_armed, threshold_epoch, cooldown_seconds, "
               "allow_internal_credits, armed_at, last_fired_at, "
-              "created_at, updated_at")
+              "created_at, updated_at, min_trigger_cents, "
+              "max_trigger_cents, rule_daily_max_cents, "
+              "exact_trigger_amount")
 _EVENT_COLS = ("event_id, rule_id, trigger_key, trigger_type, status, "
                "amount_cents, available_cents, action_key, detail, "
                "created_at, updated_at")
@@ -159,7 +161,7 @@ def _public_rule(r: dict) -> dict:
            if k not in ("request_hash", "purpose_additional_info",
                         "source_account_id", "destination_account_id")}
     for k in ("enabled", "dry_run", "threshold_armed",
-              "allow_internal_credits"):
+              "allow_internal_credits", "exact_trigger_amount"):
         out[k] = bool(out[k])
     for label in ("source", "destination"):
         account_id = r.get(f"{label}_account_id")
@@ -263,6 +265,8 @@ def create_rule(rule_id, *, trigger_type, source_account_ref,
                 percent_basis_points=None, min_keep_cents=0,
                 threshold_cents=None, cooldown_seconds=0,
                 allow_internal_credits=False, dry_run=False,
+                min_trigger_cents=None, max_trigger_cents=None,
+                rule_daily_max_cents=None, exact_trigger_amount=False,
                 confirm=False) -> tuple[dict, bool]:
     """Create one DISABLED, immutable rule. Credits/queues/moves
     nothing, calls no provider. Same rule_id + same config replays;
@@ -297,6 +301,17 @@ def create_rule(rule_id, *, trigger_type, source_account_ref,
                                   "threshold_cents >= 1.")
     elif threshold_cents is not None:
         raise AutomationError("threshold_cents is threshold rules only.")
+    if (min_trigger_cents is not None or max_trigger_cents is not None
+            or exact_trigger_amount) and trigger_type != "injection":
+        raise AutomationError("Trigger bounds/exact amount are injection rules only.")
+    for v in (min_trigger_cents, max_trigger_cents, rule_daily_max_cents):
+        if v is not None and not (1 <= int(v) <= 2**63 - 1):
+            raise AutomationError("Trigger/daily bounds must be positive BIGINT cents.")
+    if (min_trigger_cents is not None and max_trigger_cents is not None
+            and int(min_trigger_cents) > int(max_trigger_cents)):
+        raise AutomationError("min_trigger_cents must not exceed max_trigger_cents.")
+    if exact_trigger_amount and int(percent_basis_points or 0) != 10_000:
+        raise AutomationError("exact_trigger_amount requires percent_basis_points=10000.")
     internal = action_rail in ("internal_transfer",
                                "internal_transfer_approval")
     if action_rail != "internal_transfer" and action_rail not in movements.RAILS:
@@ -349,6 +364,13 @@ def create_rule(rule_id, *, trigger_type, source_account_ref,
                "cooldown_seconds": int(cooldown_seconds),
                "allow_internal_credits": bool(allow_internal_credits),
                "dry_run": bool(dry_run)}
+    # Only non-defaults join the hash, so pre-existing rules replay.
+    request.update({k: v for k, v in {
+        "min_trigger_cents": min_trigger_cents,
+        "max_trigger_cents": max_trigger_cents,
+        "rule_daily_max_cents": rule_daily_max_cents,
+        "exact_trigger_amount": bool(exact_trigger_amount) or None}.items()
+        if v is not None})
     request_hash = hashlib.sha256(json.dumps(
         request, sort_keys=True).encode()).hexdigest()
     mercury.init_mercury_db()
@@ -366,7 +388,7 @@ def create_rule(rule_id, *, trigger_type, source_account_ref,
         cur.execute(db.q(
             f"INSERT INTO injector_automation_rules ({_RULE_COLS}) VALUES "
             "(?, ?, 'production', 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
-            "?, 1, 0, ?, ?, ?, NULL, ?, ?)"),
+            "?, 1, 0, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?)"),
             (rule_id, request_hash, int(bool(dry_run)), trigger_type,
              src["account_id"], action_rail,
              dst["account_id"] if dst else None, recipient_id,
@@ -374,7 +396,8 @@ def create_rule(rule_id, *, trigger_type, source_account_ref,
              fixed_amount_cents, percent_basis_points,
              int(min_keep_cents), threshold_cents,
              int(cooldown_seconds), int(bool(allow_internal_credits)),
-             now, now, now))
+             now, now, now, min_trigger_cents, max_trigger_cents,
+             rule_daily_max_cents, int(bool(exact_trigger_amount))))
         rule = _fetch_rule(cur, rule_id)
         conn.commit()
     except Exception:
@@ -470,7 +493,7 @@ def _gate_block(rule) -> str | None:
             "no gate bypassed.")
 
 
-def _daily_fired_cents() -> int:
+def _daily_fired_cents(rule_id=None) -> int:
     today = datetime.now(timezone.utc).date().isoformat()
     conn = db.get_conn()
     try:
@@ -478,7 +501,8 @@ def _daily_fired_cents() -> int:
         cur.execute(db.q(
             "SELECT COALESCE(SUM(amount_cents),0) FROM "
             "injector_automation_events WHERE substr(created_at,1,10) = ? "
-            "AND status != ?"), (today, DRY_RUN))
+            "AND status != ?" + (" AND rule_id = ?" if rule_id else "")),
+            (today, DRY_RUN, *((rule_id,) if rule_id else ())))
         return int(cur.fetchone()[0])
     finally:
         conn.close()
@@ -503,14 +527,19 @@ def _next_injection(rule) -> tuple[str, int] | None:
         cur = conn.cursor()
         kind = ("" if rule["allow_internal_credits"] else
                 "AND COALESCE(kind,'') != 'internalTransfer' ")
+        bounds, bound_args = "", []
+        if rule.get("min_trigger_cents") is not None:
+            bounds += "AND amount_cents >= ? "; bound_args.append(int(rule["min_trigger_cents"]))
+        if rule.get("max_trigger_cents") is not None:
+            bounds += "AND amount_cents <= ? "; bound_args.append(int(rule["max_trigger_cents"]))
         cur.execute(db.q(
             "SELECT transaction_id, amount_cents, credited_at FROM "
             "mercury_injections WHERE environment = 'production' AND "
             "status = 'CREDITED' AND source_account_id = ? AND "
-            f"credited_at > ? {kind}AND ('injection:' || transaction_id) "
+            f"credited_at > ? {kind}{bounds}AND ('injection:' || transaction_id) "
             "NOT IN (SELECT trigger_key FROM injector_automation_events "
             "WHERE rule_id = ?) ORDER BY credited_at, transaction_id"),
-            (rule["source_account_id"], rule["armed_at"], rule["rule_id"]))
+            (rule["source_account_id"], rule["armed_at"], *bound_args, rule["rule_id"]))
         rows = [(r[2], f"injection:{r[0]}", int(r[1]))
                 for r in cur.fetchall()]
         if rule["allow_internal_credits"]:
@@ -518,11 +547,11 @@ def _next_injection(rule) -> tuple[str, int] | None:
                 "SELECT idempotency_key, amount_cents, created_at FROM "
                 "injector_internal_credits WHERE environment = "
                 "'production' AND status = 'CREDITED' AND "
-                "destination_account_id = ? AND created_at > ? AND "
+                "destination_account_id = ? AND created_at > ? " + bounds + "AND "
                 "('internal:' || idempotency_key) NOT IN (SELECT "
                 "trigger_key FROM injector_automation_events WHERE "
                 "rule_id = ?) ORDER BY created_at, idempotency_key"),
-                (rule["source_account_id"], rule["armed_at"],
+                (rule["source_account_id"], rule["armed_at"], *bound_args,
                  rule["rule_id"]))
             rows += [(r[2], f"internal:{r[0]}", int(r[1]))
                      for r in cur.fetchall()]
@@ -709,7 +738,13 @@ def _evaluate_rule(rule) -> dict | None:
         return _blocked(rule, block)
     spendable = available - int(rule["min_keep_cents"]) - _fee(rule)
     cap = _effective_cap(rule)
-    if rule["fixed_amount_cents"] is not None:
+    if rule.get("exact_trigger_amount"):
+        amount = int(basis)
+        if amount > cap:
+            return _blocked(rule, f"Exact deposit exceeds the effective cap ({cap} cents); refused, never clipped, nothing queued.")
+        if amount > spendable:
+            return _blocked(rule, "Injected pool minus min_keep_cents, fee and every hold does not cover the exact deposit; nothing queued.")
+    elif rule["fixed_amount_cents"] is not None:
         amount = int(rule["fixed_amount_cents"])
         if amount > cap:
             return _blocked(rule, f"Fixed amount exceeds the effective "
@@ -727,6 +762,10 @@ def _evaluate_rule(rule) -> dict | None:
         if amount < 1:
             return _blocked(rule, "Percent amount is zero after caps, "
                                   "min_keep_cents and holds; nothing queued.")
+    if (not rule["dry_run"] and rule.get("rule_daily_max_cents") is not None
+            and _daily_fired_cents(rule["rule_id"]) + amount
+            > int(rule["rule_daily_max_cents"])):
+        return _blocked(rule, "Rule daily cap reached for today (UTC); nothing queued.")
     if not rule["dry_run"] and _daily_fired_cents() + amount \
             > daily_max_cents():
         return _blocked(rule, "INJECTOR_AUTOMATION_DAILY_MAX_CENTS "
@@ -744,11 +783,41 @@ def _evaluate_rule(rule) -> dict | None:
     return _queue(rule, event)
 
 
+POOL_RULE_ID = "mercury-pool-internal-v1"
+POOL_RULE_SOURCE_REF_ENV = "INJECTOR_POOL_RULE_SOURCE_ACCOUNT_REF"
+POOL_RULE_DESTINATION_REF_ENV = "INJECTOR_POOL_RULE_DESTINATION_ACCOUNT_REF"
+
+
+def bootstrap_pool_rule() -> dict:
+    """Idempotently create the bounded pool rule, DISABLED.
+
+    Accounts are selected only by opaque enrolled-account refs from
+    the environment (production code refuses raw env account IDs).
+    Missing either ref is a no-op. Setting both refs is the operator
+    instruction to create this disabled rule; it enables no gate,
+    calls no provider, and moves nothing.
+    """
+    src = (os.getenv(POOL_RULE_SOURCE_REF_ENV) or "").strip()
+    dst = (os.getenv(POOL_RULE_DESTINATION_REF_ENV) or "").strip()
+    if not src or not dst:
+        return {"configured": False, "created": False, "enabled": False}
+    rule, created = create_rule(
+        POOL_RULE_ID, trigger_type="injection", source_account_ref=src,
+        destination_account_ref=dst, action_rail="internal_transfer",
+        percent_basis_points=10_000, exact_trigger_amount=True,
+        min_trigger_cents=10_000, max_trigger_cents=1_000_000,
+        rule_daily_max_cents=1_000_000, min_keep_cents=0,
+        allow_internal_credits=False, confirm=True)
+    return {"configured": True, "created": created,
+            "enabled": bool(rule["enabled"]), "rule": rule}
+
+
 def evaluate() -> dict:
     """One evaluation of every enabled rule. No provider call.
 
     Kill switch off is a hard stop before any rule is even read.
     """
+    bootstrap_pool_rule()
     if not automation_enabled():
         return {"enabled": False, "evaluated": 0, "results": [],
                 "detail": "INJECTOR_AUTOMATION_ENABLED is false; zero "
