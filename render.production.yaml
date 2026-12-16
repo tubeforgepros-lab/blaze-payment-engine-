@@ -76,3 +76,19 @@ services:
 #    startCommand: python injector.py --interval 300
 # Until one is approved, free triggers remain POST
 # /v1/mercury/injector/run-once and the worker run-once cycle.
+# Option C, aggregator cron (worker_aggregator.py; instead of A/B, not
+# as well): one cycle of pool reconciliation -> Injector sync ->
+# automation evaluation -> existing transfer worker, under one lock,
+# blocking findings stop the money stage. Commented and disabled:
+# WORKER_AGGREGATOR_ENABLED stays "false", as do automation and
+# transfers above, until separate owner approvals. Same repo, branch
+# and env as the web service, plus that one key.
+#  - type: cron
+#    name: blaze-worker-aggregator-cron
+#    env: python
+#    schedule: "*/15 * * * *"
+#    buildCommand: pip install --require-hashes -r requirements.lock
+#    startCommand: python worker_aggregator.py --once
+#    envVars:
+#      - {key: WORKER_AGGREGATOR_ENABLED, value: "false"}
+#      - {key: WORKER_AGGREGATOR_INTERVAL_SECONDS, value: "300"}

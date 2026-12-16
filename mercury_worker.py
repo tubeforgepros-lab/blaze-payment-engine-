@@ -160,14 +160,29 @@ def poll_job(key: str, *, cfg=None, deadline=None, sleep=None, clock=None,
         lambda: _sync_job_once(key), (mercury.SUBMITTED,), cfg=cfg,
         deadline=deadline, sleep=sleep, clock=clock, random_fn=random_fn)
 
-def run_once() -> dict:
-    """One worker cycle. Returns a summary with no secrets."""
+_INJECTOR_UNSET = object()
+
+
+def run_once(*, injector_summary=_INJECTOR_UNSET) -> dict:
+    """One worker cycle. Returns a summary with no secrets.
+
+    injector_summary is for worker_aggregator.py only: it has just
+    run the Injector (automation not evaluated inside it) and the one
+    automation evaluation itself, so it hands that same-cycle summary
+    over instead of this cycle running a second Injector/automation
+    pass. Default behaviour is unchanged, and a handed-over summary
+    waives nothing below: a skipped cycle still claims nothing, and
+    the gates, caps, enrollment, real Mercury balance and Injector
+    pool are all still checked against the database and Mercury.
+    """
     mercury.validate_environment()
     # Behind the scenes, production only: inject any real deposit that
     # landed before checking whether Blaze may spend. Read-only, and it
     # runs even while transfers are off. Sandbox is untouched.
     injected = None
-    if mercury.is_production():
+    if injector_summary is not _INJECTOR_UNSET:
+        injected = injector_summary
+    elif mercury.is_production():
         try:
             injected = injector.run_once()
         except Exception as exc:
