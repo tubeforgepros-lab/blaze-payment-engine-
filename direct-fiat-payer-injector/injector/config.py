@@ -3,14 +3,33 @@ from dataclasses import dataclass
 def _bool(v): return str(v).strip().lower() in {"1","true","yes","on"}
 @dataclass(frozen=True)
 class Config:
-    enabled: bool=False
+    # Every gate defaults OFF. Preparing/deploying code never enables money.
+    enabled: bool=False                 # master 1 Push and Go gate
+    ach_pull_enabled: bool=False        # authorized ACH pull leg
+    push_enabled: bool=False            # direct push leg
+    worker_enabled: bool=False          # background worker (separate gate)
+    seeder_enabled: bool=False          # worker may create justified seeds
+    worker_interval_seconds: int=60
+    worker_lease_seconds: int=300
+    worker_backoff_base_seconds: int=60
+    worker_backoff_max_seconds: int=3600
     per_transfer_cap_cents: int=100
     daily_cap_cents: int=100
+    # Push leg (Mercury), host-only
     mercury_api_token: str=""
     mercury_source_account_id: str=""
     mercury_own_recipient_id: str=""
     expected_destination_last4: str="9804"
     private_push_method: str="ach"
+    # Pull leg (Plaid Transfer ACH debit of Meg's own authorized account), host-only
+    plaid_client_id: str=""
+    plaid_secret: str=""
+    plaid_access_token: str=""
+    plaid_account_id: str=""
+    plaid_legal_name: str=""
+    plaid_debit_ach_class: str=""       # explicit SEC class, never defaulted
+    plaid_env: str="production"
+    ach_authorization_ref: str=""       # recorded Nacha consent reference
     operator_api_token: str=""
     database_url: str=""
     allow_inmemory_store: bool=False
@@ -20,6 +39,14 @@ class Config:
     def from_env(cls):
         return cls(
             enabled=_bool(os.getenv("DIRECT_INJECTOR_ENABLED","false")),
+            ach_pull_enabled=_bool(os.getenv("ACH_PULL_ENABLED","false")),
+            push_enabled=_bool(os.getenv("PUSH_ENABLED","false")),
+            worker_enabled=_bool(os.getenv("WORKER_ENABLED","false")),
+            seeder_enabled=_bool(os.getenv("SEEDER_ENABLED","false")),
+            worker_interval_seconds=int(os.getenv("WORKER_INTERVAL_SECONDS","60")),
+            worker_lease_seconds=int(os.getenv("WORKER_LEASE_SECONDS","300")),
+            worker_backoff_base_seconds=int(os.getenv("WORKER_BACKOFF_BASE_SECONDS","60")),
+            worker_backoff_max_seconds=int(os.getenv("WORKER_BACKOFF_MAX_SECONDS","3600")),
             per_transfer_cap_cents=int(os.getenv("PER_TRANSFER_CAP_CENTS","100")),
             daily_cap_cents=int(os.getenv("DAILY_CAP_CENTS","100")),
             mercury_api_token=os.getenv("MERCURY_API_TOKEN",""),
@@ -27,6 +54,14 @@ class Config:
             mercury_own_recipient_id=os.getenv("MERCURY_OWN_RECIPIENT_ID",""),
             expected_destination_last4=os.getenv("EXPECTED_DESTINATION_LAST4","9804"),
             private_push_method=os.getenv("PRIVATE_PUSH_METHOD","ach").strip().lower(),
+            plaid_client_id=os.getenv("PLAID_CLIENT_ID",""),
+            plaid_secret=os.getenv("PLAID_SECRET",""),
+            plaid_access_token=os.getenv("PLAID_ACCESS_TOKEN",""),
+            plaid_account_id=os.getenv("PLAID_ACCOUNT_ID",""),
+            plaid_legal_name=os.getenv("PLAID_LEGAL_NAME",""),
+            plaid_debit_ach_class=os.getenv("PLAID_DEBIT_ACH_CLASS","").strip().lower(),
+            plaid_env=os.getenv("PLAID_ENV","production").strip().lower(),
+            ach_authorization_ref=os.getenv("ACH_AUTHORIZATION_REF",""),
             operator_api_token=os.getenv("OPERATOR_API_TOKEN",""),
             database_url=os.getenv("DATABASE_URL",""),
             allow_inmemory_store=_bool(os.getenv("ALLOW_INMEMORY_STORE","false")),

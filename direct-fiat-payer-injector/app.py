@@ -1,4 +1,4 @@
-import hmac, json, time
+import hmac, json, threading, time
 from collections import defaultdict, deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote, urlparse
@@ -6,13 +6,16 @@ from injector.config import Config
 from injector.core import Injector
 from injector.errors import Refusal
 from injector.mercury import MercuryClient
+from injector.plaid import PlaidAchPullClient
 from injector.store import InMemoryStore, PostgresStore
+from injector.worker import SeederWorker
 
 cfg=Config.from_env()
 if cfg.database_url: store=PostgresStore(cfg.database_url)
 elif cfg.allow_inmemory_store: store=InMemoryStore()
 else: raise SystemExit("DATABASE_URL required (or ALLOW_INMEMORY_STORE=true for local dev only)")
-injector=Injector(cfg,store,MercuryClient(cfg))
+injector=Injector(cfg,store,MercuryClient(cfg),PlaidAchPullClient(cfg))
+worker=SeederWorker(injector)  # authoritative seeder; gates default OFF
 _hits=defaultdict(deque)
 def rate_ok(ip,limit=10,window=60):
     now=time.time(); q=_hits[ip]
@@ -35,9 +38,10 @@ class Handler(BaseHTTPRequestHandler):
         path=urlparse(self.path).path
         try:
             if path=="/health":
-                return self._send(200,{"ok":True,"structure":"1 Push and Go","account":"Chase ••9804","enabled":cfg.enabled,
+                return self._send(200,{"ok":True,"structure":"1 Push and Go","account":"Chase ••9804","enabled":cfg.enabled,"ach_pull_enabled":cfg.ach_pull_enabled,"push_enabled":cfg.push_enabled,"worker_enabled":cfg.worker_enabled,"seeder_enabled":cfg.seeder_enabled,
                   "per_transfer_cap_cents":cfg.per_transfer_cap_cents,"daily_cap_cents":cfg.daily_cap_cents})
             if not self._auth(): return self._send(401,{"error":"unauthorized"})
+            if path=="/v1/worker/status": return self._send(200,worker.status())
             if path.startswith("/v1/injections/"): return self._send(200,injector.get(unquote(path.split("/")[3])))
             return self._send(404,{"error":"not_found"})
         except Refusal as e: return self._send(e.status,{"error":e.code,"message":e.message})
@@ -53,12 +57,21 @@ class Handler(BaseHTTPRequestHandler):
                 key=self.headers.get("Idempotency-Key")
                 if not key: raise Refusal("idempotency_key_required","Idempotency-Key header required")
                 return self._send(200,injector.one_push_and_go(amount_cents=body.get("amount_cents"),idempotency_key=key))
-            if len(parts)==5 and parts[1:3]==["v1","injections"] and parts[4]=="refresh":
-                return self._send(200,injector.refresh(unquote(parts[3])))
+            if len(parts)==5 and parts[1:3]==["v1","injections"] and parts[4] in ("advance","refresh"):
+                if set(body)-{"sweep_reference"}:
+                    raise Refusal("unexpected_fields","Only sweep_reference is accepted")
+                return self._send(200,injector.advance(unquote(parts[3]),sweep_reference=body.get("sweep_reference")))
             if len(parts)==5 and parts[1:3]==["v1","injections"] and parts[4]=="recover":
-                return self._send(200,injector.recover(unquote(parts[3]),outcome=body.get("outcome"),evidence=body.get("evidence"),provider_transaction_id=body.get("provider_transaction_id")))
+                return self._send(200,injector.recover(unquote(parts[3]),outcome=body.get("outcome"),evidence=body.get("evidence"),provider_transaction_id=body.get("provider_transaction_id"),pull_transaction_id=body.get("pull_transaction_id")))
             return self._send(404,{"error":"not_found"})
         except Refusal as e: return self._send(e.status,{"error":e.code,"message":e.message})
         except (ValueError,json.JSONDecodeError): return self._send(400,{"error":"invalid_json"})
 if __name__=="__main__":
-    ThreadingHTTPServer(("0.0.0.0",cfg.port),Handler).serve_forever()
+    # Same-process optional worker (default OFF): no extra paid service.
+    # worker_main.py is the separate-process entrypoint if ever wanted.
+    if cfg.worker_enabled:
+        threading.Thread(target=worker.run_forever,daemon=True,name="seeder-worker").start()
+    try:
+        ThreadingHTTPServer(("0.0.0.0",cfg.port),Handler).serve_forever()
+    finally:
+        worker.stop()

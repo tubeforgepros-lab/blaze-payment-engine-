@@ -27,6 +27,30 @@ services:
         sync: false
       - key: OPERATOR_API_TOKEN
         sync: false
+      - key: ACH_PULL_ENABLED
+        value: "false"
+      - key: PUSH_ENABLED
+        value: "false"
+      - key: WORKER_ENABLED
+        value: "false"
+      - key: SEEDER_ENABLED
+        value: "false"
+      - key: PLAID_CLIENT_ID
+        sync: false
+      - key: PLAID_SECRET
+        sync: false
+      - key: PLAID_ACCESS_TOKEN
+        sync: false
+      - key: PLAID_ACCOUNT_ID
+        sync: false
+      - key: PLAID_LEGAL_NAME
+        sync: false
+      - key: PLAID_DEBIT_ACH_CLASS
+        sync: false
+      - key: PLAID_ENV
+        sync: false
+      - key: ACH_AUTHORIZATION_REF
+        sync: false
 databases:
   - name: one-push-and-go-db
     plan: basic-256mb
@@ -34,3 +58,17 @@ databases:
     diskSizeGB: 5
     databaseName: direct_injector
     user: direct_injector
+
+# OPTIONAL separate worker -- TEMPLATE ONLY, commented out on purpose.
+# The web service runs the same authoritative seeder in-process
+# (WORKER_ENABLED), so this is not needed. A separate Render background
+# worker is an ADDITIONAL PAID service (not free; confirm current plan
+# price first) and needs Meg's own cost approval before uncommenting.
+#  - type: worker
+#    name: one-push-and-go-worker
+#    runtime: docker
+#    plan: starter
+#    region: oregon
+#    autoDeployTrigger: off
+#    dockerCommand: python worker_main.py
+#    envVars: []  # same host-only env as the web service, gates false
