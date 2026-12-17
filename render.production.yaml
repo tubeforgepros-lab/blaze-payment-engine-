@@ -64,6 +64,10 @@ services:
       - {key: PAYER_INJECTOR_DAILY_MAX_CENTS, value: "100"}
       - {key: WISE_LIVE_PROFILE_ID, sync: false}
       - {key: WISE_LIVE_RECIPIENT_ID, sync: false}
+      # Mercury RTP module: gates false, $1 caps above, host ID only.
+      - {key: PAYER_RTP_ENABLED, value: "false"}
+      - {key: PAYER_RTP_APPROVED, value: "false"}
+      - {key: MERCURY_RTP_RECIPIENT_ID, sync: false}
       - {key: DATABASE_URL, sync: false}
       - {key: BLAZE_API_KEY, sync: false}
       - {key: MERCURY_PRODUCTION_TOKEN, sync: false}

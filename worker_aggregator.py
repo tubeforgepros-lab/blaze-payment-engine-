@@ -124,6 +124,7 @@ from datetime import datetime, timezone
 import injector
 import injector_automation
 import mercury
+import mercury_rtp
 import mercury_worker
 import money_safety
 import payer_injector
@@ -437,7 +438,8 @@ def run_once() -> dict:
                         lambda: payer_injector.run_cycle(
                             reconciliation_report=recon,
                             injector_summary=injected,
-                            wise_client=wise_payout_live.client_if_enabled()),
+                            wise_client=wise_payout_live.client_if_enabled(),
+                            rtp_client=mercury_rtp.client_if_enabled()),
                         _payer_summary)
             if payer is not None:
                 if payer.get("status") == "skipped":

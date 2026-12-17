@@ -152,6 +152,10 @@ def reconcile_pool(provider=None, *, stuck_after_seconds=86_400,
         cur.execute("SELECT idempotency_key, amount_cents, status "
                     "FROM mercury_holds")
         holds = {r[0]: (int(r[1]), r[2]) for r in cur.fetchall()}
+        cur.execute("SELECT idempotency_key, amount_cents, status, rail "
+                    "FROM movement_orders")
+        movement_orders = {r[0]: (int(r[1]), r[2], r[3])
+                           for r in cur.fetchall()}
     finally:
         conn.close()
 
@@ -218,9 +222,18 @@ def reconcile_pool(provider=None, *, stuck_after_seconds=86_400,
         if blocking:
             flag("payer_returned_unacknowledged", ref,
                  amount_cents=amount, status=status)
-        hold = holds.get(action)
-        if status in _HOLD_OK and (hold[1] if hold else None) \
-                not in _HOLD_OK[status] or (hold and hold[0] != amount
+        # RTP ACH fallback is a second movement leg after definite
+        # FAILED; when present it is the current hold/evidence.
+        leg = action + ":ach-fallback" if rail == "mercury_rtp" and \
+            action + ":ach-fallback" in movement_orders else action
+        hold = holds.get(leg)
+        hold_ok = dict(_HOLD_OK)
+        if rail == "mercury_rtp":
+            # PENDING_APPROVAL mirrors as SUBMITTED with an ACTIVE hold.
+            hold_ok["SUBMITTED"] = {"ACTIVE", "SPENT"}
+            hold_ok["REVERSED"] = {"SPENT", "RELEASED"}
+        if status in hold_ok and (hold[1] if hold else None) \
+                not in hold_ok[status] or (hold and hold[0] != amount
                                             and status != "CREATED"):
             flag("payer_hold_mismatch", ref, amount_cents=amount,
                  status=status)
@@ -239,7 +252,16 @@ def reconcile_pool(provider=None, *, stuck_after_seconds=86_400,
         if rail in ("ach_credit", "wise_payout") and status in (
                 "SUBMITTED", "SETTLED") and not transfer:
             flag("payer_missing_leg", ref, amount_cents=amount, status=status)
-        if rail not in ("mercury_internal", "ach_credit", "wise_payout"):
+        if rail == "mercury_rtp" and status != "CREATED":
+            order = movement_orders.get(leg)
+            if order is None:
+                flag("payer_missing_leg", ref, amount_cents=amount,
+                     status=status)
+            elif order[0] != amount:
+                flag("payer_amount_mismatch", ref, amount_cents=amount,
+                     movement_amount_cents=order[0])
+        if rail not in ("mercury_internal", "ach_credit", "wise_payout",
+                        "mercury_rtp"):
             flag("payer_unknown_rail", ref, amount_cents=amount,
                  status=status)
 

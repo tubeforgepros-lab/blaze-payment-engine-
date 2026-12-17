@@ -9,7 +9,7 @@ scheduler, HTTP endpoint or live client of its own:
 It can push only money the Injector already credited as settled and
 held in one named enrolled Mercury account -- never pending, manual,
 simulated or another account's money, and never a dollar it creates.
-Three rails, all behind an immutable, consent-confirmed, expiring
+Four rails, all behind an immutable, consent-confirmed, expiring
 authorization and a confirm=true local payout record:
 
 - ``mercury_internal``: queues exactly one existing Mercury job via
@@ -43,6 +43,13 @@ authorization and a confirm=true local payout record:
   Mercury top-up accounting must be designed and approved before any
   live wiring; the client-less default enforces that. See
   WISE_PAYOUT.md.
+
+- ``mercury_rtp``: modular Mercury RTP/FedNow adapter
+  (``mercury_rtp.py``) delegating to the existing movements
+  real_time_payment lifecycle, approval or direct mode bound in the
+  authorization. Client-less unless every payer/Mercury/movement gate
+  is true; ACH fallback is explicit-policy only before a write or
+  after definite FAILED, never after UNKNOWN or human rejection.
 
 Historical TubeForge banker Plaid code was deliberately NOT
 transplanted: it had env-selectable direction, immediate settlement
@@ -82,12 +89,15 @@ from datetime import datetime, timezone
 import db
 import injector
 import mercury
+import mercury_rtp
+import movements
 import money_safety
 import plaid_auth_funding
 
 INTERNAL = "mercury_internal"
 ACH_CREDIT = "ach_credit"
 WISE = "wise_payout"
+RTP = "mercury_rtp"
 CREATED = "CREATED"
 QUEUED = mercury.QUEUED
 SUBMITTING = mercury.SUBMITTING
@@ -98,10 +108,10 @@ REVERSED = mercury.REVERSED
 RETURNED = "RETURNED"
 UNKNOWN = mercury.UNKNOWN
 
-_RAILS = (INTERNAL, ACH_CREDIT, WISE)
-_EXTERNAL = (ACH_CREDIT, WISE)
+_RAILS = (INTERNAL, ACH_CREDIT, WISE, RTP)
+_EXTERNAL = (ACH_CREDIT, WISE, RTP)
 _DIRECTION = {INTERNAL: "internal_transfer", ACH_CREDIT: "ach_credit",
-              WISE: "wise_payout"}
+              WISE: "wise_payout", RTP: "mercury_rtp"}
 _BLOCKING_INJECTOR_OUTCOMES = frozenset({
     "amount_mismatch", "account_mismatch", "direction_mismatch",
     "status_mismatch", "malformed_transaction", "unknown_status"})
@@ -163,6 +173,14 @@ def wise_approved() -> bool:
 
 def wise_live_enabled() -> bool:
     return _gate("PAYER_WISE_LIVE_ENABLED")
+
+
+def rtp_enabled() -> bool:
+    return _gate("PAYER_RTP_ENABLED")
+
+
+def rtp_approved() -> bool:
+    return _gate("PAYER_RTP_APPROVED")
 
 
 def max_cents() -> int:
@@ -230,6 +248,7 @@ def status() -> dict:
             "wise_enabled": wise_enabled(),
             "wise_approved": wise_approved(),
             "wise_live_enabled": wise_live_enabled(),
+            "rtp_enabled": rtp_enabled(), "rtp_approved": rtp_approved(),
             "rails": {
                 INTERNAL: {"client": "mercury_job_queue",
                            "live_client_wired": False},
@@ -245,7 +264,11 @@ def status() -> dict:
                        "live_balance_funding_designed": True,
                        "live_gate": wise_live_enabled(),
                        "live_client_wired": wise_live_enabled()
-                       and wise_enabled() and wise_approved()}},
+                       and wise_enabled() and wise_approved()},
+                RTP: {"enabled": rtp_enabled(), "approved": rtp_approved(),
+                      "adapter": "mercury_rtp.MercuryRtpAdapter",
+                      "modes": ["approval", "direct"],
+                      "live_client_wired": mercury_rtp.gates_on()}},
             "mercury_transfers_enabled": mercury.transfers_enabled(),
             "live_client_wired": False, "http_endpoint": False,
             "own_scheduler": False, "nacha_files": False,
@@ -304,6 +327,8 @@ def _public_auth(a: dict) -> dict:
                                  if a["rail"] == WISE else None),
             "wise_recipient_ref": (a["account_ref"]
                                    if a["rail"] == WISE else None),
+            "rtp_recipient_ref": (a["enrollment_ref"]
+                                  if a["rail"] == RTP else None),
             "token_secret_ref_configured": bool(a["token_secret_ref"]),
             "method": a["method"], "max_cents": int(a["max_cents"]),
             "currency": a["currency"],
@@ -354,6 +379,8 @@ def record_authorization(authorization_id, *, rail, source_account_ref,
                          item_ref=None, account_ref=None,
                          token_secret_ref=None,
                          wise_profile_ref=None, wise_recipient_ref=None,
+                         rtp_recipient_ref=None, rtp_mode="approval",
+                         rtp_ach_fallback=False,
                          method="operator_record") -> dict:
     """One immutable payer authorization (revocation is the only change).
 
@@ -384,7 +411,7 @@ def record_authorization(authorization_id, *, rail, source_account_ref,
     if rail == INTERNAL:
         if not destination_account_ref or enrollment_ref or account_ref \
                 or token_secret_ref or wise_profile_ref \
-                or wise_recipient_ref:
+                or wise_recipient_ref or rtp_recipient_ref:
             raise PayerInjectorError(
                 "Internal needs a destination enrolled account and no ACH "
                 "enrollment fields.")
@@ -401,7 +428,7 @@ def record_authorization(authorization_id, *, rail, source_account_ref,
                 "never a value.")
         if rail == ACH_CREDIT:
             if destination_account_ref or wise_profile_ref \
-                    or wise_recipient_ref \
+                    or wise_recipient_ref or rtp_recipient_ref \
                     or not (enrollment_ref and account_ref):
                 raise PayerInjectorError(
                     "ACH credit needs enrollment/account refs and no "
@@ -409,13 +436,32 @@ def record_authorization(authorization_id, *, rail, source_account_ref,
             enrollment, item, account = (
                 _ref("enrollment", enrollment_ref), _ref("item", item_ref),
                 _ref("account", account_ref))
+        elif rail == RTP:
+            if method not in ("operator_record", "signed_record") \
+                    or rtp_mode not in ("approval", "direct") \
+                    or not isinstance(rtp_ach_fallback, bool):
+                raise PayerInjectorError(
+                    "RTP needs operator/signed record, approval or direct "
+                    "mode, and a boolean ACH fallback policy.")
+            if destination_account_ref or enrollment_ref or item_ref \
+                    or account_ref or wise_profile_ref \
+                    or wise_recipient_ref or not rtp_recipient_ref \
+                    or secret != "MERCURY_PRODUCTION_TOKEN":
+                raise PayerInjectorError(
+                    "RTP needs one Mercury recipient ref, the Mercury "
+                    "token NAME, and no other rail fields.")
+            enrollment, item, account = (
+                mercury_rtp.recipient_ref(rtp_recipient_ref), None, None)
+            method = f"rtp_{rtp_mode}" + (
+                "_ach_fallback" if rtp_ach_fallback else "")
         else:  # WISE, explicitly -- never an ACH else-branch
             if method not in ("operator_record", "signed_record"):
                 raise PayerInjectorError(
                     "Wise authorization is operator_record or "
                     "signed_record only.")
             if destination_account_ref or enrollment_ref or item_ref \
-                    or account_ref or not (wise_profile_ref
+                    or account_ref or rtp_recipient_ref \
+                    or not (wise_profile_ref
                                            and wise_recipient_ref):
                 raise PayerInjectorError(
                     "Wise needs wise profile/recipient refs and no "
@@ -760,6 +806,12 @@ def _cleanup_dead(counts) -> None:
         if p["rail"] == INTERNAL and p["status"] == QUEUED:
             mercury.transition(p["action_key"], (QUEUED,), FAILED,
                                failure_reason=reason)
+        elif p["rail"] == RTP and p["status"] == QUEUED:
+            order = mercury_rtp.current_order(p["action_key"])
+            if order and order["status"] in (movements.CREATED,
+                                             movements.APPROVED):
+                movements.cancel_order(order["idempotency_key"])
+            _transition(p, (QUEUED,), FAILED, failure=reason)
         else:
             _transition(p, (p["status"],), FAILED, failure=reason,
                         hold=mercury.HOLD_RELEASED
@@ -788,7 +840,7 @@ def _daily_used(payout) -> tuple[int, int]:
         jobs = int(cur.fetchone()[0])
         cur.execute(db.q(
             "SELECT COALESCE(SUM(amount_cents), 0) FROM payer_payouts "
-            "WHERE rail IN (?, ?) AND substr(reserved_at, 1, 10) = ? "
+            "WHERE rail IN (?, ?, ?) AND substr(reserved_at, 1, 10) = ? "
             "AND status <> 'FAILED' AND payout_ref <> ?"),
             (*_EXTERNAL, today, payout["payout_ref"]))
         return payer, jobs + int(cur.fetchone()[0])
@@ -1146,6 +1198,82 @@ def _execute_wise(p, auth, wise_client, counts):
                                  counts)
 
 
+def _mirror_rtp(p, order, counts):
+    if order is None:
+        if p["status"] != CREATED:
+            counts["anomalies"] += 1
+        return None
+    if int(order["amount_cents"]) != int(p["amount_cents"]) \
+            or order.get("source_account_id") != p["source_account_id"]:
+        counts["anomalies"] += 1
+        return None
+    target = mercury_rtp.payout_status(order)
+    if target is None:
+        counts["anomalies"] += 1
+        return None
+    txn = order.get("provider_transaction_id")
+    if target != p["status"] or not p["reserved_at"] or txn:
+        _transition(
+            p, (p["status"],), target,
+            reserved_at=order.get("approved_at") or order.get("created_at"),
+            transfer_ref=_ref("transfer", txn) if txn else None,
+            mercury_txn=txn if isinstance(txn, str) and txn else None,
+            blocking=1 if target == REVERSED else None,
+            failure="mercury_rtp_failed" if target == FAILED else
+            "provider_outcome_unknown" if target == UNKNOWN else None)
+        counts["mirrored"] += int(target != p["status"])
+    return target
+
+
+def _sync_rtp(client, counts) -> None:
+    """Mirror movement evidence; bounded poll only with a gated client."""
+    for p in _rows("WHERE rail = ? AND status <> ?", (RTP, FAILED)):
+        order = mercury_rtp.current_order(p["action_key"])
+        if client is not None and p["status"] == SUBMITTED and order:
+            try:
+                order = client.poll(p, _auth_of(p))
+                counts["polled"] += 1
+            except Exception:
+                counts["anomalies"] += 1
+                continue
+        _mirror_rtp(p, order, counts)
+
+
+def _execute_rtp(p, auth, client, counts):
+    if not rtp_enabled() or not mercury.transfers_enabled():
+        return "rtp_disabled", False, False
+    if not rtp_approved():
+        return "rtp_not_approved", True, False
+    if client is None:
+        return "rtp_client_missing", True, False
+    if problem := _external_funding_reason(p):
+        return problem
+    try:
+        prepared = client.prepare(p, auth)
+        result = client.submit_once(p, auth, prepared)
+    except mercury_rtp.RtpRefused as exc:
+        return exc.reason, exc.reason not in (
+            "cap_exceeded", "insufficient_mercury_balance"), False
+    except Exception:
+        # Movements records ambiguous provider writes as UNKNOWN itself;
+        # an unexpected local error is surfaced by mirroring that state.
+        order = mercury_rtp.current_order(p["action_key"])
+        if order is None:
+            return "rtp_order_unknown", True, False
+        result = {"order": order, "provider_writes": 0}
+    counts["provider_writes"] += int(result.get("provider_writes") or 0)
+    target = _mirror_rtp(p, result.get("order"), counts)
+    if target is None:
+        return "rtp_order_mismatch", True, True
+    if target == SUBMITTED:
+        counts["submitted"] += 1
+    elif target == SETTLED:
+        counts["settled"] += 1
+    elif target == QUEUED:
+        counts["queued"] += 1
+    return target.lower(), target in (UNKNOWN, SUBMITTING, REVERSED), True
+
+
 def _eligible_keys() -> tuple:
     """Exact internal keys the aggregator may claim this cycle: gates
     on, authorization usable, enrolled, capped, job QUEUED and exact.
@@ -1184,7 +1312,8 @@ def _execution_blockers(reconciliation_report, injector_summary) -> list:
 
 
 def run_cycle(reconciliation_report=None, injector_summary=None, *,
-              client=None, originator=None, wise_client=None) -> dict:
+              client=None, originator=None, wise_client=None,
+              rtp_client=None) -> dict:
     """The aggregator stage. Disabled touches no database or provider.
     Enabled needs same-cycle evidence; blocked execution syncs only."""
     counts = {"queued": 0, "submitted": 0, "polled": 0, "settled": 0,
@@ -1218,6 +1347,7 @@ def run_cycle(reconciliation_report=None, injector_summary=None, *,
     _sync_internal(counts)
     _poll_external(ACH_CREDIT, originator, counts)
     _poll_external(WISE, wise_client, counts)
+    _sync_rtp(rtp_client, counts)
     outcome, action_blocked = None, False
     if not reasons and not counts["anomalies"]:
         _cleanup_dead(counts)
@@ -1225,7 +1355,7 @@ def run_cycle(reconciliation_report=None, injector_summary=None, *,
         if not (state["submitting"] or state["unknown"]
                 or state["blocking_returns"]):
             candidate = next(iter(_rows(
-                "WHERE status = ? OR (rail IN (?, ?) AND status = ?)",
+                "WHERE status = ? OR (rail IN (?, ?, ?) AND status = ?)",
                 (CREATED, *_EXTERNAL, QUEUED), limit=1)), None)
             if candidate is not None:
                 auth = _auth_of(candidate)
@@ -1243,6 +1373,10 @@ def run_cycle(reconciliation_report=None, injector_summary=None, *,
                 elif candidate["rail"] == WISE:
                     outcome, action_blocked, acted = _execute_wise(
                         candidate, auth, wise_client, counts)
+                    counts["new_actions"] += int(acted)
+                elif candidate["rail"] == RTP:
+                    outcome, action_blocked, acted = _execute_rtp(
+                        candidate, auth, rtp_client, counts)
                     counts["new_actions"] += int(acted)
                 else:  # unreachable via _auth_usable; never guess ACH
                     outcome, action_blocked = "unknown_rail", True
@@ -1353,7 +1487,7 @@ def resolve_ambiguous(payout_id, resolution, *, confirm=False,
     if confirm is not True:
         raise PayerInjectorError("Explicit confirm=true is required.")
     if enabled() or ach_credit_enabled() or wise_enabled() \
-            or mercury.transfers_enabled():
+            or rtp_enabled() or mercury.transfers_enabled():
         raise PayerInjectorError(
             "Disable the payer, ACH credit, Wise and Mercury transfer "
             "gates before resolving an ambiguous payout.")
@@ -1365,7 +1499,7 @@ def resolve_ambiguous(payout_id, resolution, *, confirm=False,
         conn.close()
     if p is None:
         return {"resolved": False}
-    if p["rail"] not in _EXTERNAL \
+    if p["rail"] not in (ACH_CREDIT, WISE) \
             or p["status"] not in (SUBMITTING, UNKNOWN):
         raise PayerInjectorError(
             "Only ambiguous ACH/Wise payouts resolve here; internal "

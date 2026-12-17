@@ -34,6 +34,7 @@ MONEY_GATES = (
     "INJECTOR_AUTOMATION_ENABLED", "PLAID_READONLY_ENABLED",
     "WORKER_AGGREGATOR_ENABLED", "PAYER_INJECTOR_ENABLED",
     "PAYER_WISE_ENABLED", "PAYER_WISE_APPROVED", "PAYER_WISE_LIVE_ENABLED",
+    "PAYER_RTP_ENABLED", "PAYER_RTP_APPROVED",
 )
 
 
@@ -113,7 +114,8 @@ def test_render_templates_never_enable_a_money_gate():
         else:  # production reuses the existing Dockerfile, no parallel build
             assert "env: docker" in text and "dockerfilePath: ./Dockerfile" in text
             for gate in ("PAYER_WISE_LIVE_ENABLED", "PAYER_WISE_ENABLED",
-                         "PAYER_WISE_APPROVED", "WORKER_AGGREGATOR_ENABLED"):
+                         "PAYER_WISE_APPROVED", "WORKER_AGGREGATOR_ENABLED",
+                         "PAYER_RTP_ENABLED", "PAYER_RTP_APPROVED"):
                 assert pairs.get(gate) == "false", gate
             assert 'PAYER_INJECTOR_MAX_CENTS, value: "100"' in text
     # Existing middleware limits every path except /health (operator
