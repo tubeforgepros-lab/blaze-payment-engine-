@@ -213,6 +213,7 @@ class SandboxWisePayoutClient:
                 "Sandbox profile/recipient env names must be set on "
                 "the host; values are never read here beyond presence "
                 "and hash-matching.")
+        self._base = SANDBOX_BASE
         self._transport = transport or _urllib_transport
         self._timeout = timeout
         # Process memory only, never persisted or logged: hashed quote
@@ -263,7 +264,7 @@ class SandboxWisePayoutClient:
         # Errors carry the label, never the path: paths contain raw IDs.
         try:
             result = self._transport(
-                method, SANDBOX_BASE + path,
+                method, self._base + path,
                 {"Authorization": f"Bearer {token}"}, payload,
                 self._timeout)
         except Exception as exc:  # timeout/network: may have executed

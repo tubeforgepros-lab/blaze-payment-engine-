@@ -129,6 +129,7 @@ import money_safety
 import payer_injector
 import plaid_auth_funding
 import pool_reconciliation
+import wise_payout_live
 
 logger = logging.getLogger("blaze.worker_aggregator")
 
@@ -435,7 +436,8 @@ def run_once() -> dict:
             payer = run("payer_injector",
                         lambda: payer_injector.run_cycle(
                             reconciliation_report=recon,
-                            injector_summary=injected),
+                            injector_summary=injected,
+                            wise_client=wise_payout_live.client_if_enabled()),
                         _payer_summary)
             if payer is not None:
                 if payer.get("status") == "skipped":

@@ -161,6 +161,10 @@ def wise_approved() -> bool:
     return _gate("PAYER_WISE_APPROVED")
 
 
+def wise_live_enabled() -> bool:
+    return _gate("PAYER_WISE_LIVE_ENABLED")
+
+
 def max_cents() -> int:
     return mercury._positive_env("PAYER_INJECTOR_MAX_CENTS", 100)
 
@@ -225,6 +229,7 @@ def status() -> dict:
             "plaid_transfer_enabled": _gate("PLAID_TRANSFER_ENABLED"),
             "wise_enabled": wise_enabled(),
             "wise_approved": wise_approved(),
+            "wise_live_enabled": wise_live_enabled(),
             "rails": {
                 INTERNAL: {"client": "mercury_job_queue",
                            "live_client_wired": False},
@@ -237,8 +242,10 @@ def status() -> dict:
                        "currency": "USD",
                        "amount_is_total_source_debit_incl_fee": True,
                        "mercury_hold_is_accounting_only": True,
-                       "live_balance_funding_designed": False,
-                       "live_client_wired": False}},
+                       "live_balance_funding_designed": True,
+                       "live_gate": wise_live_enabled(),
+                       "live_client_wired": wise_live_enabled()
+                       and wise_enabled() and wise_approved()}},
             "mercury_transfers_enabled": mercury.transfers_enabled(),
             "live_client_wired": False, "http_endpoint": False,
             "own_scheduler": False, "nacha_files": False,
@@ -248,8 +255,7 @@ def status() -> dict:
             "provider_calls": 0,
             "detail": "Pushes only settled Injector-held money from one "
                       "enrolled account, under an immutable authorization. "
-                      "No approved ACH credit originator, Wise live "
-                      "funding model or live client exists here; see "
+                      "Wise live is default-off behind a separate gate; see "
                       "PAYER_INJECTOR.md and WISE_PAYOUT.md."}
 
 
@@ -1063,8 +1069,7 @@ def _execute_wise(p, auth, wise_client, counts):
     if not wise_approved():
         return "wise_not_approved", True, False
     if wise_client is None:
-        # The aggregator wires no Wise client, live or sandbox: the
-        # Wise-balance funding model is undesigned (WISE_PAYOUT.md).
+        # Aggregator wires live client only if every live gate is true.
         return "wise_client_missing", True, False
     if problem := _external_funding_reason(p):
         return problem

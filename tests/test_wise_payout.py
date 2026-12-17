@@ -146,11 +146,10 @@ def test_defaults_off_no_touch_and_aggregator_client_less(env, monkeypatch):
         "amount_is_total_source_debit_incl_fee"] is True
     assert s["max_cents"] == s["daily_max_cents"] == 100
     assert not (env / "never.db").exists()
-    # Production aggregator never imports the sandbox proof client,
-    # and passes the payer no Wise client at all.
+    # Aggregator never imports sandbox; live factory is None by default.
     text = open(worker_aggregator.__file__, encoding="utf-8").read()
     assert "wise_payout_sandbox" not in text
-    assert "wise_client" not in text
+    assert "client_if_enabled" in text
 
 
 def test_authorization_binding_and_client_less_blocks(

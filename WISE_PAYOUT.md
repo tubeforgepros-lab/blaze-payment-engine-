@@ -176,3 +176,32 @@ confirms or corrects them.
    still needs the funding model above and Meg's explicit approval
    naming the exact enable step, account refs, amount and cap change,
    if any.
+
+## Live wiring (default off, not enabled)
+
+`wise_payout_live.py` is production-capable only when
+`PAYER_WISE_LIVE_ENABLED`, `PAYER_WISE_ENABLED` and
+`PAYER_WISE_APPROVED` are all true (all false by default), plus the
+payer/Mercury/aggregator gates, $1 caps, settled held funds and one
+action per cycle. The aggregator factory returns no client otherwise.
+Before quote and again before create+fund it must prove from Wise a
+US BUSINESS profile and one STANDARD non-invested USD balance covering
+the total debit including fee. Official docs support API balance
+funding for US business accounts, but personal-token balance-list
+access is unverified: unavailable/malformed evidence fails closed.
+A Mercury hold never funds Wise. Top-up is a separate operator-settled
+Mercury-to-Wise transfer; `reconcile_topup_evidence` binds exact
+settled debit/credit refs and credits nothing, and the live Wise
+balance read remains spending authority. Refunds land in Wise and
+block in the payer until acknowledged; sweeping back to Mercury is a
+separate operator transfer, never assumed. UUID idempotency, clean
+requirements/recipient binding, SCA blocking UNKNOWN, COMPLETED-only
+funding, bounded polling and poll-only webhook evidence (no receiver
+or signature verification in this slice, never settlement) apply.
+
+Go-live inputs Meg must confirm explicitly: US Wise business account
+and token entered securely on host, real sandbox proof including
+balance-list access and exact fields, funded Wise USD balance and
+top-up evidence, exact recipient, amount and any cap change, SCA
+holder/operations, deployment target and exact cost, webhook receiver
+decision, and the exact enable step. None was done implementing this.
