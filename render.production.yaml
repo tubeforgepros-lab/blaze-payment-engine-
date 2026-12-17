@@ -4,9 +4,9 @@
 services:
   - type: web
     name: blaze-mercury-production
-    env: python
-    buildCommand: pip install --require-hashes -r requirements.lock
-    startCommand: uvicorn server:app --host 0.0.0.0 --port $PORT
+    env: docker
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
     healthCheckPath: /health
     envVars:
       - {key: MERCURY_ENV, value: production}
@@ -52,6 +52,18 @@ services:
       - {key: RECONCILIATION_POLL_JITTER, value: "0.2"}
       - {key: RECONCILIATION_CYCLE_MAX_ITEMS, value: "20"}
       - {key: RECONCILIATION_CYCLE_MAX_ELAPSED_SECONDS, value: "20"}
+      # Payer/Wise/aggregator: existing server.py rate limiter above
+      # (60/min, every path except /health, incl. operator/webhooks;
+      # Wise has no HTTP endpoint). All gates false, $1 caps.
+      - {key: WORKER_AGGREGATOR_ENABLED, value: "false"}
+      - {key: PAYER_INJECTOR_ENABLED, value: "false"}
+      - {key: PAYER_WISE_ENABLED, value: "false"}
+      - {key: PAYER_WISE_APPROVED, value: "false"}
+      - {key: PAYER_WISE_LIVE_ENABLED, value: "false"}
+      - {key: PAYER_INJECTOR_MAX_CENTS, value: "100"}
+      - {key: PAYER_INJECTOR_DAILY_MAX_CENTS, value: "100"}
+      - {key: WISE_LIVE_PROFILE_ID, sync: false}
+      - {key: WISE_LIVE_RECIPIENT_ID, sync: false}
       - {key: DATABASE_URL, sync: false}
       - {key: BLAZE_API_KEY, sync: false}
       - {key: MERCURY_PRODUCTION_TOKEN, sync: false}
@@ -76,10 +88,11 @@ services:
 # check, no provider call: python liveliness.py
 #  - type: cron
 #    name: blaze-worker-aggregator-cron
-#    env: python
+#    env: docker
+#    dockerfilePath: ./Dockerfile
+#    dockerContext: .
 #    schedule: "*/15 * * * *"
-#    buildCommand: pip install --require-hashes -r requirements.lock
-#    startCommand: python worker_aggregator.py --once
+#    dockerCommand: python worker_aggregator.py --once
 #    envVars:
 #      - {key: WORKER_AGGREGATOR_ENABLED, value: "false"}
 #      - {key: WORKER_AGGREGATOR_INTERVAL_SECONDS, value: "300"}

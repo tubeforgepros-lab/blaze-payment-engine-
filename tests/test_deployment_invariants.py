@@ -32,6 +32,8 @@ MONEY_GATES = (
     "RECIPIENTS_ENABLED", "INVOICES_ENABLED", "WEBHOOKS_ENABLED",
     "STRIPE_DEPOSITOR_ENABLED", "STRIPE_MANUAL_PAYOUTS_ENABLED",
     "INJECTOR_AUTOMATION_ENABLED", "PLAID_READONLY_ENABLED",
+    "WORKER_AGGREGATOR_ENABLED", "PAYER_INJECTOR_ENABLED",
+    "PAYER_WISE_ENABLED", "PAYER_WISE_APPROVED", "PAYER_WISE_LIVE_ENABLED",
 )
 
 
@@ -104,8 +106,21 @@ def test_render_templates_never_enable_a_money_gate():
         for gate in MONEY_GATES:
             assert pairs.get(gate) != "true", (name, gate)
         assert "healthCheckPath: /health" in text
-        assert "--host 0.0.0.0 --port $PORT" in text
-        assert "requirements.lock" in text
+        assert "BLAZE_RATE_LIMIT_PER_MINUTE" in text and '"60"' in text
+        if name == "render.yaml":
+            assert "--host 0.0.0.0 --port $PORT" in text
+            assert "requirements.lock" in text
+        else:  # production reuses the existing Dockerfile, no parallel build
+            assert "env: docker" in text and "dockerfilePath: ./Dockerfile" in text
+            for gate in ("PAYER_WISE_LIVE_ENABLED", "PAYER_WISE_ENABLED",
+                         "PAYER_WISE_APPROVED", "WORKER_AGGREGATOR_ENABLED"):
+                assert pairs.get(gate) == "false", gate
+            assert 'PAYER_INJECTOR_MAX_CENTS, value: "100"' in text
+    # Existing middleware limits every path except /health (operator
+    # and webhook receivers included; Wise itself has no HTTP route).
+    server_text = _read("server.py")
+    assert 'request.url.path != "/health"' in server_text
+    assert "BLAZE_RATE_LIMIT_PER_MINUTE" in server_text
 
 
 def test_sandbox_and_production_templates_stay_separate():
