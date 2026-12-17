@@ -1,7 +1,22 @@
-venv/
-env/
-__pycache__/
-*.pyc
-*.db
-*.sqlite3
+# Secrets, TLS Certificates & Environment Files
+certs/
+*.key
+*.crt
+*.pem
+*.csr
 .env
+.env.*
+
+# Local Databases & Backups
+*.db
+*.db-shm
+*.db-wal
+*.bak_*
+*.jsonl
+
+# Python & Editor Artifacts
+__pycache__/
+*.py[cod]
+venv/
+.venv/
+*.swp

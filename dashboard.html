@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Blaze J.P. Morgan Direct Self-Deposit</title>
+<style>
+  body{font-family:system-ui,sans-serif;background:#0f172a;color:#f8fafc;max-width:920px;margin:2rem auto;padding:0 1rem}
+  .card{background:#1e293b;border:1px solid #334155;border-radius:10px;padding:1.25rem;margin-bottom:1.25rem}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:1rem}
+  input,button{padding:.6rem .8rem;border-radius:6px;border:1px solid #475569;background:#0f172a;color:#f8fafc;width:100%;box-sizing:border-box}
+  button{background:#2563eb;border:none;font-weight:600;cursor:pointer}
+  button:hover{opacity:.9}
+  table{width:100%;border-collapse:collapse;font-size:.875rem}
+  th,td{text-align:left;padding:.5rem;border-bottom:1px solid #334155}
+  .mono{font-family:monospace;color:#38bdf8}
+  .ok{color:#4ade80;font-weight:600}
+</style>
+</head>
+<body>
+<h2>Blaze — J.P. Morgan Direct Self-Deposit Engine</h2>
+<div class="card grid">
+  <div><label>API Key (X-API-Key)</label><input id="apiKey" value="local_test_key_123"></div>
+  <div><label>Pool 01 Balance</label><h3 id="poolBal" class="ok">$--.--</h3></div>
+  <div><label>Clearing Balance</label><h3 id="clearBal">$--.--</h3></div>
+  <div style="display:flex;align-items:end;gap:.5rem">
+    <button onclick="refreshAll()">Refresh</button>
+    <button style="background:#059669" onclick="runReconcile()">Reconcile</button>
+  </div>
+</div>
+<div class="card">
+  <h3>Seed Physical Cash Deposit (Chase ATM / Branch Receipt)</h3>
+  <div class="grid">
+    <div><label>Seed Job ID</label><input id="seedJobId"></div>
+    <div><label>Cash Amount (USD)</label><input id="seedAmt" type="number" step="0.01" value="500.00"></div>
+    <div><label>Chase Receipt Ref</label><input id="rcptRef" placeholder="ATM-RCPT-88421"></div>
+    <div><label>Branch / ATM Note</label><input id="locNote" value="CHASE_CA_ATM_01"></div>
+  </div>
+  <div style="margin-top:1rem"><button style="background:#059669" onclick="seedCash()">Credit Pool 01 from Chase Receipt</button></div>
+</div>

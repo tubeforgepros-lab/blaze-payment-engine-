@@ -1,22 +1,37 @@
-import os, sqlite3, psycopg
+import os, sqlite3
+from contextlib import contextmanager
+try:
+    import psycopg
+    from psycopg.rows import dict_row
+except ImportError:
+    psycopg = None
 
-DATABASE_URL = os.getenv("DATABASE_URL")
-SQLITE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "blaze_ledgers.db")
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+SQLITE_PATH = os.getenv("LEDGER_DB_PATH", "blaze_ledgers.db")
 
-def get_conn():
-    return psycopg.connect(DATABASE_URL) if DATABASE_URL else sqlite3.connect(SQLITE_PATH)
+def is_postgres() -> bool:
+    return bool(DATABASE_URL)
+
+def _normalize_pg_url(url: str) -> str:
+    return "postgresql://" + url[len("postgres://"):] if url.startswith("postgres://") else url
 
 def q(sql: str) -> str:
-    return sql.replace("?", "%s") if DATABASE_URL else sql
+    return sql.replace("?", "%s") if is_postgres() else sql
 
-def init_db():
-    conn = get_conn()
-    c = conn.cursor()
-    c.execute("CREATE TABLE IF NOT EXISTS native_ledger (account_id TEXT PRIMARY KEY, account_type TEXT NOT NULL, balance DOUBLE PRECISION NOT NULL, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);")
-    c.execute("CREATE TABLE IF NOT EXISTS track_ledger (job_id TEXT PRIMARY KEY, amount DOUBLE PRECISION NOT NULL, status TEXT NOT NULL, logged_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);")
-    if DATABASE_URL:
-        c.execute("INSERT INTO native_ledger (account_id, account_type, balance) VALUES ('pool_01', 'OPERATIONAL_POOL', 100000.00) ON CONFLICT (account_id) DO NOTHING;")
+@contextmanager
+def get_db_connection():
+    if is_postgres():
+        if psycopg is None:
+            raise RuntimeError("DATABASE_URL is set, but psycopg[binary] is not installed.")
+        conn = psycopg.connect(_normalize_pg_url(DATABASE_URL), row_factory=dict_row)
+        try:
+            yield conn
+        finally:
+            conn.close()
     else:
-        c.execute("INSERT OR IGNORE INTO native_ledger (account_id, account_type, balance) VALUES ('pool_01', 'OPERATIONAL_POOL', 100000.00);")
-    conn.commit()
-    conn.close()
+        conn = sqlite3.connect(SQLITE_PATH, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        try:
+            yield conn
+        finally:
+            conn.close()

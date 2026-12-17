@@ -1,185 +1,115 @@
-import os, stripe
-from db import get_conn, q, init_db
-from fastapi import FastAPI, HTTPException, BackgroundTasks, Request
-from pydantic import BaseModel
-from tasks import dispatch_autonomous_payout
+from fiat_seeder import seed_cash_deposit
+from fiat_seeder import seed_fiat_to_chase
+from fastapi.responses import HTMLResponse
+import os, hmac, asyncio
+from contextlib import asynccontextmanager
+from fastapi import FastAPI, Header, HTTPException, Request
+from pydantic import BaseModel, Field
+from db import get_db_connection, is_postgres
+from jpm_injector import execute_native_self_deposit, init_native_db
+from reconciler import run_truth_reconciliation, verify_jpm_webhook
 
-app = FastAPI(title="Blaze Money Engine Ingestion Gateway")
-WEBHOOK_SECRET = os.getenv("STRIPE_WEBHOOK_SECRET")
-init_db()
+ADMIN_API_KEY = os.getenv("INJECTOR_API_KEY", "").strip()
+DEFAULT_JPM_ACCOUNT = os.getenv("JPM_MASTER_ACCOUNT_ID", "VA_POOL_01")
 
-class PlaidOnboardRequest(BaseModel):
-    agent_job_id: str
-    public_token: str
-    amount: float
+async def _reconciliation_loop():
+    while True:
+        await asyncio.sleep(60)
+        try:
+            await asyncio.to_thread(run_truth_reconciliation, DEFAULT_JPM_ACCOUNT)
+        except Exception as exc:
+            print(f"[RECONCILE_WARN] {exc}")
 
-@app.get("/health")
-async def health():
-    return {"status": "ok"}
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    init_native_db()
+    task = asyncio.create_task(_reconciliation_loop())
+    yield
+    task.cancel()
+
+app = FastAPI(title="Blaze J.P. Morgan Direct Self-Deposit Engine", lifespan=lifespan)
+
+def _require_api_key(x_api_key: str | None):
+    if ADMIN_API_KEY and not hmac.compare_digest(ADMIN_API_KEY, x_api_key or ""):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+class InjectRequest(BaseModel):
+    job_id: str = Field(..., min_length=4, max_length=128)
+    amount_usd: float = Field(..., gt=0)
+    source_va: str = Field(..., min_length=4)
+    target_chase_dda: str = Field(..., min_length=4)
+
+@app.get("/healthz")
+def healthz():
+    return {"status": "ok", "database": "postgres" if is_postgres() else "sqlite"}
+
+@app.post("/v1/inject/jpm")
+def inject_jpm(req: InjectRequest, x_api_key: str | None = Header(default=None)):
+    _require_api_key(x_api_key)
+    try:
+        return execute_native_self_deposit(req.job_id, req.amount_usd, req.source_va, req.target_chase_dda)
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail=str(err))
+    except RuntimeError as err:
+        raise HTTPException(status_code=409, detail=str(err))
 
 @app.get("/v1/ledger/balances")
-async def get_ledger_balances():
-    conn = get_conn()
-    cursor = conn.cursor()
-    cursor.execute(q("SELECT account_id, account_type, balance, updated_at FROM native_ledger;"))
-    native = [{"account_id": r[0], "type": r[1], "balance": r[2], "updated_at": r[3]} for r in cursor.fetchall()]
-    cursor.execute(q("SELECT job_id, amount, status, logged_at FROM track_ledger ORDER BY logged_at DESC LIMIT 20;"))
-    track = [{"job_id": r[0], "amount": r[1], "status": r[2], "logged_at": r[3]} for r in cursor.fetchall()]
-    conn.close()
-    return {"native_ledger": native, "track_ledger": track}
+def get_balances(x_api_key: str | None = Header(default=None)):
+    _require_api_key(x_api_key)
+    with get_db_connection() as conn:
+        cur = conn.cursor()
+        cur.execute("SELECT * FROM native_ledger ORDER BY account_id ASC")
+        accounts = [dict(r) for r in cur.fetchall()]
+        cur.execute("SELECT * FROM track_ledger ORDER BY updated_at DESC LIMIT 25")
+        recent_jobs = [dict(r) for r in cur.fetchall()]
+    return {"backend": "postgres" if is_postgres() else "sqlite", "native_ledger": accounts, "recent_jobs": recent_jobs}
 
-@app.post("/v1/payments/onboard-and-payout")
-async def onboard_and_payout(payload: PlaidOnboardRequest, background_tasks: BackgroundTasks):
-    if payload.amount <= 0:
-        raise HTTPException(status_code=400, detail="Transaction amount must be greater than $0.00.")
-    permanent_access_token = f"access-sandbox-{payload.public_token.split('-')[-1]}"
-    if os.getenv("CELERY_BROKER_URL"):
-        task = dispatch_autonomous_payout.delay(
-            agent_job_id=payload.agent_job_id,
-            account_token=permanent_access_token,
-            routing_token="rtg_stripe_rail_222",
-            amount=payload.amount
-        )
-        return {"status": "QUEUED", "mode": "celery", "background_task_id": task.id}
-    background_tasks.add_task(
-        dispatch_autonomous_payout,
-        agent_job_id=payload.agent_job_id,
-        account_token=permanent_access_token,
-        routing_token="rtg_stripe_rail_222",
-        amount=payload.amount
-    )
-    return {"status": "QUEUED", "mode": "cloud_async", "agent_job_id": payload.agent_job_id}
-
-@app.post("/v1/webhooks/stripe")
-async def handle_stripe_webhook(request: Request):
-    raw_body = await request.body()
-    sig_header = request.headers.get("stripe-signature")
-    if WEBHOOK_SECRET:
-        if not sig_header:
-            raise HTTPException(status_code=400, detail="Missing Stripe-Signature header.")
-        try:
-            event = stripe.Webhook.construct_event(raw_body, sig_header, WEBHOOK_SECRET)
-        except Exception as err:
-            raise HTTPException(status_code=400, detail=f"Invalid signature: {err}")
-    else:
-        event = await request.json()
-    event_type = event.get("type")
-    obj = event.get("data", {}).get("object", {})
-    payout_id = obj.get("id", "")
-    amount_dollars = obj.get("amount", 0) / 100.0
-    failure_code = obj.get("failure_code", "UNKNOWN_ERROR")
-    conn = get_conn()
-    cursor = conn.cursor()
+@app.post("/v1/webhooks/jpm")
+async def jpm_webhook(request: Request, x_jpm_signature: str | None = Header(default=None)):
+    raw = await request.body()
     try:
-        if event_type == "payout.failed":
-            cursor.execute(q("BEGIN TRANSACTION;"))
-            cursor.execute(q("UPDATE native_ledger SET balance = balance + ?, updated_at = CURRENT_TIMESTAMP WHERE account_id = 'pool_01';"), (amount_dollars,))
-            cursor.execute(q("UPDATE track_ledger SET status = ? WHERE job_id LIKE ?;"), (f"FAILED_BOUNCED ({failure_code})", f"%{payout_id}%"))
-            conn.commit()
-            return {"status": "REVERSED", "payout_id": payout_id, "refunded_to_pool": amount_dollars}
-        elif event_type == "payout.paid":
-            cursor.execute(q("UPDATE track_ledger SET status = 'FINAL_SETTLED' WHERE job_id LIKE ?;"), (f"%{payout_id}%",))
-            conn.commit()
-            return {"status": "FINAL_SETTLED", "payout_id": payout_id}
-        return {"status": "IGNORED", "event_type": event_type}
+        return verify_jpm_webhook(raw, x_jpm_signature or "")
+    except PermissionError as err:
+        raise HTTPException(status_code=401, detail=str(err))
+
+@app.post("/v1/reconcile")
+def trigger_reconcile(x_api_key: str | None = Header(default=None)):
+    _require_api_key(x_api_key)
+    return run_truth_reconciliation(DEFAULT_JPM_ACCOUNT)
+
+
+@app.get("/", response_class=HTMLResponse)
+def operator_dashboard():
+    with open("dashboard.html", "r", encoding="utf-8") as f:
+        return f.read()
+
+
+class SeedRequest(BaseModel):
+    job_id: str = Field(..., min_length=4, max_length=128)
+    amount_usd: float = Field(..., gt=0)
+    mode: str = Field(default="ledger_credit")
+
+@app.post("/v1/seed/chase")
+def api_seed_chase(req: SeedRequest, x_api_key: str | None = Header(default=None)):
+    _require_api_key(x_api_key)
+    try:
+        return seed_fiat_to_chase(req.job_id, req.amount_usd, req.mode)
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail=str(err))
     except Exception as err:
-        conn.rollback()
-        raise HTTPException(status_code=500, detail=str(err))
-    finally:
-        conn.close()
+        raise HTTPException(status_code=502, detail=str(err))
 
-@app.post("/v1/payments/onboard-and-payout")
-async def onboard_and_payout(payload: PlaidOnboardRequest, background_tasks: BackgroundTasks):
-    if payload.amount <= 0:
-        raise HTTPException(status_code=400, detail="Transaction amount must be greater than $0.00.")
-    tok = f"access-sandbox-{payload.public_token.split('-')[-1]}"
-    if os.getenv("CELERY_BROKER_URL"):
-        t = dispatch_autonomous_payout.delay(agent_job_id=payload.agent_job_id, account_token=tok, routing_token="rtg_stripe_rail_222", amount=payload.amount)
-        return {"status": "QUEUED", "mode": "celery", "background_task_id": t.id}
-    background_tasks.add_task(dispatch_autonomous_payout, agent_job_id=payload.agent_job_id, account_token=tok, routing_token="rtg_stripe_rail_222", amount=payload.amount)
-    return {"status": "QUEUED", "mode": "cloud_async", "agent_job_id": payload.agent_job_id}
 
-@app.post("/v1/webhooks/stripe")
-async def handle_stripe_webhook(request: Request):
-    raw_body = await request.body()
-    sig = request.headers.get("stripe-signature")
-    event = stripe.Webhook.construct_event(raw_body, sig, WEBHOOK_SECRET) if WEBHOOK_SECRET else await request.json()
-    etype = event.get("type")
-    obj = event.get("data", {}).get("object", {})
-    pid, amt, code = obj.get("id", ""), obj.get("amount", 0) / 100.0, obj.get("failure_code", "UNKNOWN")
-    conn = get_conn()
-    c = conn.cursor()
+class CashSeedRequest(BaseModel):
+    job_id: str = Field(..., min_length=4, max_length=128)
+    amount_usd: float = Field(..., gt=0)
+    chase_receipt_ref: str = Field(..., min_length=2, max_length=64)
+    location_note: str = Field(default="CHASE_ATM_BRANCH", max_length=64)
+
+@app.post("/v1/seed/chase")
+def api_seed_chase(req: CashSeedRequest, x_api_key: str | None = Header(default=None)):
+    _require_api_key(x_api_key)
     try:
-        if etype == "payout.failed":
-            c.execute(q("BEGIN TRANSACTION;"))
-            c.execute(q("UPDATE native_ledger SET balance = balance + ?, updated_at = CURRENT_TIMESTAMP WHERE account_id = 'pool_01';"), (amt,))
-            c.execute(q("UPDATE track_ledger SET status = ? WHERE job_id LIKE ?;"), (f"FAILED_BOUNCED ({code})", f"%{pid}%"))
-            conn.commit()
-            return {"status": "REVERSED", "payout_id": pid, "refunded": amt}
-        elif etype == "payout.paid":
-            c.execute(q("UPDATE track_ledger SET status = 'FINAL_SETTLED' WHERE job_id LIKE ?;"), (f"%{pid}%",))
-            conn.commit()
-            return {"status": "FINAL_SETTLED", "payout_id": pid}
-        return {"status": "IGNORED", "event_type": etype}
-    finally:
-        conn.close()
-
-@app.get("/v1/plaid/accounts")
-async def get_plaid_accounts():
-    from tasks import plaid_client
-    from plaid.model.accounts_get_request import AccountsGetRequest
-    res = plaid_client.accounts_get(AccountsGetRequest(access_token=os.getenv("PLAID_ACCESS_TOKEN"))).to_dict()
-    return [{"name": a["name"], "mask": a["mask"], "subtype": str(a["subtype"]), "PLAID_ACCOUNT_ID": a["account_id"]} for a in res["accounts"]]
-
-@app.get("/v1/plaid/link")
-async def create_plaid_link():
-    try:
-        from tasks import plaid_client
-        from plaid.model.link_token_create_request import LinkTokenCreateRequest
-        from plaid.model.link_token_create_request_user import LinkTokenCreateRequestUser
-        from plaid.model.products import Products
-        from plaid.model.country_code import CountryCode
-        res = plaid_client.link_token_create(LinkTokenCreateRequest(
-            user=LinkTokenCreateRequestUser(client_user_id="blazepay_admin"),
-            client_name="Blaze Payment Engine",
-            products=[Products("auth")],
-            country_codes=[CountryCode("US")],
-            language="en"
-        )).to_dict()
-        return {"link_token": res["link_token"]}
-    except Exception as e:
-        return {"error": getattr(e, "body", None) or str(e)}
-
-@app.post("/v1/plaid/exchange")
-async def exchange_plaid_token(payload: dict):
-    try:
-        from tasks import plaid_client
-        from plaid.model.item_public_token_exchange_request import ItemPublicTokenExchangeRequest
-        from plaid.model.accounts_get_request import AccountsGetRequest
-        ex = plaid_client.item_public_token_exchange(ItemPublicTokenExchangeRequest(public_token=payload["public_token"])).to_dict()
-        at = ex["access_token"]
-        accts = plaid_client.accounts_get(AccountsGetRequest(access_token=at)).to_dict()["accounts"]
-        return {"PLAID_ACCESS_TOKEN": at, "accounts": [{"name": a["name"], "mask": a["mask"], "PLAID_ACCOUNT_ID": a["account_id"]} for a in accts]}
-    except Exception as e:
-        return {"error": getattr(e, "body", None) or str(e)}
-
-@app.get("/v1/plaid/connect")
-async def connect_plaid_ui():
-    from fastapi.responses import HTMLResponse
-    res = await create_plaid_link()
-    if "link_token" not in res:
-        return HTMLResponse(f"<pre>{res}</pre>", status_code=400)
-    lt = res["link_token"]
-    return HTMLResponse(f"""<!doctype html><html><body style="font-family:sans-serif;padding:2rem">
-    <h3>Blaze Payment Engine — Connect Chase</h3><pre id="out">Opening Plaid Link...</pre>
-    <script src="https://plaid.com"></script>
-    <script>
-    Plaid.create({{
-      token: "{lt}",
-      onSuccess: async (pt) => {{
-        document.getElementById("out").textContent = "Exchanging token...";
-        const r = await fetch("/v1/plaid/exchange", {{method:"POST",headers:{{"Content-Type":"application/json"}},body:JSON.stringify({{public_token:pt}})}});
-        document.getElementById("out").textContent = JSON.stringify(await r.json(), null, 2);
-      }}
-    }}).open();
-    </script></body></html>""")
+        return seed_cash_deposit(req.job_id, req.amount_usd, req.chase_receipt_ref, req.location_note)
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail=str(err))
