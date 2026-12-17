@@ -14,7 +14,8 @@ crons racing each other. The hierarchy is: cron/timer -> **ACH
 aggregator** (`worker_aggregator.py`, the top entry point, one lock;
 the file keeps its name) -> Plaid Auth/Balance + ACH pull/settlement
 reconciliation (`plaid_auth_funding.py`, off and client-less) -> pool
-reconciliation -> Injector pool seeding and rules -> transfer worker
+reconciliation -> Injector pool seeding -> payer injector
+(default-off outbound) -> rules -> transfer worker
 -> audit, with liveliness reading the audit afterwards. On top means
 orchestration only, never a bypass: every gate, $1 cap, idempotency
 key and reconciliation block is enforced inside its owning stage.
@@ -55,20 +56,27 @@ cross-process lock, in this exact order:
    pool seeding by settled Mercury transaction ID, external outflows
    and reversals recorded once, deposit intents settled only by real
    settled deposits. Automation is deliberately not evaluated inside
-   it, so step 4 is the one evaluation.
-4. **Scoped rule evaluation** — `injector_automation.evaluate` scoped
+   it, so step 5 is the one evaluation.
+4. **Payer injector** — `payer_injector.run_cycle`, OFF by default
+   (skipped, no database/provider touch). Default-off outbound
+   authority over settled Injector-held money only, same-cycle evidence
+   rechecked, sync-only when blocked, one new action at most; no live
+   ACH client is wired, so ACH credit blocks as `originator_missing`.
+   See PAYER_INJECTOR.md.
+5. **Scoped rule evaluation** — `injector_automation.evaluate` scoped
    to the pool rule, on this cycle's reconciliation report. Honours
    `INJECTOR_AUTOMATION_ENABLED` (false), the rule's own enabled flag,
    rail gates and $1 caps. Queues at most through the existing local
    job/hold path; makes no provider write.
-5. **Internal transfer worker** — `mercury_worker.run_once` handed
-   step 3's summary, the reconciliation report and the pool rule, so
+6. **Internal transfer worker** — `mercury_worker.run_once` handed
+   step 3's summary, the reconciliation report, the pool rule and
+   the payer stage's exact validated keys (one job total), so
    no second Injector/automation pass runs inside it. Sweeps open
    internal jobs with the bounded read-only polling in
    `reconciliation_loop.py`, honours `MERCURY_TRANSFERS_ENABLED`
    (false) and every cap/enrollment/real-balance/pool check, sends at
    most the one job it would have sent anyway. UNKNOWN is manual-only.
-6. **Audit, then liveliness** — one `worker_aggregator_cycle` audit row
+7. **Audit, then liveliness** — one `worker_aggregator_cycle` audit row
    (counts, statuses, hashed refs only). `python liveliness.py` later
    reads that row and the local database only; it runs no cycle.
 
@@ -85,9 +93,10 @@ with why. Operator endpoints all require the operator key.
 | `plaid_auth_funding.py` | function only, no CLI/endpoint/loop | In cycle (step 1, off by default) | Plaid Auth/Balance + approved-ACH-originator adapter, mocks only, no live client or NACHA files. Enabled without an approved originator blocks money; never seeds. See PLAID_AUTH_AGGREGATOR.md. |
 | `pool_reconciliation.reconcile_pool` | function; `POST /v1/mercury/injector/pool-reconciliation/run-once` | In cycle (step 2); endpoint manual only | No CLI/loop of its own. Sends, resends, approves and enables nothing. |
 | `injector.py` | CLI `--once`, `--interval 300` (`run_forever`); `POST /v1/mercury/injector/run-once` | In cycle (step 3, automation off inside); direct CLI/endpoint **excluded from scheduling** | Run directly it evaluates automation by default, unscoped and without this cycle's reconciliation gate — that is exactly the independent cron the aggregator supersedes. Manual diagnostic only. |
-| `injector_automation.py` | CLI `--once`, `--interval 300`; `POST /v1/mercury/injector/automation/run-once` | In cycle (step 4, `evaluate` scoped); direct `cycle()` **excluded from scheduling** | The direct cycle does its own Injector reads + rules + worker; scheduling it beside the aggregator would be a second, differently gated money path. |
-| `mercury_worker.py` | CLI `--once`, `--interval 30`; `POST /v1/mercury/worker/run-once` | In cycle (step 5, handed the same-cycle summaries); direct loop **excluded from scheduling** | Run directly it injects first itself; still gated, but it is not the reconciled, scoped sequence, so it is a manual drill/diagnostic, not a cron. |
-| `reconciliation_loop.py` | library only (`poll_pending`) | In cycle (inside step 5) | Bounded backoff **reads**; no writes, no schedule, settles nothing by itself. |
+| `payer_injector.py` | function only, no CLI/endpoint/loop | In cycle (step 4, off by default) | Settled-held outbound authority; internal jobs via the existing worker, ACH credit injectable-mock only, no live client. See PAYER_INJECTOR.md. |
+| `injector_automation.py` | CLI `--once`, `--interval 300`; `POST /v1/mercury/injector/automation/run-once` | In cycle (step 5, `evaluate` scoped); direct `cycle()` **excluded from scheduling** | The direct cycle does its own Injector reads + rules + worker; scheduling it beside the aggregator would be a second, differently gated money path. |
+| `mercury_worker.py` | CLI `--once`, `--interval 30`; `POST /v1/mercury/worker/run-once` | In cycle (step 6, handed the same-cycle summaries); direct loop **excluded from scheduling** | Run directly it injects first itself; still gated, but it is not the reconciled, scoped sequence, so it is a manual drill/diagnostic, not a cron. |
+| `reconciliation_loop.py` | library only (`poll_pending`) | In cycle (inside step 6) | Bounded backoff **reads**; no writes, no schedule, settles nothing by itself. |
 | Deposit intents (`deposit_intents.py`) | operator CRUD endpoints | In cycle (settled inside step 3) | Orders, never money; only a real settled Mercury deposit settles one, exactly once. No loop. |
 | `liveliness.py` | CLI `python liveliness.py [--stale-after-seconds N]` | Read-only | Local audit/DB only, no provider call, no writes. See below. |
 | `mercury_worker.reconcile` / `reconciliation_status` | `POST /v1/mercury/reconciliation/sync`, `GET /v1/mercury/reconciliation` | Read-only, excluded from the cycle | The sync sweep also polls external **movement orders**, which are out of the aggregator's internal-transfer scope. Zero writes; operator diagnostic, not a schedule. Status makes no provider call. |

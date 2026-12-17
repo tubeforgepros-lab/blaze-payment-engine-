@@ -199,6 +199,7 @@ _BACKFILL_REFS = {
     "external-outflow-reversal": ("mercury_external_outflows", "transaction_id", "source_account_id"),
     "mercury": ("mercury_transfer_jobs", "idempotency_key", "source_account_id"),
     "movement": ("movement_orders", "idempotency_key", "source_account_id"),
+    "payer": ("payer_payouts", "action_key", "source_account_id"),
     "internal-credit": ("injector_internal_credits", "idempotency_key", "destination_account_id"),
     "internal-credit-reversal": ("injector_internal_credits", "idempotency_key", "destination_account_id"),
 }

@@ -210,7 +210,8 @@ def _blocker_reasons(blockers) -> list[str]:
 
 
 def run_once(*, injector_summary=_INJECTOR_UNSET,
-             reconciliation_report=None, rule_id=None) -> dict:
+             reconciliation_report=None, rule_id=None,
+             payer_action_keys=None) -> dict:
     """One worker cycle. Returns a summary with no secrets.
 
     injector_summary is for worker_aggregator.py only: it has just
@@ -228,7 +229,9 @@ def run_once(*, injector_summary=_INJECTOR_UNSET,
     and every other caller (direct CLI, POST worker/run-once) gets a
     fresh money_safety check instead. Blocking or truncated findings
     claim and send nothing. rule_id scopes the claim to jobs that
-    rule queued (mercury.claim_next_queued); the SUBMITTING/UNKNOWN
+    rule queued, plus the aggregator's exact validated payer keys
+    when given (mercury.claim_next_queued, one job total; the direct
+    default excludes payer-owned jobs); the SUBMITTING/UNKNOWN
     refusal stays global. Sandbox gets no reconciliation gate and,
     with the default rule_id, is unchanged.
 
@@ -308,7 +311,8 @@ def run_once(*, injector_summary=_INJECTOR_UNSET,
         raise mercury.MercuryConfigError(
             "Mercury accounts are not configured for this environment.")
     max_cents = mercury.max_transfer_cents()  # bad cap env: claim nothing
-    job = mercury.claim_next_queued(rule_id=rule_id)
+    job = mercury.claim_next_queued(rule_id=rule_id,
+                                    payer_action_keys=payer_action_keys)
     if job is None:
         return done(None)
     key = job["idempotency_key"]

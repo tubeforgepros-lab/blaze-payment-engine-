@@ -283,7 +283,8 @@ def test_truncated_or_fresh_submitting_stops_the_money_stages(monkeypatch):
     assert report["blocking_findings"][0]["type"] == \
         "reconciliation_truncated"
     assert h.audits[-1][1]["reconciliation_truncated"] is True
-    assert h.calls == ["plaid_auth_funding", "reconciliation", "injector"]
+    assert h.calls == ["plaid_auth_funding", "reconciliation",
+                       "injector", "payer_injector"]
 
     # Truncated with an empty findings list blocks just the same.
     h.calls.clear()
@@ -292,7 +293,8 @@ def test_truncated_or_fresh_submitting_stops_the_money_stages(monkeypatch):
     assert (report["status"], report["exit_code"]) == ("blocked", 1)
     assert [f["type"] for f in report["blocking_findings"]] == \
         ["reconciliation_truncated"]
-    assert h.calls == ["plaid_auth_funding", "reconciliation", "injector"]
+    assert h.calls == ["plaid_auth_funding", "reconciliation",
+                       "injector", "payer_injector"]
 
     h.calls.clear()
     h.findings({"type": "submitting_transfer", "ref": "b" * 12,
@@ -300,7 +302,8 @@ def test_truncated_or_fresh_submitting_stops_the_money_stages(monkeypatch):
     report = wa.run_once()
     assert (report["status"], report["exit_code"]) == ("blocked", 1)
     assert report["stages"]["reconciliation"]["truncated"] is False
-    assert h.calls == ["plaid_auth_funding", "reconciliation", "injector"]
+    assert h.calls == ["plaid_auth_funding", "reconciliation",
+                       "injector", "payer_injector"]
 
 
 def test_run_once_exit_codes_and_audit_error(monkeypatch):

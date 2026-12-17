@@ -142,8 +142,16 @@ def reconcile_pool(provider=None, *, stuck_after_seconds=86_400,
             "JOIN injector_automation_rules r ON r.rule_id = e.rule_id")
         events = cur.fetchall()
         cur.execute("SELECT idempotency_key, amount_cents, status, "
-                    "updated_at FROM mercury_transfer_jobs")
-        jobs = {r[0]: (int(r[1]), r[2], r[3]) for r in cur.fetchall()}
+                    "updated_at, debit_transaction_id, "
+                    "credit_transaction_id FROM mercury_transfer_jobs")
+        jobs = {r[0]: (int(r[1]), r[2], r[3], r[4], r[5])
+                for r in cur.fetchall()}
+        cur.execute("SELECT payout_ref, rail, amount_cents, status, "
+                    "action_key, transfer_ref, blocking FROM payer_payouts")
+        payouts = cur.fetchall()
+        cur.execute("SELECT idempotency_key, amount_cents, status "
+                    "FROM mercury_holds")
+        holds = {r[0]: (int(r[1]), r[2]) for r in cur.fetchall()}
     finally:
         conn.close()
 
@@ -177,7 +185,7 @@ def reconcile_pool(provider=None, *, stuck_after_seconds=86_400,
         if status == "CLAIMED" and _old(updated, stuck_after_seconds, now):
             flag("stuck_claim", action, rule_id=rule_id, status=status)
 
-    for key, (amount, status, updated) in jobs.items():
+    for key, (amount, status, updated, _d, _c) in jobs.items():
         if status == mercury.UNKNOWN:
             flag("unknown_transfer", key, amount_cents=amount,
                  detail="Manual review only; never blindly resent.")
@@ -193,6 +201,44 @@ def reconcile_pool(provider=None, *, stuck_after_seconds=86_400,
         elif status in (mercury.QUEUED, mercury.SUBMITTED) and _old(
                 updated, stuck_after_seconds, now):
             flag("stuck_transfer", key, amount_cents=amount, status=status)
+
+    # Payer payouts (payer_injector.py): ambiguous, returned or
+    # accounting-inconsistent outbound work blocks every money stage.
+    _HOLD_OK = {"QUEUED": {"ACTIVE"}, "SUBMITTING": {"ACTIVE"},
+                "SUBMITTED": {"SPENT"}, "SETTLED": {"SPENT"},
+                "UNKNOWN": {"SPENT"}, "FAILED": {"RELEASED", None},
+                "RETURNED": {"SPENT", "RELEASED"},
+                "REVERSED": {"SPENT", "RELEASED"}}
+    for ref, rail, amount, status, action, transfer, blocking in payouts:
+        amount = int(amount)
+        if status == "SUBMITTING":
+            flag("payer_submitting", ref, amount_cents=amount, status=status)
+        elif status == "UNKNOWN":
+            flag("payer_unknown", ref, amount_cents=amount, status=status)
+        if blocking:
+            flag("payer_returned_unacknowledged", ref,
+                 amount_cents=amount, status=status)
+        hold = holds.get(action)
+        if status in _HOLD_OK and (hold[1] if hold else None) \
+                not in _HOLD_OK[status] or (hold and hold[0] != amount
+                                            and status != "CREATED"):
+            flag("payer_hold_mismatch", ref, amount_cents=amount,
+                 status=status)
+        if rail == "mercury_internal" and status in (
+                "QUEUED", "SUBMITTING", "SUBMITTED", "SETTLED", "UNKNOWN"):
+            job = jobs.get(action)
+            if job is None:
+                flag("payer_missing_leg", ref, amount_cents=amount,
+                     status=status)
+            elif job[0] != amount:
+                flag("payer_amount_mismatch", ref, amount_cents=amount,
+                     job_amount_cents=job[0])
+            elif status in ("SUBMITTED", "SETTLED") and not (job[3] and job[4]):
+                flag("payer_missing_leg", ref, amount_cents=amount,
+                     status=status)
+        if rail == "ach_credit" and status in ("SUBMITTED", "SETTLED") \
+                and not transfer:
+            flag("payer_missing_leg", ref, amount_cents=amount, status=status)
 
     report = {"backfilled_pool_seeds": backfilled,
               "settled_deposits_seen": len(seen),

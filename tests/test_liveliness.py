@@ -113,7 +113,8 @@ def test_submitting_and_unknown_counts_block_without_identifiers(local_db):
     assert out["status"] == "blocked"
     assert out["blocking_row_counts"] == {
         "mercury_transfer_jobs": {"SUBMITTING": 0, "UNKNOWN": 1},
-        "movement_orders": {"SUBMITTING": 1, "UNKNOWN": 0}}
+        "movement_orders": {"SUBMITTING": 1, "UNKNOWN": 0},
+        "payer_payouts": None}
     assert "job-secret-key" not in json.dumps(out)
 
 

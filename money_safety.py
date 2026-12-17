@@ -42,6 +42,8 @@ BLOCKING_FINDINGS = frozenset({
     "duplicate_in_feed", "duplicate_pool_seed", "missing_at_mercury",
     "claim_missing_pool_seed", "queued_claim_missing_job",
     "malformed_finding", "malformed_reconciliation",
+    "payer_submitting", "payer_unknown", "payer_returned_unacknowledged",
+    "payer_hold_mismatch", "payer_missing_leg", "payer_amount_mismatch",
 })
 NONBLOCKING_FINDINGS = frozenset({"manual_seed_ignored", "stuck_claim"})
 # Stuck statuses the worker itself is the remedy for.

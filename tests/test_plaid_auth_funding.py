@@ -130,7 +130,8 @@ def db_dump():
 
 def test_ach_aggregator_is_top_and_stage_order():
     assert wa._STAGES == ("plaid_auth_funding", "reconciliation",
-                          "injector", "automation", "transfer_worker")
+                          "injector", "payer_injector", "automation",
+                          "transfer_worker")
     assert "top of the" in wa.__doc__ and "bypasses nothing" in wa.__doc__
 
 

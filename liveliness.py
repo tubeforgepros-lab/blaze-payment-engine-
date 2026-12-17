@@ -57,6 +57,8 @@ _EVENT = "worker_aggregator_cycle"
 _AUDIT_FIELDS = ("run_ref", "status", "stage_order", "stage_statuses",
                  "block_reasons", "blocking_types", "nonblocking_types",
                  "backfilled_pool_seeds", "automation_outcomes",
+                 "payer_new_actions", "payer_blocking_returns",
+                 "payer_unknown",
                  "transfers_enabled", "processed_status")
 # Exact-"true" kill switches, mirroring the owning modules. INJECTOR
 # is handled separately because its code default is on (it only reads).
@@ -65,7 +67,9 @@ _GATES = ("WORKER_AGGREGATOR_ENABLED", "INJECTOR_AUTOMATION_ENABLED",
           "MOVEMENTS_EXTERNAL_ENABLED", "MOVEMENT_APPROVAL_ENABLED",
           "RECIPIENTS_ENABLED", "INVOICES_ENABLED", "WEBHOOKS_ENABLED",
           "STRIPE_DEPOSITOR_ENABLED", "STRIPE_MANUAL_PAYOUTS_ENABLED",
-          "PLAID_READONLY_ENABLED", "PAYOUTS_ENABLED")
+          "PLAID_READONLY_ENABLED", "PAYOUTS_ENABLED",
+          "PAYER_INJECTOR_ENABLED", "PAYER_ACH_CREDIT_ENABLED",
+          "PAYER_ACH_ORIGINATOR_APPROVED", "PLAID_TRANSFER_ENABLED")
 
 
 class LivelinessError(RuntimeError):
@@ -134,6 +138,10 @@ def gates_and_caps() -> dict:
             "MOVEMENT_MAX_CENTS": _positive_env("MOVEMENT_MAX_CENTS", 100),
             "MOVEMENT_DAILY_MAX_CENTS": _positive_env(
                 "MOVEMENT_DAILY_MAX_CENTS", 100),
+            "PAYER_INJECTOR_MAX_CENTS": _positive_env(
+                "PAYER_INJECTOR_MAX_CENTS", 100),
+            "PAYER_INJECTOR_DAILY_MAX_CENTS": _positive_env(
+                "PAYER_INJECTOR_DAILY_MAX_CENTS", 100),
         },
         "worker_aggregator_interval_seconds": max(30, _positive_env(
             "WORKER_AGGREGATOR_INTERVAL_SECONDS", 300)),
@@ -237,6 +245,9 @@ def report(*, stale_after=None, now=None) -> dict:
             "movement_orders": (
                 _status_counts(cur, "movement_orders")
                 if "movement_orders" in tables else None),
+            "payer_payouts": (
+                _status_counts(cur, "payer_payouts")
+                if "payer_payouts" in tables else None),
         }
     finally:
         conn.close()

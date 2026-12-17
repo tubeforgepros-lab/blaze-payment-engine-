@@ -30,7 +30,7 @@ CHART_OF_ACCOUNTS = {
 # credited). Negative entries swap the sides, which is exactly how
 # reversals and reservations read in double entry. This is every kind
 # any writer in this repo writes (audited in db.py): the Injector's
-# seven, the two production hold writers, and the sandbox writers.
+# seven, the production hold writers, and the sandbox writers.
 KIND_ACCOUNTS = {
     "MERCURY_INJECTION": ("1010", "4000"),
     "MERCURY_INJECTION_REVERSAL": ("1010", "4000"),
@@ -41,6 +41,7 @@ KIND_ACCOUNTS = {
     "MERCURY_OWN_LEG_CORRECTION": ("1010", "1090"),
     "MERCURY_PRODUCTION_QUEUED": ("1010", "1020"),
     "MERCURY_MOVEMENT_APPROVED": ("1010", "1020"),
+    "MERCURY_PAYER_ACH_QUEUED": ("1010", "1020"),
     "MERCURY_SANDBOX_QUEUED": ("9010", "9020"),
     "PAYOUT_RESERVATION": ("9010", "9020"),
     "PAYOUT_RELEASE": ("9010", "9020"),

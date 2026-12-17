@@ -9,7 +9,10 @@ stack, and the only scheduled entry point):
            reconciliation (plaid_auth_funding.py, off, client-less)
         -> pool reconciliation (blocking findings stop money)
         -> Injector pool seeding (the sole credit authority, once
-           per settled Mercury transaction) and scoped rules
+           per settled Mercury transaction)
+        -> payer injector (default-off outbound authority: settled
+           held money only, sync-only when blocked)
+        -> scoped rules
         -> internal transfer worker
         -> one audit row; liveliness.py reads it afterwards
 
@@ -37,18 +40,27 @@ enabled cycle is, in this exact order:
    is flagged. Manual/simulated seeds are reported and never fund.
 3. ``injector.run_once(evaluate_automation=False)`` -- the existing
    read/credit sync, with automation deliberately NOT evaluated
-   inside it, so step 4 is the one automation evaluation.
-4. ``injector_automation.evaluate`` -- bootstraps the pool rule
+   inside it, so step 5 is the one automation evaluation.
+4. ``payer_injector.run_cycle`` -- the default-off outbound
+   authority, handed this cycle's reconciliation and Injector
+   evidence and rechecking both itself. Disabled is a skipped no-op
+   touching no database; blocked execution only syncs existing
+   payouts. At most one new payer action, and its SUBMITTING/UNKNOWN,
+   anomalies or unacknowledged returns stop the money stages below.
+   No live ACH client is wired here, so its ACH rail can only block
+   as originator_missing. Exact validated internal action keys are
+   handed to the worker in memory only -- never summarised or audited.
+5. ``injector_automation.evaluate`` -- bootstraps the pool rule
    DISABLED if its opaque refs are configured, then honours
    INJECTOR_AUTOMATION_ENABLED (false by default), each rule's own
    enabled flag, rail gates and caps exactly as it already does.
-5. ``mercury_worker.run_once(injector_summary=...)`` -- the existing
+6. ``mercury_worker.run_once(injector_summary=...)`` -- the existing
    internal-transfer worker, handed step 3's summary so it does not
    run a second Injector/automation cycle inside itself. It still
    sweeps open jobs, honours MERCURY_TRANSFERS_ENABLED and every
    cap/enrollment/real-balance/pool check, and sends at most the
    one job it would have sent anyway.
-6. One aggregated audit row and status report: counts, statuses and
+7. One aggregated audit row and status report: counts, statuses and
    hashed refs only -- never a full account, transaction, job or
    rule identifier, and never a stage's free-text detail.
 
@@ -114,6 +126,7 @@ import injector_automation
 import mercury
 import mercury_worker
 import money_safety
+import payer_injector
 import plaid_auth_funding
 import pool_reconciliation
 
@@ -121,7 +134,7 @@ logger = logging.getLogger("blaze.worker_aggregator")
 
 _LOCK = 727278  # Postgres advisory lock key, one aggregator cycle
 _STAGES = ("plaid_auth_funding", "reconciliation", "injector",
-           "automation", "transfer_worker")
+           "payer_injector", "automation", "transfer_worker")
 
 # Reconciliation finding types that stop the money stages: the one
 # shared classification in money_safety, re-exported here. Anything
@@ -227,6 +240,16 @@ def _injector_summary(report: dict) -> dict:
                      if isinstance(outcomes, dict) else {}),
         "transfers_enabled": report.get("transfers_enabled"),
     }
+
+
+def _payer_summary(report: dict) -> dict:
+    # Counts and reason codes only: the raw eligible action keys in
+    # the internal hand-off never leave this module's cycle.
+    return {k: report.get(k) for k in (
+        "enabled", "reason", "outcome", "sync_only", "new_actions",
+        "queued", "submitted", "polled", "settled", "returned",
+        "anomalies", "blocking_returns", "submitting", "unknown",
+        "eligible_count", "provider_writes")}
 
 
 def _automation_summary(report: dict) -> dict:
@@ -403,6 +426,33 @@ def run_once() -> dict:
                        BLOCKING_INJECTOR_OUTCOMES):
                     reasons.append("injector_blocking_outcomes")
 
+        payer_keys = ()
+        if injected is not None:
+            # Runs even when execution is already blocked: the payer
+            # stage then syncs only (mirror/poll existing, queue and
+            # submit nothing), so a return or UNKNOWN is seen, not
+            # hidden behind the earlier block. Disabled is a no-op.
+            payer = run("payer_injector",
+                        lambda: payer_injector.run_cycle(
+                            reconciliation_report=recon,
+                            injector_summary=injected),
+                        _payer_summary)
+            if payer is not None:
+                if payer.get("status") == "skipped":
+                    stages["payer_injector"]["status"] = "skipped"
+                elif payer.get("status") != "ok":
+                    stages["payer_injector"]["status"] = "blocked"
+                    for reason in payer.get("block_reasons") or []:
+                        tag = "payer_injector_" + str(reason)
+                        if tag not in reasons:
+                            reasons.append(tag)
+                    if not payer.get("block_reasons"):
+                        reasons.append("payer_injector_blocked")
+                else:
+                    keys = payer.get("_eligible_action_keys") or ()
+                    payer_keys = tuple(k for k in keys
+                                       if isinstance(k, str) and k)
+
         if injected is not None and not reasons:
             # Scoped to the pool rule, on this cycle's reconciliation:
             # no other rule queues here and no second recon read runs.
@@ -424,7 +474,8 @@ def run_once() -> dict:
                     lambda: mercury_worker.run_once(
                         injector_summary=injected,
                         reconciliation_report=recon,
-                        rule_id=injector_automation.POOL_RULE_ID),
+                        rule_id=injector_automation.POOL_RULE_ID,
+                        payer_action_keys=payer_keys),
                     _worker_summary)
 
         report["money_stage_blocked"] = (
@@ -454,6 +505,11 @@ def run_once() -> dict:
                     "reconciliation"].get("truncated"),
                 "automation_outcomes": stages["automation"].get(
                     "outcomes", {}),
+                "payer_new_actions": stages["payer_injector"].get(
+                    "new_actions"),
+                "payer_blocking_returns": stages["payer_injector"].get(
+                    "blocking_returns"),
+                "payer_unknown": stages["payer_injector"].get("unknown"),
                 "transfers_enabled": stages["transfer_worker"].get(
                     "transfers_enabled"),
                 "processed_status": (stages["transfer_worker"].get(

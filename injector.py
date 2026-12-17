@@ -201,6 +201,13 @@ def _own_leg_ids(cur) -> set:
     cur.execute("SELECT provider_transaction_id, "
                 "provider_fee_transaction_id FROM movement_orders")
     ids |= {x for row in cur.fetchall() for x in row if x}
+    if "payer_payouts" in db._existing_tables(cur):
+        # Payer ACH debit and return legs: the spent/released hold
+        # already accounts for both, so neither is a new outflow or
+        # deposit. Guarded so a pre-migration-17 database still reads.
+        cur.execute("SELECT mercury_transaction_id, "
+                    "return_transaction_id FROM payer_payouts")
+        ids |= {x for row in cur.fetchall() for x in row if x}
     return ids
 
 
@@ -601,7 +608,8 @@ def _jobs() -> list[dict]:
         conn.close()
 
 
-def _hold_cents(statuses, *, movements_only=False, exclude_key=None,
+def _hold_cents(statuses, *, movements_only=False, exclude_jobs=False,
+                exclude_key=None,
                 account_id=None) -> int:
     """Pool holds (mercury_holds), one account if named. A NULL source
     is a pre-registry row and belongs to the confirmed primary -- the
@@ -615,7 +623,10 @@ def _hold_cents(statuses, *, movements_only=False, exclude_key=None,
         sql = ("SELECT COALESCE(SUM(h.amount_cents),0) FROM mercury_holds h "
                + ("JOIN movement_orders m ON m.idempotency_key = "
                   "h.idempotency_key " if movements_only else "")
-               + f"WHERE h.environment = ? AND h.status IN ({ph})")
+               + f"WHERE h.environment = ? AND h.status IN ({ph})"
+               + (" AND NOT EXISTS (SELECT 1 FROM mercury_transfer_jobs j "
+                  "WHERE j.idempotency_key = h.idempotency_key)"
+                  if exclude_jobs else ""))
         args = [mercury.mercury_env(), *statuses]
         if account_id is not None:
             sql += " AND COALESCE(h.source_account_id, ?) = ?"
@@ -667,7 +678,8 @@ def available_for_job(job: dict) -> int:
     jobs on it created earlier (oldest first, so one big queue cannot
     deadlock the head); jobs on other accounts reserve nothing here,
     and their balances fund nothing here. FAILED/REVERSED jobs reserve
-    nothing. Movement holds on the same account always reserve too, so
+    nothing. Every non-job hold on the same account always reserves too
+    (movements, payer ACH payouts, strays), so
     an approved ACH and an internal transfer can never spend the same
     injected dollar in either direction (available_for_movement is the
     mirror).
@@ -689,8 +701,11 @@ def available_for_job(job: dict) -> int:
                 and (other["created_at"], other["idempotency_key"])
                 < (job["created_at"], job["idempotency_key"])):
             reserved += other["amount_cents"]
+    # EVERY non-job hold reserves: movements, payer ACH payouts and
+    # any stray hold, not movements only -- a hold nobody recognises
+    # is still money promised elsewhere.
     reserved += _hold_cents((mercury.HOLD_ACTIVE, mercury.HOLD_SPENT),
-                            movements_only=True, account_id=account_id)
+                            exclude_jobs=True, account_id=account_id)
     return _account_base(account_id) - reserved
 
 

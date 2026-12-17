@@ -27,6 +27,9 @@ TRANSFERS_OFF = {"transfers_enabled": False, "synced": [],
 ACH_OFF = {"status": "skipped", "reason": "disabled", "enabled": False,
            "provider_calls": 0, "seeds": 0,
            "pool_seeded_by_adapter": False}
+PAYER_OFF = {"status": "skipped", "reason": "disabled", "enabled": False,
+             "new_actions": 0, "eligible_count": 0,
+             "_eligible_action_keys": ()}
 
 
 class Lock:
@@ -52,6 +55,7 @@ class Harness:
         self.behaviour = {"plaid_auth_funding": dict(ACH_OFF),
                           "reconciliation": dict(CLEAN),
                           "injector": dict(SYNCED),
+                          "payer_injector": dict(PAYER_OFF),
                           "automation": dict(AUTOMATION_OFF),
                           "transfer_worker": dict(TRANSFERS_OFF)}
         monkeypatch.setenv("WORKER_AGGREGATOR_ENABLED", "true")
@@ -69,6 +73,8 @@ class Harness:
                             lambda **kw: self._stage("reconciliation", kw))
         monkeypatch.setattr(wa.injector, "run_once",
                             lambda **kw: self._stage("injector", kw))
+        monkeypatch.setattr(wa.payer_injector, "run_cycle",
+                            lambda **kw: self._stage("payer_injector", kw))
         monkeypatch.setattr(wa.injector_automation, "evaluate",
                             lambda **kw: self._stage("automation", kw))
         monkeypatch.setattr(wa.mercury_worker, "run_once",
@@ -129,7 +135,8 @@ def test_stage_order_one_automation_and_handed_over_sync(h):
     report = wa.run_once()
     assert report["status"] == "ok"
     assert h.calls == ["plaid_auth_funding", "reconciliation",
-                       "injector", "automation", "transfer_worker"]
+                       "injector", "payer_injector", "automation",
+                       "transfer_worker"]
     assert report["stages"]["plaid_auth_funding"]["status"] == "skipped"
     assert report["stage_order"] == h.calls
     # Automation is evaluated once, as its own stage, never inside
@@ -148,8 +155,14 @@ def test_stage_order_one_automation_and_handed_over_sync(h):
     assert h.kwargs["transfer_worker"]["reconciliation_report"] is \
         h.behaviour["reconciliation"]
     assert h.kwargs["transfer_worker"]["rule_id"] == pool_rule
+    assert h.kwargs["payer_injector"]["reconciliation_report"] is \
+        h.behaviour["reconciliation"]
+    assert h.kwargs["payer_injector"]["injector_summary"] is \
+        h.behaviour["injector"]
+    assert h.kwargs["transfer_worker"]["payer_action_keys"] == ()
     assert set(h.kwargs["transfer_worker"]) == {
-        "injector_summary", "reconciliation_report", "rule_id"}
+        "injector_summary", "reconciliation_report", "rule_id",
+        "payer_action_keys"}
     assert [event for event, _ in h.audits] == ["worker_aggregator_cycle"]
     assert report["audit"] == "recorded" and h.lock.released == 1
 
@@ -170,7 +183,8 @@ def test_blocking_findings_stop_automation_and_transfer(h, finding):
     assert report["money_stage_blocked"] is True
     assert report["block_reasons"] == ["reconciliation_blocking_findings"]
     # The read/credit sync still runs; no queueing, no transfer.
-    assert h.calls == ["plaid_auth_funding", "reconciliation", "injector"]
+    assert h.calls == ["plaid_auth_funding", "reconciliation",
+                       "injector", "payer_injector"]
     assert report["blocking_findings"][0]["type"] == finding["type"]
     assert h.lock.released == 1
 
@@ -289,7 +303,8 @@ def test_incomplete_or_mismatched_sync_blocks_money(h, sync, reasons):
     report = wa.run_once()
     assert report["status"] == "blocked"
     assert report["block_reasons"] == reasons
-    assert h.calls == ["plaid_auth_funding", "reconciliation", "injector"]
+    assert h.calls == ["plaid_auth_funding", "reconciliation",
+                       "injector", "payer_injector"]
 
 
 @pytest.mark.parametrize("automation,reasons", [
@@ -389,7 +404,8 @@ def test_enabled_ach_without_originator_or_return_blocks_money(h, reason):
     assert report["status"] == "blocked"
     assert report["block_reasons"] == ["plaid_auth_funding_" + reason]
     assert report["money_stage_blocked"] is True
-    assert h.calls == ["plaid_auth_funding", "reconciliation", "injector"]
+    assert h.calls == ["plaid_auth_funding", "reconciliation",
+                       "injector", "payer_injector"]
     assert "fake-event-full-ref" not in json.dumps(report)
 
 
@@ -404,3 +420,24 @@ def test_interval_default_floor_and_loop(monkeypatch):
                              cycle=lambda: {"status": "disabled"})
     assert [r["status"] for r in reports] == ["disabled", "disabled"]
     assert sleeps == [60]
+
+
+def test_payer_block_stops_money_and_raw_keys_never_leave(h):
+    h.behaviour["payer_injector"] = {
+        "status": "ok", "enabled": True, "new_actions": 1, "queued": 1,
+        "eligible_count": 1, "_eligible_action_keys": ("payer-raw-key",)}
+    report = wa.run_once()
+    assert report["status"] == "ok"
+    assert h.kwargs["transfer_worker"]["payer_action_keys"] == \
+        ("payer-raw-key",)
+    assert "payer-raw-key" not in json.dumps(report) + json.dumps(h.audits)
+
+    h.calls.clear()
+    h.behaviour["payer_injector"] = {
+        "status": "blocked", "enabled": True, "unknown": 1,
+        "block_reasons": ["payer_unknown"], "_eligible_action_keys": ()}
+    report = wa.run_once()
+    assert report["status"] == "blocked"
+    assert report["block_reasons"] == ["payer_injector_payer_unknown"]
+    assert "automation" not in h.calls
+    assert "transfer_worker" not in h.calls

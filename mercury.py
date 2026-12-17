@@ -784,6 +784,68 @@ def init_mercury_db() -> None:
                  "ALTER TABLE injector_automation_rules ADD COLUMN max_trigger_cents BIGINT",
                  "ALTER TABLE injector_automation_rules ADD COLUMN rule_daily_max_cents BIGINT",
                  "ALTER TABLE injector_automation_rules ADD COLUMN exact_trigger_amount INTEGER NOT NULL DEFAULT 0"],
+            # Payer injector (payer_injector.py): the default-off
+            # outbound authority. Authorizations are immutable except
+            # revocation and bind one rail to enrolled Mercury
+            # account(s) (full IDs internal only) or to hashed ACH
+            # enrollment refs plus a secret-store NAME; no bank number
+            # or token value is ever stored. Payouts reuse
+            # mercury_holds under a deterministic action_key (the
+            # Mercury job key on the internal rail), so settled held
+            # money can never be spent twice across rails. Provider
+            # transfer/authorization IDs are hashed refs; Mercury
+            # transaction/return IDs are internal only, so the
+            # Injector can exclude Blaze's own legs.
+            17: ["""CREATE TABLE IF NOT EXISTS payer_authorizations (
+                   authorization_ref TEXT PRIMARY KEY,
+                   request_hash TEXT NOT NULL,
+                   environment TEXT NOT NULL,
+                   rail TEXT NOT NULL,
+                   status TEXT NOT NULL,
+                   source_account_id TEXT NOT NULL,
+                   destination_account_id TEXT,
+                   enrollment_ref TEXT,
+                   item_ref TEXT,
+                   account_ref TEXT,
+                   token_secret_ref TEXT,
+                   method TEXT NOT NULL,
+                   max_cents BIGINT NOT NULL CHECK (max_cents > 0),
+                   currency TEXT NOT NULL,
+                   consent_confirmed INTEGER NOT NULL,
+                   expires_at TEXT NOT NULL,
+                   authorized_at TEXT NOT NULL,
+                   revoked_at TEXT,
+                   created_at TEXT NOT NULL,
+                   updated_at TEXT NOT NULL)""",
+                 """CREATE TABLE IF NOT EXISTS payer_payouts (
+                   payout_ref TEXT PRIMARY KEY,
+                   request_hash TEXT NOT NULL,
+                   authorization_ref TEXT NOT NULL,
+                   environment TEXT NOT NULL,
+                   rail TEXT NOT NULL,
+                   direction TEXT NOT NULL,
+                   amount_cents BIGINT NOT NULL CHECK (amount_cents > 0),
+                   currency TEXT NOT NULL,
+                   status TEXT NOT NULL,
+                   action_key TEXT NOT NULL UNIQUE,
+                   source_account_id TEXT NOT NULL,
+                   destination_account_id TEXT,
+                   provider_authorization_ref TEXT,
+                   transfer_ref TEXT,
+                   mercury_transaction_id TEXT,
+                   return_transaction_id TEXT,
+                   return_code TEXT,
+                   blocking INTEGER NOT NULL DEFAULT 0,
+                   failure_reason TEXT,
+                   expires_at TEXT NOT NULL,
+                   reserved_at TEXT,
+                   settled_at TEXT,
+                   returned_at TEXT,
+                   acknowledged_at TEXT,
+                   created_at TEXT NOT NULL,
+                   updated_at TEXT NOT NULL)""",
+                 """CREATE INDEX IF NOT EXISTS payer_payouts_status
+                    ON payer_payouts (environment, status, created_at)"""],
         }
         for version in sorted(migrations):
             if version not in applied:
@@ -1452,6 +1514,21 @@ def transition(key, from_statuses, to_status, *, debit_id=None,
                 "updated_at = ?, released_at = ? WHERE idempotency_key = ?"),
                 (hold, to_status, now,
                  now if hold == HOLD_RELEASED else None, key))
+            # A payer-owned job's payout follows in the same
+            # transaction (no-op for every other job). A reversal
+            # blocks until a human acknowledges it in
+            # payer_injector, even though the hold released here.
+            cur.execute(db.q(
+                "UPDATE payer_payouts SET status = ?, updated_at = ?, "
+                "blocking = CASE WHEN ? = 'REVERSED' THEN 1 "
+                "ELSE blocking END, "
+                "settled_at = CASE WHEN ? = 'SETTLED' "
+                "AND settled_at IS NULL THEN ? ELSE settled_at END, "
+                "returned_at = CASE WHEN ? = 'REVERSED' "
+                "AND returned_at IS NULL THEN ? ELSE returned_at END "
+                "WHERE action_key = ? AND rail = 'mercury_internal'"),
+                (to_status, now, to_status, to_status, now,
+                 to_status, now, key))
         conn.commit()
         return _job(row) if row else None
     finally:
@@ -1499,7 +1576,8 @@ def hold_totals() -> dict:
         conn.close()
 
 
-def claim_next_queued(rule_id: str | None = None) -> dict | None:
+def claim_next_queued(rule_id: str | None = None, *,
+                      payer_action_keys=None) -> dict | None:
     """Atomically claim the oldest QUEUED job (QUEUED -> SUBMITTING).
 
     Refuses (None) while ANY job is SUBMITTING or UNKNOWN, however
@@ -1513,9 +1591,16 @@ def claim_next_queued(rule_id: str | None = None) -> dict | None:
 
     ``rule_id`` scopes the claim to jobs that rule actually queued:
     the job's idempotency key must be an injector_automation_events
-    action_key for that rule. The SUBMITTING/UNKNOWN refusal stays
-    global -- another rule's ambiguous write blocks this rule too.
-    Default (None) is the unscoped oldest QUEUED job, as before.
+    action_key for that rule. ``payer_action_keys`` (worker
+    aggregator only) adds exactly those keys, revalidated here as
+    QUEUED internal payer payouts, so one cycle claims one job
+    total across the pool rule and the payer injector. The
+    SUBMITTING/UNKNOWN refusal stays global, payer payouts
+    included -- another rail's ambiguous write blocks this too.
+    Default (both None) is the direct worker: oldest QUEUED job
+    EXCLUDING payer-owned jobs, which only the aggregator's
+    validated scope may claim. An explicitly empty payer scope
+    with no rule claims nothing.
     """
     init_mercury_db()
     conn = db.get_conn()
@@ -1524,20 +1609,42 @@ def claim_next_queued(rule_id: str | None = None) -> dict | None:
         db._begin(conn)
         if db.database_url():
             cur.execute("SELECT pg_advisory_xact_lock(727271)")
-        cur.execute(db.q("SELECT 1 FROM mercury_transfer_jobs "
-                         "WHERE status IN (?, ?) LIMIT 1"),
-                    (SUBMITTING, UNKNOWN))
+        cur.execute(db.q(
+            "SELECT 1 FROM mercury_transfer_jobs WHERE status IN (?, ?) "
+            "UNION SELECT 1 FROM payer_payouts WHERE status IN (?, ?) "
+            "LIMIT 1"), (SUBMITTING, UNKNOWN, SUBMITTING, UNKNOWN))
         if cur.fetchone() is not None:
             conn.commit()
             return None
         lock = " FOR UPDATE SKIP LOCKED" if db.database_url() else ""
-        scope = (" AND idempotency_key IN (SELECT action_key FROM "
-                 "injector_automation_events WHERE rule_id = ?)"
-                 if rule_id is not None else "")
+        keys = tuple(dict.fromkeys(
+            k for k in (payer_action_keys or ())
+            if isinstance(k, str) and k))
+        conditions, args = [], []
+        if rule_id is not None:
+            conditions.append(
+                "idempotency_key IN (SELECT action_key FROM "
+                "injector_automation_events WHERE rule_id = ?)")
+            args.append(rule_id)
+        if keys:
+            marks = ",".join("?" for _ in keys)
+            conditions.append(
+                "idempotency_key IN (SELECT action_key FROM "
+                f"payer_payouts WHERE action_key IN ({marks}) "
+                "AND rail = 'mercury_internal' AND status = 'QUEUED')")
+            args += keys
+        if conditions:
+            scope = " AND (" + " OR ".join(conditions) + ")"
+        elif payer_action_keys is not None:
+            scope = " AND 1 = 0"  # explicit empty payer scope
+        else:
+            scope = (" AND idempotency_key NOT IN "
+                     "(SELECT action_key FROM payer_payouts)")
         cur.execute(db.q(f"SELECT {_COLS} FROM mercury_transfer_jobs "
                          f"WHERE status = ?{scope} "
-                         f"ORDER BY created_at LIMIT 1{lock}"),
-                    (QUEUED,) + ((rule_id,) if rule_id is not None else ()))
+                         f"ORDER BY created_at, idempotency_key "
+                         f"LIMIT 1{lock}"),
+                    (QUEUED, *args))
         row = cur.fetchone()
         if row is None:
             conn.commit()
@@ -1550,6 +1657,13 @@ def claim_next_queued(rule_id: str | None = None) -> dict | None:
             cur.execute(db.q("UPDATE mercury_holds SET job_status = ?, "
                              "updated_at = ? WHERE idempotency_key = ?"),
                         (SUBMITTING, db._now(), row[0]))
+            # A payer-owned job's payout is SUBMITTING in the same
+            # transaction, so no reader sees a queued payout beside
+            # an in-flight write.
+            cur.execute(db.q("UPDATE payer_payouts SET status = ?, "
+                             "updated_at = ? WHERE action_key = ? "
+                             "AND status = ?"),
+                        (SUBMITTING, db._now(), row[0], QUEUED))
         row = _fetch(cur, row[0])
         conn.commit()
         return _job(row) if won else None
