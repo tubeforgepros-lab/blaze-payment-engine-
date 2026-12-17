@@ -68,6 +68,35 @@ services:
       - {key: PAYER_RTP_ENABLED, value: "false"}
       - {key: PAYER_RTP_APPROVED, value: "false"}
       - {key: MERCURY_RTP_RECIPIENT_ID, sync: false}
+      # Plaid ACH debit pull + No Funding Rule: gates false, $1 caps,
+      # no HTTP endpoint (aggregator CLI stage; rate limiter above is
+      # the existing server one). Settled debit = Plaid Ledger only,
+      # operator sweep + Injector credit fund Mercury (ACH_PULL.md).
+      - {key: PLAID_ENV, value: production}
+      - {key: PLAID_AUTH_FUNDING_ENABLED, value: "false"}
+      - {key: PLAID_TRANSFER_ENABLED, value: "false"}
+      - {key: ACH_ORIGINATOR_APPROVED, value: "false"}
+      - {key: PLAID_TRANSFER_LIVE_ENABLED, value: "false"}
+      - {key: NO_FUNDING_RULE_ENABLED, value: "false"}
+      - {key: PLAID_AUTH_FUNDING_MAX_CENTS, value: "100"}
+      - {key: PLAID_AUTH_FUNDING_DAILY_MAX_CENTS, value: "100"}
+      - {key: ACH_ORIGINATOR_KIND, sync: false}
+      - {key: ACH_ORIGINATOR_REF, sync: false}
+      - {key: PLAID_AUTH_FUNDING_ENROLLMENT_REF, sync: false}
+      - {key: PLAID_AUTH_FUNDING_ITEM_REF, sync: false}
+      - {key: PLAID_AUTH_FUNDING_ACCOUNT_REF, sync: false}
+      - {key: PLAID_AUTH_FUNDING_TOKEN_SECRET_REF, sync: false}
+      - {key: PLAID_TRANSFER_LIVE_CLIENT_ID, sync: false}
+      - {key: PLAID_TRANSFER_LIVE_SECRET, sync: false}
+      - {key: PLAID_TRANSFER_LIVE_ACCOUNT_ID, sync: false}
+      - {key: PLAID_TRANSFER_LIVE_LEGAL_NAME, sync: false}
+      - {key: PLAID_TRANSFER_LIVE_DEBIT_ACH_CLASS, sync: false}
+      - {key: PLAID_ACH_PULL_EVENT_ID, sync: false}
+      - {key: PLAID_ACH_PULL_AMOUNT_CENTS, sync: false}
+      - {key: PLAID_ACH_PULL_ACH_AUTHORIZATION_ID, sync: false}
+      - {key: NO_FUNDING_RULE_TARGET_CENTS, sync: false}
+      - {key: NO_FUNDING_RULE_ACH_AUTHORIZATION_ID, sync: false}
+      - {key: NO_FUNDING_RULE_COOLDOWN_SECONDS, value: "86400"}
       - {key: DATABASE_URL, sync: false}
       - {key: BLAZE_API_KEY, sync: false}
       - {key: MERCURY_PRODUCTION_TOKEN, sync: false}

@@ -35,6 +35,9 @@ MONEY_GATES = (
     "WORKER_AGGREGATOR_ENABLED", "PAYER_INJECTOR_ENABLED",
     "PAYER_WISE_ENABLED", "PAYER_WISE_APPROVED", "PAYER_WISE_LIVE_ENABLED",
     "PAYER_RTP_ENABLED", "PAYER_RTP_APPROVED",
+    "PLAID_AUTH_FUNDING_ENABLED", "PLAID_TRANSFER_ENABLED",
+    "ACH_ORIGINATOR_APPROVED", "PLAID_TRANSFER_LIVE_ENABLED",
+    "NO_FUNDING_RULE_ENABLED",
 )
 
 
@@ -115,7 +118,11 @@ def test_render_templates_never_enable_a_money_gate():
             assert "env: docker" in text and "dockerfilePath: ./Dockerfile" in text
             for gate in ("PAYER_WISE_LIVE_ENABLED", "PAYER_WISE_ENABLED",
                          "PAYER_WISE_APPROVED", "WORKER_AGGREGATOR_ENABLED",
-                         "PAYER_RTP_ENABLED", "PAYER_RTP_APPROVED"):
+                         "PAYER_RTP_ENABLED", "PAYER_RTP_APPROVED",
+                         "PLAID_AUTH_FUNDING_ENABLED",
+                         "PLAID_TRANSFER_ENABLED", "ACH_ORIGINATOR_APPROVED",
+                         "PLAID_TRANSFER_LIVE_ENABLED",
+                         "NO_FUNDING_RULE_ENABLED"):
                 assert pairs.get(gate) == "false", gate
             assert 'PAYER_INJECTOR_MAX_CENTS, value: "100"' in text
     # Existing middleware limits every path except /health (operator

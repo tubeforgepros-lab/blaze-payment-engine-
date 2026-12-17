@@ -1,6 +1,9 @@
 # ACH aggregator: Plaid Auth/Balance + approved ACH originator (disabled)
 
-Meg's hierarchy, implemented as orchestration only:
+Meg's hierarchy, implemented as orchestration only. Update: the
+production-capable default-off Plaid debit client and the No Funding
+Rule now exist as a reviewed slice -- see ACH_PULL.md. Every gate
+below stays false, caps stay $1, and approval/config still gate go-live.
 
 ```
 cron / systemd timer (one scheduler, disabled templates)

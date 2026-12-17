@@ -73,7 +73,9 @@ _GATES = ("WORKER_AGGREGATOR_ENABLED", "INJECTOR_AUTOMATION_ENABLED",
           "PAYER_WISE_ENABLED", "PAYER_WISE_APPROVED",
           "PAYER_WISE_LIVE_ENABLED", "PAYER_RTP_ENABLED",
           "PAYER_RTP_APPROVED", "MOVEMENT_REAL_TIME_PAYMENT_ENABLED",
-          "WISE_PAYOUT_SANDBOX_CLIENT_ENABLED")
+          "WISE_PAYOUT_SANDBOX_CLIENT_ENABLED",
+          "PLAID_AUTH_FUNDING_ENABLED", "ACH_ORIGINATOR_APPROVED",
+          "PLAID_TRANSFER_LIVE_ENABLED", "NO_FUNDING_RULE_ENABLED")
 
 
 class LivelinessError(RuntimeError):
@@ -146,6 +148,10 @@ def gates_and_caps() -> dict:
                 "PAYER_INJECTOR_MAX_CENTS", 100),
             "PAYER_INJECTOR_DAILY_MAX_CENTS": _positive_env(
                 "PAYER_INJECTOR_DAILY_MAX_CENTS", 100),
+            "PLAID_AUTH_FUNDING_MAX_CENTS": _positive_env(
+                "PLAID_AUTH_FUNDING_MAX_CENTS", 100),
+            "PLAID_AUTH_FUNDING_DAILY_MAX_CENTS": _positive_env(
+                "PLAID_AUTH_FUNDING_DAILY_MAX_CENTS", 100),
         },
         "worker_aggregator_interval_seconds": max(30, _positive_env(
             "WORKER_AGGREGATOR_INTERVAL_SECONDS", 300)),

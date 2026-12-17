@@ -175,7 +175,9 @@ def status() -> dict:
         "enrollment_configured": bool(cfg["enrollment_ref"]
                                       and cfg["account_ref"]),
         "token_secret_ref_configured": bool(cfg["token_secret_ref"]),
-        "live_client_wired": False, "nacha_files": False,
+        "live_client_wired": all(_gate(n) for n in (
+                "PLAID_TRANSFER_LIVE_ENABLED", "PLAID_AUTH_FUNDING_ENABLED",
+                "PLAID_TRANSFER_ENABLED", "ACH_ORIGINATOR_APPROVED")), "nacha_files": False,
         "auth_numbers_stored": False, "credits_ledger": False,
         "seeds_pool": False, "max_cents": max_cents(),
         "daily_max_cents": daily_max_cents(), "provider_calls": 0,
@@ -693,6 +695,52 @@ def link_settled() -> dict:
     finally:
         conn.close()
     return {"linked": linked, "mismatches": mismatches}
+
+
+def reconcile_sweep_evidence(event_id, mercury_transaction_id, *,
+                             amount_cents) -> dict:
+    """The Plaid Ledger -> Mercury sweep evidence gate.
+
+    A settled debit is Plaid Ledger evidence only: it seeds nothing,
+    funds no payer, and no code here initiates a Ledger withdrawal
+    (no such API is verified in the approval packet; the operator
+    sweeps outside this code). Mercury funding exists only when the
+    existing Injector has CREDITED a real settled Mercury deposit.
+    This records the operator's Mercury transaction ID (hashed)
+    against an already-SETTLED event of the exact amount, then lets
+    ``link_settled`` link it -- hashed reference and exact amount
+    only. Deposit not credited yet: blocked, unlinked, and the
+    ordinary cycle links it later if and when the Injector credits
+    that exact transaction. Writes no ledger or Injector row.
+    """
+    event = get_event(event_id)
+    if event is None or event["status"] not in (SETTLED, LINKED):
+        return _blocked("sweep_event_not_settled",
+                        "Only a settled ACH event can carry sweep "
+                        "evidence; nothing changed.", event=event)
+    if not mercury_transaction_id or isinstance(amount_cents, bool) \
+            or amount_cents != event["amount_cents"]:
+        return _blocked("sweep_amount_mismatch",
+                        "Sweep evidence must name the Mercury "
+                        "transaction and the exact event amount; "
+                        "nothing changed.", event=event)
+    out = apply_provider_status(
+        event_id, "settled", amount_cents=amount_cents,
+        mercury_transaction_id=mercury_transaction_id)
+    if out["outcome"] == "anomaly":
+        return _blocked("sweep_anomaly",
+                        "Sweep evidence conflicts with the recorded "
+                        "event; nothing was guessed.", event=get_event(event_id))
+    link = link_settled()
+    event = get_event(event_id)
+    if event["status"] != LINKED:
+        return _blocked("mercury_not_credited",
+                        "The Injector has not credited that exact "
+                        "Mercury transaction; settled Ledger money "
+                        "funds nothing here.", event=event, **link)
+    return {"status": "ok", "outcome": "linked_to_injector",
+            "event": event, "pool_seeded_by_adapter": False,
+            "ledger_credit": "none_injector_only", "seeds": 0, **link}
 
 
 def acknowledge_return(event_id, *, confirm=False) -> dict:

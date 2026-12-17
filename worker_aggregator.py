@@ -6,7 +6,8 @@ stack, and the only scheduled entry point):
     cron / systemd timer (one scheduler, disabled templates)
       -> ACH aggregator (this module, one cross-process lock)
         -> Plaid Auth/Balance + approved ACH pull and settlement
-           reconciliation (plaid_auth_funding.py, off, client-less)
+           reconciliation (plaid_auth_funding.py, off; the live
+           Plaid debit client exists only when every gate is true)
         -> pool reconciliation (blocking findings stop money)
         -> Injector pool seeding (the sole credit authority, once
            per settled Mercury transaction)
@@ -27,13 +28,20 @@ enabled cycle is, in this exact order:
 1. ``plaid_auth_funding.run_cycle`` -- the external-bank ACH funding
    adapter, OFF by default (PLAID_AUTH_FUNDING_ENABLED=false: no
    provider call, no database touch). Plaid Auth/Balance verify and
-   read only; the one ACH pull path is an approved ACH originator
-   (Plaid Transfer or a contracted originator), which does not
-   exist in this repo, so enabled-but-unwired is
-   blocked/originator_missing and an unacknowledged returned ACH
-   blocks too. It records settled evidence and links refs only;
-   it never seeds or credits -- step 3's Injector does that, once,
-   from the real settled Mercury deposit.
+   read only; the one ACH pull path is an approved ACH originator.
+   plaid_transfer_live.py is production-capable but constructed
+   only when PLAID_TRANSFER_LIVE_ENABLED and every adapter gate
+   are true, so enabled-but-unwired is blocked/originator_missing
+   and an unacknowledged returned ACH blocks too. A new debit
+   needs an explicit source: the operator one-shot env request,
+   or the default-off No Funding Rule (no_funding_rule.py) when
+   settled Injector funding is short of its authorized target --
+   never both, never an invented amount, never a second debit
+   while one is in flight, UNKNOWN or returned. A settled debit
+   is Plaid Ledger evidence only; this stage records and links
+   refs, never seeds or credits -- step 3's Injector does that,
+   once, from the real settled Mercury deposit after the
+   operator's sweep.
 2. ``pool_reconciliation.reconcile_pool`` -- Mercury evidence vs the
    pool; a missing settled seed is backfilled only through the
    Injector's existing once-only credit authority, everything else
@@ -127,8 +135,10 @@ import mercury
 import mercury_rtp
 import mercury_worker
 import money_safety
+import no_funding_rule
 import payer_injector
 import plaid_auth_funding
+import plaid_transfer_live
 import pool_reconciliation
 import wise_payout_live
 
@@ -224,7 +234,8 @@ def _plaid_auth_summary(report: dict) -> dict:
         "enabled", "reason", "originator_kind", "originator_configured",
         "ach_initiated", "polled", "settled", "returned", "linked",
         "anomalies", "blocking_returns", "seeds",
-        "pool_seeded_by_adapter")}
+        "pool_seeded_by_adapter", "request_source",
+        "no_funding_status", "no_funding_reason")}
 
 
 def _injector_summary(report: dict) -> dict:
@@ -294,6 +305,57 @@ def _worker_summary(report: dict) -> dict:
     }
 
 
+_UNSET = object()
+
+
+def _plaid_ach_stage(client=_UNSET) -> dict:
+    """First stage: live Plaid debit only when every gate is true.
+
+    No client (the default) is the adapter exactly as before:
+    skipped while disabled, blocked/originator_missing while
+    enabled-but-unwired. A client is wired only for a configured
+    ``plaid_transfer`` originator, with at most one explicit request
+    source -- the No Funding Rule or the operator one-shot env,
+    never both. Existing events poll either way; a rule/request
+    block then stops the money stages if the adapter itself was ok.
+    An AUTHORIZATION_REQUIRED (UNKNOWN) event is never resent by
+    this cycle: it is a human drill with the same keys.
+    """
+    if client is _UNSET:
+        client = plaid_transfer_live.client_if_enabled()
+    if client is None or not plaid_auth_funding.originator_configured() \
+            or plaid_auth_funding.status()["originator_kind"] \
+            != "plaid_transfer":
+        return plaid_auth_funding.run_cycle()
+    rule = no_funding_rule.evaluate()
+    one_shot = plaid_transfer_live.one_shot_request()
+    request = block = source = None
+    if rule["status"] != "disabled":
+        source = "no_funding_rule"
+        if one_shot["request"] or one_shot["reason"]:
+            block = "ach_request_source_conflict"
+        elif rule["status"] == "request":
+            request = rule["request"]
+        elif rule["status"] == "blocked":
+            block = rule["reason"]
+    elif one_shot["reason"]:
+        block = one_shot["reason"]
+    elif one_shot["request"]:
+        source, request = "operator_one_shot", one_shot["request"]
+        existing = plaid_auth_funding.get_event(request["event_id"])
+        if existing and existing["status"] == \
+                plaid_auth_funding.AUTHORIZATION_REQUIRED:
+            request, block = None, "ach_unknown_manual"
+    report = plaid_auth_funding.run_cycle(
+        client=client, originator=client, request=request)
+    report = {**report, "request_source": source,
+              "no_funding_status": rule["status"],
+              "no_funding_reason": rule["reason"]}
+    if block and report.get("status") == "ok":
+        report = {**report, "status": "blocked", "reason": block}
+    return report
+
+
 def run_once() -> dict:
     """One aggregator cycle. Disabled, sandbox and lock-losing calls
     run zero stages; see the module docstring for the blocking rules."""
@@ -361,8 +423,7 @@ def run_once() -> dict:
         # approved originator, or with a returned ACH or anomaly,
         # blocks the money stages below while the read/credit sync
         # still runs. This stage never seeds: the Injector does.
-        plaid_ach = run("plaid_auth_funding",
-                        plaid_auth_funding.run_cycle,
+        plaid_ach = run("plaid_auth_funding", _plaid_ach_stage,
                         _plaid_auth_summary)
         if plaid_ach is not None:
             if plaid_ach.get("status") == "skipped":
