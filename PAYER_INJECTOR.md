@@ -52,6 +52,15 @@ value is stored, logged or returned; public output is hashed refs only
   proves settled). Reservation is atomic: `QUEUED` + ACTIVE
   `mercury_holds` hold + negative `MERCURY_PAYER_ACH_QUEUED` ledger
   entry, rechecking held funds under the lock.
+- **Wise payout** (`wise_payout`): injectable Wise client only, USD to
+  USD, hashed business-profile/recipient refs, operator/signed record
+  only, and no client wired here or in the aggregator, so it blocks as
+  `wise_client_missing`. `amount_cents` is the total source debit
+  including the fee and the quote must match it exactly before any
+  reserve; create-plus-fund never settles immediately, and
+  SCA/approval-required is blocking `UNKNOWN`. The Mercury hold is an
+  accounting constraint, not Wise-balance funding — that live funding
+  model is undesigned. See `WISE_PAYOUT.md`.
 
 Historical TubeForge banker Plaid code was deliberately not
 transplanted (env-selectable direction, immediate settlement, no
@@ -90,7 +99,8 @@ SUBMITTING/UNKNOWN counts with no identifiers.
 ## Gates and caps (all off / $1 by default)
 
 `PAYER_INJECTOR_ENABLED`, `PAYER_ACH_CREDIT_ENABLED`,
-`PAYER_ACH_ORIGINATOR_APPROVED`, plus `MERCURY_TRANSFERS_ENABLED` and,
+`PAYER_ACH_ORIGINATOR_APPROVED`, `PAYER_WISE_ENABLED`,
+`PAYER_WISE_APPROVED`, plus `MERCURY_TRANSFERS_ENABLED` and,
 for `ACH_ORIGINATOR_KIND=plaid_transfer`, `PLAID_TRANSFER_ENABLED`
 (`ACH_ORIGINATOR_KIND`/`ACH_ORIGINATOR_REF` name the originator).
 `PAYER_INJECTOR_MAX_CENTS=100`, `PAYER_INJECTOR_DAILY_MAX_CENTS=100`, on
@@ -109,5 +119,9 @@ top of the Mercury caps.
    direction, idempotency replay, return/webhook evidence and Mercury
    leg IDs in that provider's own sandbox first — mocks here prove the
    state machine, not a provider.
-5. Explicit owner approval naming the exact enable step, account refs,
+5. For Wise additionally: a business account eligible for API balance
+   funding, a designed Wise-balance top-up/reconciliation and Mercury
+   accounting model, SCA operations, beneficiary settlement proof, and
+   a real sandbox proof (`WISE_PAYOUT.md`).
+6. Explicit owner approval naming the exact enable step, account refs,
    amount and cap change, if any.

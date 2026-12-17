@@ -9,7 +9,7 @@ scheduler, HTTP endpoint or live client of its own:
 It can push only money the Injector already credited as settled and
 held in one named enrolled Mercury account -- never pending, manual,
 simulated or another account's money, and never a dollar it creates.
-Two rails, both behind an immutable, consent-confirmed, expiring
+Three rails, all behind an immutable, consent-confirmed, expiring
 authorization and a confirm=true local payout record:
 
 - ``mercury_internal``: queues exactly one existing Mercury job via
@@ -26,6 +26,23 @@ authorization and a confirm=true local payout record:
   must say approved before create, stage idempotency keys are
   deterministic, and a create response is never immediate settlement:
   pending/submitted stays SUBMITTED until a later poll proves settled.
+
+- ``wise_payout``: an injectable Wise client only (USD to USD, one
+  hashed business profile and recipient, operator/signed record
+  only). ``amount_cents`` is the TOTAL source debit including Wise's
+  fee, so the quote must match it exactly (fee + target = total)
+  before anything is reserved; same-currency fees may exceed the $1
+  caps, which simply refuses. Create-plus-fund is one collapsed
+  client write, never immediate settlement, and SCA/approval-required
+  is blocking UNKNOWN, never success or a blind retry. No live or
+  sandbox client is wired here or in the aggregator
+  (``wise_payout_sandbox.py`` is a separate proof client).
+  Funding-model honesty: the Mercury hold is an accounting constraint
+  against settled Injector-held money, NOT Wise funding -- Wise funds
+  from a Wise balance. Live Wise-balance funding/reconciliation and
+  Mercury top-up accounting must be designed and approved before any
+  live wiring; the client-less default enforces that. See
+  WISE_PAYOUT.md.
 
 Historical TubeForge banker Plaid code was deliberately NOT
 transplanted: it had env-selectable direction, immediate settlement
@@ -45,7 +62,8 @@ UNKNOWN with the hold spent and are never blindly resent or requeued
 -- a human resolves them with gates off.
 
 Gates, all false by default: PAYER_INJECTOR_ENABLED,
-PAYER_ACH_CREDIT_ENABLED, PAYER_ACH_ORIGINATOR_APPROVED (plus
+PAYER_ACH_CREDIT_ENABLED, PAYER_ACH_ORIGINATOR_APPROVED,
+PAYER_WISE_ENABLED, PAYER_WISE_APPROVED (plus
 MERCURY_TRANSFERS_ENABLED, and PLAID_TRANSFER_ENABLED when
 ACH_ORIGINATOR_KIND=plaid_transfer). Caps PAYER_INJECTOR_MAX_CENTS
 and PAYER_INJECTOR_DAILY_MAX_CENTS default to 100 ($1), on top of the
@@ -69,6 +87,7 @@ import plaid_auth_funding
 
 INTERNAL = "mercury_internal"
 ACH_CREDIT = "ach_credit"
+WISE = "wise_payout"
 CREATED = "CREATED"
 QUEUED = mercury.QUEUED
 SUBMITTING = mercury.SUBMITTING
@@ -79,8 +98,10 @@ REVERSED = mercury.REVERSED
 RETURNED = "RETURNED"
 UNKNOWN = mercury.UNKNOWN
 
-_RAILS = (INTERNAL, ACH_CREDIT)
-_DIRECTION = {INTERNAL: "internal_transfer", ACH_CREDIT: "ach_credit"}
+_RAILS = (INTERNAL, ACH_CREDIT, WISE)
+_EXTERNAL = (ACH_CREDIT, WISE)
+_DIRECTION = {INTERNAL: "internal_transfer", ACH_CREDIT: "ach_credit",
+              WISE: "wise_payout"}
 _BLOCKING_INJECTOR_OUTCOMES = frozenset({
     "amount_mismatch", "account_mismatch", "direction_mismatch",
     "status_mismatch", "malformed_transaction", "unknown_status"})
@@ -104,6 +125,18 @@ class PayerProviderRejected(Exception):
     other provider exception is ambiguous and becomes UNKNOWN."""
 
 
+class PayerApprovalRequired(Exception):
+    """Provider SCA / approval challenge (e.g. Wise 403
+    x-2fa-approval). Before a write it blocks untouched; during a
+    write it is UNKNOWN with the hold spent -- never success, never
+    a blind retry. ``transfer_id``, if the client knows one, is
+    hashed into the payout as evidence for the human drill."""
+
+    def __init__(self, message="", *, transfer_id=None):
+        super().__init__(message)
+        self.transfer_id = transfer_id
+
+
 def _gate(name: str) -> bool:
     return (os.getenv(name) or "").strip().lower() == "true"
 
@@ -118,6 +151,14 @@ def ach_credit_enabled() -> bool:
 
 def originator_approved() -> bool:
     return _gate("PAYER_ACH_ORIGINATOR_APPROVED")
+
+
+def wise_enabled() -> bool:
+    return _gate("PAYER_WISE_ENABLED")
+
+
+def wise_approved() -> bool:
+    return _gate("PAYER_WISE_APPROVED")
 
 
 def max_cents() -> int:
@@ -182,6 +223,22 @@ def status() -> dict:
             "originator_kind": cfg["kind"],
             "originator_configured": originator_configured(cfg),
             "plaid_transfer_enabled": _gate("PLAID_TRANSFER_ENABLED"),
+            "wise_enabled": wise_enabled(),
+            "wise_approved": wise_approved(),
+            "rails": {
+                INTERNAL: {"client": "mercury_job_queue",
+                           "live_client_wired": False},
+                ACH_CREDIT: {"enabled": ach_credit_enabled(),
+                             "approved": cfg["approved"],
+                             "configured": originator_configured(cfg),
+                             "live_client_wired": False},
+                WISE: {"enabled": wise_enabled(),
+                       "approved": wise_approved(),
+                       "currency": "USD",
+                       "amount_is_total_source_debit_incl_fee": True,
+                       "mercury_hold_is_accounting_only": True,
+                       "live_balance_funding_designed": False,
+                       "live_client_wired": False}},
             "mercury_transfers_enabled": mercury.transfers_enabled(),
             "live_client_wired": False, "http_endpoint": False,
             "own_scheduler": False, "nacha_files": False,
@@ -191,8 +248,9 @@ def status() -> dict:
             "provider_calls": 0,
             "detail": "Pushes only settled Injector-held money from one "
                       "enrolled account, under an immutable authorization. "
-                      "No approved ACH credit originator or live client "
-                      "exists here; see PAYER_INJECTOR.md."}
+                      "No approved ACH credit originator, Wise live "
+                      "funding model or live client exists here; see "
+                      "PAYER_INJECTOR.md and WISE_PAYOUT.md."}
 
 
 _AUTH_COLS = ("authorization_ref", "request_hash", "environment", "rail",
@@ -236,6 +294,10 @@ def _public_auth(a: dict) -> dict:
                 if a["destination_account_id"] else None),
             "enrollment_ref": a["enrollment_ref"], "item_ref": a["item_ref"],
             "account_ref": a["account_ref"],
+            "wise_profile_ref": (a["enrollment_ref"]
+                                 if a["rail"] == WISE else None),
+            "wise_recipient_ref": (a["account_ref"]
+                                   if a["rail"] == WISE else None),
             "token_secret_ref_configured": bool(a["token_secret_ref"]),
             "method": a["method"], "max_cents": int(a["max_cents"]),
             "currency": a["currency"],
@@ -285,12 +347,16 @@ def record_authorization(authorization_id, *, rail, source_account_ref,
                          destination_account_ref=None, enrollment_ref=None,
                          item_ref=None, account_ref=None,
                          token_secret_ref=None,
+                         wise_profile_ref=None, wise_recipient_ref=None,
                          method="operator_record") -> dict:
     """One immutable payer authorization (revocation is the only change).
 
     Internal binds two enrolled Mercury accounts; ACH credit binds an
     enrolled source to hashed enrollment/item/account refs and a token
-    secret-store NAME. Same ID + same request is a no-op (a revoked
+    secret-store NAME; Wise binds an enrolled source to hashed
+    wise-profile/recipient refs (migration 17 enrollment/account
+    columns, USD only, operator/signed record only -- never a Plaid
+    Link) and a token NAME. Same ID + same request is a no-op (a revoked
     record stays revoked); same ID + different request conflicts.
     Records consent evidence only -- it queues and moves nothing.
     """
@@ -311,7 +377,8 @@ def record_authorization(authorization_id, *, rail, source_account_ref,
     destination_id = None
     if rail == INTERNAL:
         if not destination_account_ref or enrollment_ref or account_ref \
-                or token_secret_ref:
+                or token_secret_ref or wise_profile_ref \
+                or wise_recipient_ref:
             raise PayerInjectorError(
                 "Internal needs a destination enrolled account and no ACH "
                 "enrollment fields.")
@@ -320,19 +387,36 @@ def record_authorization(authorization_id, *, rail, source_account_ref,
         if destination_id == source_id:
             raise PayerInjectorError("Source and destination must differ.")
         enrollment = item = account = secret = None
-    else:
-        if destination_account_ref or not (enrollment_ref and account_ref):
-            raise PayerInjectorError(
-                "ACH credit needs enrollment/account refs and no Mercury "
-                "destination account.")
+    elif rail in _EXTERNAL:
         secret = (token_secret_ref or "").strip()
         if not _SECRET_REF.fullmatch(secret):
             raise PayerInjectorError(
                 "token_secret_ref must be a secret-store/environment NAME, "
                 "never a value.")
-        enrollment, item, account = (_ref("enrollment", enrollment_ref),
-                                     _ref("item", item_ref),
-                                     _ref("account", account_ref))
+        if rail == ACH_CREDIT:
+            if destination_account_ref or wise_profile_ref \
+                    or wise_recipient_ref \
+                    or not (enrollment_ref and account_ref):
+                raise PayerInjectorError(
+                    "ACH credit needs enrollment/account refs and no "
+                    "Mercury destination or Wise fields.")
+            enrollment, item, account = (
+                _ref("enrollment", enrollment_ref), _ref("item", item_ref),
+                _ref("account", account_ref))
+        else:  # WISE, explicitly -- never an ACH else-branch
+            if method not in ("operator_record", "signed_record"):
+                raise PayerInjectorError(
+                    "Wise authorization is operator_record or "
+                    "signed_record only.")
+            if destination_account_ref or enrollment_ref or item_ref \
+                    or account_ref or not (wise_profile_ref
+                                           and wise_recipient_ref):
+                raise PayerInjectorError(
+                    "Wise needs wise profile/recipient refs and no "
+                    "Mercury destination or ACH enrollment fields.")
+            enrollment, item, account = (
+                _ref("wise-profile", wise_profile_ref), None,
+                _ref("wise-recipient", wise_recipient_ref))
     request = {"rail": rail, "source": source_id,
                "destination": destination_id, "enrollment": enrollment,
                "item": item, "account": account, "secret_name": secret,
@@ -559,6 +643,8 @@ def _auth_of(payout):
 
 
 def _auth_usable(auth, payout) -> str | None:
+    if payout["rail"] not in _RAILS:
+        return "unknown_rail"  # a foreign row is never treated as ACH
     if auth is None or auth["rail"] != payout["rail"] \
             or auth["source_account_id"] != payout["source_account_id"] \
             or auth["destination_account_id"] != payout["destination_account_id"]:
@@ -596,18 +682,30 @@ def _sync_internal(counts) -> None:
             counts["mirrored"] += 1
 
 
-def _poll_ach(originator, counts) -> None:
-    """Bounded reads of existing ACH payouts. Never backwards, exact
-    amount and transfer identity required, UNKNOWN/SUBMITTING are
-    manual-only and are not even polled."""
-    if originator is None:
+def _poll_external(rail, client, counts) -> None:
+    """Bounded reads of existing ACH/Wise payouts. Never backwards,
+    exact amount and transfer identity required, UNKNOWN/SUBMITTING
+    are manual-only and are not even polled. Wise evidence of
+    "pending" (including outgoing_payment_sent) is not settlement;
+    only an injectable client saying settled -- beneficiary-side
+    proof the Wise API alone does not give -- settles here."""
+    if client is None:
         return
     for p in _rows("WHERE rail = ? AND status IN (?, ?)",
-                   (ACH_CREDIT, SUBMITTED, SETTLED), limit=_POLL_LIMIT):
+                   (rail, SUBMITTED, SETTLED), limit=_POLL_LIMIT):
+        extra = {}
+        if rail == WISE:
+            auth = _auth_of(p)
+            if auth is None:
+                counts["anomalies"] += 1
+                continue
+            extra = {"wise_profile_ref": auth["enrollment_ref"],
+                     "wise_recipient_ref": auth["account_ref"],
+                     "token_secret_ref": auth["token_secret_ref"]}
         try:
-            evidence = originator.get_transfer(
+            evidence = client.get_transfer(
                 idempotency_key=f"{p['action_key']}:create",
-                transfer_ref=p["transfer_ref"])
+                transfer_ref=p["transfer_ref"], **extra)
         except Exception:
             counts["anomalies"] += 1
             continue
@@ -646,7 +744,7 @@ def _poll_ach(originator, counts) -> None:
 
 def _cleanup_dead(counts) -> None:
     """Execution-allowed cycles only: revoked/expired work that was
-    never submitted fails terminally (an ACH hold releases; an
+    never submitted fails terminally (an external hold releases; an
     internal QUEUED job fails through mercury.transition, which
     releases its hold and mirrors the payout)."""
     for p in _rows("WHERE status IN (?, ?)", (CREATED, QUEUED)):
@@ -666,7 +764,8 @@ def _cleanup_dead(counts) -> None:
 def _daily_used(payout) -> tuple[int, int]:
     """(payer cents reserved today, Mercury-cap cents today), self
     excluded. Internal payer jobs sit in mercury_transfer_jobs, so
-    the Mercury total adds only ACH payer reservations to jobs."""
+    the Mercury total adds only external (ACH + Wise) payer
+    reservations to jobs -- the $1 aggregate caps are shared."""
     today = _now_dt().date().isoformat()
     conn = db.get_conn()
     try:
@@ -683,9 +782,9 @@ def _daily_used(payout) -> tuple[int, int]:
         jobs = int(cur.fetchone()[0])
         cur.execute(db.q(
             "SELECT COALESCE(SUM(amount_cents), 0) FROM payer_payouts "
-            "WHERE rail = ? AND substr(reserved_at, 1, 10) = ? "
+            "WHERE rail IN (?, ?) AND substr(reserved_at, 1, 10) = ? "
             "AND status <> 'FAILED' AND payout_ref <> ?"),
-            (ACH_CREDIT, today, payout["payout_ref"]))
+            (*_EXTERNAL, today, payout["payout_ref"]))
         return payer, jobs + int(cur.fetchone()[0])
     finally:
         conn.close()
@@ -737,7 +836,7 @@ def _execute_internal(p, counts):
 
 def _available_sql(cur, account_id) -> int:
     """injector.available_cents arithmetic inside the caller's
-    transaction, so the ACH reserve rechecks under its lock. The
+    transaction, so the external reserve rechecks under its lock. The
     confirmed primary (owner of NULL-source pre-registry holds) is
     read on this same cursor -- never a second connection under lock."""
     cur.execute("SELECT source_account_id FROM mercury_account_config "
@@ -759,7 +858,7 @@ def _available_sql(cur, account_id) -> int:
     return int(cur.fetchone()[0])
 
 
-def _reserve_ach(p) -> bool:
+def _reserve_external(p, ledger_kind) -> bool:
     """QUEUED + ACTIVE hold + negative ledger entry, atomically."""
     conn = db.get_conn()
     try:
@@ -791,7 +890,7 @@ def _reserve_ach(p) -> bool:
             return False
         db.insert_ledger_entry(
             cur, "mercury_production", -int(p["amount_cents"]),
-            "MERCURY_PAYER_ACH_QUEUED", f"payer:{p['action_key']}", now,
+            ledger_kind, f"payer:{p['action_key']}", now,
             mercury_account_id=p["source_account_id"])
         cur.execute(db.q(
             "INSERT INTO mercury_holds (idempotency_key, environment, "
@@ -811,11 +910,12 @@ def _reserve_ach(p) -> bool:
         conn.close()
 
 
-def _execute_ach(p, auth, client, originator, counts):
-    if not ach_credit_enabled() or not mercury.transfers_enabled():
-        return "ach_credit_disabled", False, False
-    if not originator_configured() or client is None or originator is None:
-        return "originator_missing", True, False
+def _external_funding_reason(p):
+    """Shared ACH/Wise pre-write checks, or None: enrolled source,
+    shared caps, settled Injector-held funds (or an intact ACTIVE
+    hold on QUEUED resume) and the real Mercury balance. For Wise
+    the Mercury checks are an accounting constraint only -- Wise
+    funds from a Wise balance (see WISE_PAYOUT.md)."""
     if p["source_account_id"] not in _enrolled_ids():
         return "account_unenrolled", True, False
     if reason := _caps_reason(p, daily=p["status"] == CREATED):
@@ -854,6 +954,48 @@ def _execute_ach(p, auth, client, originator, counts):
         return "unknown_mercury_balance", True, False
     if balance < amount:
         return "insufficient_mercury_balance", False, False
+    return None
+
+
+def _record_create_result(p, transfer, amount, provider_auth, counts):
+    """One collapsed provider write, recorded: malformed is UNKNOWN
+    spent, a create response never settles, definite failure
+    releases, returns block."""
+    target = _PROVIDER_STATUS.get(
+        str((transfer or {}).get("status") or "").strip().lower()) \
+        if isinstance(transfer, dict) else None
+    if target is None or transfer.get("amount_cents") != amount \
+            or not isinstance(transfer.get("transfer_id"), str) \
+            or not transfer["transfer_id"]:
+        _transition(p, (SUBMITTING,), UNKNOWN, hold=mercury.HOLD_SPENT,
+                    failure="provider_response_malformed",
+                    provider_authorization_ref=provider_auth)
+        return "provider_unknown", True, True
+    if target == SETTLED:
+        target = SUBMITTED  # never immediate settlement; a poll proves it
+    txn = transfer.get("mercury_transaction_id")
+    _transition(p, (SUBMITTING,), target,
+                hold=(mercury.HOLD_RELEASED if target == FAILED
+                      else mercury.HOLD_SPENT),
+                transfer_ref=_ref("transfer", transfer["transfer_id"]),
+                provider_authorization_ref=provider_auth,
+                mercury_txn=txn if isinstance(txn, str) and txn else None,
+                blocking=1 if target in (RETURNED, REVERSED) else None,
+                failure="provider_failed" if target == FAILED else None)
+    counts["submitted" if target == SUBMITTED else
+           "returned" if target in (RETURNED, REVERSED) else "mirrored"] += 1
+    return target.lower(), target in (RETURNED, REVERSED), True
+
+
+
+def _execute_ach(p, auth, client, originator, counts):
+    if not ach_credit_enabled() or not mercury.transfers_enabled():
+        return "ach_credit_disabled", False, False
+    if not originator_configured() or client is None or originator is None:
+        return "originator_missing", True, False
+    if problem := _external_funding_reason(p):
+        return problem
+    amount = int(p["amount_cents"])
     refs = {"enrollment_ref": auth["enrollment_ref"],
             "item_ref": auth["item_ref"], "account_ref": auth["account_ref"],
             "token_secret_ref": auth["token_secret_ref"]}
@@ -863,7 +1005,8 @@ def _execute_ach(p, auth, client, originator, counts):
         return "auth_unknown", True, False
     if verification != plaid_auth_funding.AUTH_VERIFIED:
         return "auth_unverified", True, False
-    if p["status"] == CREATED and not _reserve_ach(p):
+    if p["status"] == CREATED and not _reserve_external(
+            p, "MERCURY_PAYER_ACH_QUEUED"):
         return "insufficient_settled_held", False, False
     p = {**p, "status": QUEUED}
     if not _transition(p, (QUEUED,), SUBMITTING, hold=mercury.HOLD_ACTIVE):
@@ -901,30 +1044,101 @@ def _execute_ach(p, auth, client, originator, counts):
         _transition(p, (SUBMITTING,), UNKNOWN, hold=mercury.HOLD_SPENT,
                     failure="provider_outcome_unknown")
         return "provider_unknown", True, True
-    target = _PROVIDER_STATUS.get(
-        str((transfer or {}).get("status") or "").strip().lower()) \
-        if isinstance(transfer, dict) else None
-    if target is None or transfer.get("amount_cents") != amount \
-            or not isinstance(transfer.get("transfer_id"), str) \
-            or not transfer["transfer_id"]:
+    return _record_create_result(p, transfer, amount, provider_auth,
+                                 counts)
+
+def _execute_wise(p, auth, wise_client, counts):
+    """Quote exactly, then one collapsed create+fund write.
+
+    The quote moves no money, so it comes BEFORE the reserve: a
+    declined, unknown or inexact quote (total != amount_cents, or
+    fee + target != total -- e.g. a same-currency fee that eats the
+    $1 cap) blocks with the payout untouched. After SUBMITTING,
+    definite rejection fails and releases; SCA/approval-required and
+    every ambiguous outcome are UNKNOWN with the hold spent, never
+    success and never a blind retry or fresh-quote resend.
+    """
+    if not wise_enabled() or not mercury.transfers_enabled():
+        return "wise_payout_disabled", False, False
+    if not wise_approved():
+        return "wise_not_approved", True, False
+    if wise_client is None:
+        # The aggregator wires no Wise client, live or sandbox: the
+        # Wise-balance funding model is undesigned (WISE_PAYOUT.md).
+        return "wise_client_missing", True, False
+    if problem := _external_funding_reason(p):
+        return problem
+    amount = int(p["amount_cents"])
+    refs = {"wise_profile_ref": auth["enrollment_ref"],
+            "wise_recipient_ref": auth["account_ref"],
+            "token_secret_ref": auth["token_secret_ref"]}
+    args = {"amount_cents": amount, "currency": "USD",
+            "direction": WISE, **refs,
+            "authorization_ref": auth["authorization_ref"],
+            "payout_ref": p["payout_ref"],
+            "source_account_ref": mercury.account_ref(
+                p["source_account_id"])}
+    try:
+        quote = wise_client.authorize(
+            idempotency_key=f"{p['action_key']}:authorize", **args)
+    except PayerApprovalRequired:
+        return "wise_approval_required", True, False
+    except PayerProviderRejected:
+        return "wise_quote_rejected", True, False
+    except Exception:
+        return "wise_quote_unknown", True, False
+    if isinstance(quote, dict) and quote.get("decision") in (
+            "declined", "denied", "rejected"):
+        return "wise_quote_declined", True, False
+    fee = quote.get("fee_cents") if isinstance(quote, dict) else None
+    target = quote.get("target_cents") if isinstance(quote, dict) else None
+    if not isinstance(quote, dict) \
+            or quote.get("decision") != "approved" \
+            or not isinstance(quote.get("authorization_id"), str) \
+            or not quote["authorization_id"] \
+            or quote.get("currency", "USD") != "USD" \
+            or quote.get("total_cents") != amount \
+            or isinstance(fee, bool) or not isinstance(fee, int) \
+            or isinstance(target, bool) or not isinstance(target, int) \
+            or fee < 0 or target <= 0 or fee + target != amount:
+        return "wise_quote_mismatch", True, False
+    provider_auth = _ref("provider-authorization",
+                         quote["authorization_id"])
+    if p["status"] == CREATED and not _reserve_external(
+            p, "MERCURY_PAYER_WISE_QUEUED"):
+        return "insufficient_settled_held", False, False
+    p = {**p, "status": QUEUED}
+    if not _transition(p, (QUEUED,), SUBMITTING, hold=mercury.HOLD_ACTIVE):
+        return "hold_mismatch", True, False
+    counts["provider_writes"] += 1
+    try:
+        transfer = wise_client.create_transfer(
+            idempotency_key=f"{p['action_key']}:create",
+            provider_authorization_ref=provider_auth,
+            fee_cents=fee, target_cents=target, **args)
+    except PayerApprovalRequired as exc:
         _transition(p, (SUBMITTING,), UNKNOWN, hold=mercury.HOLD_SPENT,
-                    failure="provider_response_malformed",
+                    failure="approval_required",
+                    provider_authorization_ref=provider_auth,
+                    transfer_ref=_ref("transfer", exc.transfer_id)
+                    if isinstance(exc.transfer_id, str)
+                    and exc.transfer_id else None)
+        return "wise_approval_required", True, True
+    except PayerProviderRejected:
+        _transition(p, (SUBMITTING,), FAILED, hold=mercury.HOLD_RELEASED,
+                    failure="provider_rejected",
                     provider_authorization_ref=provider_auth)
+        return "provider_rejected", False, True
+    except Exception as exc:
+        known = getattr(exc, "transfer_id", None)
+        _transition(p, (SUBMITTING,), UNKNOWN, hold=mercury.HOLD_SPENT,
+                    failure="provider_outcome_unknown",
+                    provider_authorization_ref=provider_auth,
+                    transfer_ref=_ref("transfer", known)
+                    if isinstance(known, str) and known else None)
         return "provider_unknown", True, True
-    if target == SETTLED:
-        target = SUBMITTED  # never immediate settlement; a poll proves it
-    txn = transfer.get("mercury_transaction_id")
-    _transition(p, (SUBMITTING,), target,
-                hold=(mercury.HOLD_RELEASED if target == FAILED
-                      else mercury.HOLD_SPENT),
-                transfer_ref=_ref("transfer", transfer["transfer_id"]),
-                provider_authorization_ref=provider_auth,
-                mercury_txn=txn if isinstance(txn, str) and txn else None,
-                blocking=1 if target in (RETURNED, REVERSED) else None,
-                failure="provider_failed" if target == FAILED else None)
-    counts["submitted" if target == SUBMITTED else
-           "returned" if target in (RETURNED, REVERSED) else "mirrored"] += 1
-    return target.lower(), target in (RETURNED, REVERSED), True
+    return _record_create_result(p, transfer, amount, provider_auth,
+                                 counts)
 
 
 def _eligible_keys() -> tuple:
@@ -965,7 +1179,7 @@ def _execution_blockers(reconciliation_report, injector_summary) -> list:
 
 
 def run_cycle(reconciliation_report=None, injector_summary=None, *,
-              client=None, originator=None) -> dict:
+              client=None, originator=None, wise_client=None) -> dict:
     """The aggregator stage. Disabled touches no database or provider.
     Enabled needs same-cycle evidence; blocked execution syncs only."""
     counts = {"queued": 0, "submitted": 0, "polled": 0, "settled": 0,
@@ -997,7 +1211,8 @@ def run_cycle(reconciliation_report=None, injector_summary=None, *,
     mercury.init_mercury_db()
     reasons = _execution_blockers(reconciliation_report, injector_summary)
     _sync_internal(counts)
-    _poll_ach(originator, counts)
+    _poll_external(ACH_CREDIT, originator, counts)
+    _poll_external(WISE, wise_client, counts)
     outcome, action_blocked = None, False
     if not reasons and not counts["anomalies"]:
         _cleanup_dead(counts)
@@ -1005,8 +1220,8 @@ def run_cycle(reconciliation_report=None, injector_summary=None, *,
         if not (state["submitting"] or state["unknown"]
                 or state["blocking_returns"]):
             candidate = next(iter(_rows(
-                "WHERE status = ? OR (rail = ? AND status = ?)",
-                (CREATED, ACH_CREDIT, QUEUED), limit=1)), None)
+                "WHERE status = ? OR (rail IN (?, ?) AND status = ?)",
+                (CREATED, *_EXTERNAL, QUEUED), limit=1)), None)
             if candidate is not None:
                 auth = _auth_of(candidate)
                 problem = _auth_usable(auth, candidate)
@@ -1016,10 +1231,16 @@ def run_cycle(reconciliation_report=None, injector_summary=None, *,
                     outcome, action_blocked, acted = _execute_internal(
                         candidate, counts)
                     counts["new_actions"] += int(acted)
-                else:
+                elif candidate["rail"] == ACH_CREDIT:
                     outcome, action_blocked, acted = _execute_ach(
                         candidate, auth, client, originator, counts)
                     counts["new_actions"] += int(acted)
+                elif candidate["rail"] == WISE:
+                    outcome, action_blocked, acted = _execute_wise(
+                        candidate, auth, wise_client, counts)
+                    counts["new_actions"] += int(acted)
+                else:  # unreachable via _auth_usable; never guess ACH
+                    outcome, action_blocked = "unknown_rail", True
     state = _state()
     if counts["anomalies"]:
         reasons.append("payer_anomaly")
@@ -1065,7 +1286,8 @@ def acknowledge_return(payout_id, *, confirm=False,
                        return_transaction_id=None) -> dict:
     """A human clears a return's block after review.
 
-    The ACH hold releases only when the Mercury return-leg ID is
+    An external (ACH/Wise) hold releases only when the Mercury
+    return-leg ID is
     supplied (recorded internally, so the Injector excludes that leg
     and the release is the one restoration). Without it the hold stays
     SPENT -- any return deposit the Injector credits is then the
@@ -1098,7 +1320,7 @@ def acknowledge_return(payout_id, *, confirm=False,
             "updated_at = ? WHERE payout_ref = ? AND blocking = 1"),
             (now, return_txn, now, p["payout_ref"]))
         won = cur.rowcount == 1
-        released = bool(won and p["rail"] == ACH_CREDIT and return_txn)
+        released = bool(won and p["rail"] in _EXTERNAL and return_txn)
         if released:
             cur.execute(db.q(
                 "UPDATE mercury_holds SET status = ?, updated_at = ?, "
@@ -1116,7 +1338,8 @@ def acknowledge_return(payout_id, *, confirm=False,
 def resolve_ambiguous(payout_id, resolution, *, confirm=False,
                       provider_transfer_id=None,
                       mercury_transaction_id=None) -> dict:
-    """The human drill for ACH SUBMITTING/UNKNOWN, gates off. There is
+    """The human drill for ACH/Wise SUBMITTING/UNKNOWN (including a
+    Wise SCA approval-required UNKNOWN), gates off. There is
     deliberately no requeue/resend resolution: not_executed/failed
     fails and releases, executed needs provider transfer evidence and
     lands in SUBMITTED for polling. Internal jobs use Mercury's own
@@ -1124,10 +1347,11 @@ def resolve_ambiguous(payout_id, resolution, *, confirm=False,
     _production()
     if confirm is not True:
         raise PayerInjectorError("Explicit confirm=true is required.")
-    if enabled() or ach_credit_enabled() or mercury.transfers_enabled():
+    if enabled() or ach_credit_enabled() or wise_enabled() \
+            or mercury.transfers_enabled():
         raise PayerInjectorError(
-            "Disable the payer, ACH credit and Mercury transfer gates "
-            "before resolving an ambiguous payout.")
+            "Disable the payer, ACH credit, Wise and Mercury transfer "
+            "gates before resolving an ambiguous payout.")
     mercury.init_mercury_db()
     conn = db.get_conn()
     try:
@@ -1136,10 +1360,11 @@ def resolve_ambiguous(payout_id, resolution, *, confirm=False,
         conn.close()
     if p is None:
         return {"resolved": False}
-    if p["rail"] != ACH_CREDIT or p["status"] not in (SUBMITTING, UNKNOWN):
+    if p["rail"] not in _EXTERNAL \
+            or p["status"] not in (SUBMITTING, UNKNOWN):
         raise PayerInjectorError(
-            "Only ambiguous ACH payouts resolve here; internal jobs use "
-            "Mercury's manual drill.")
+            "Only ambiguous ACH/Wise payouts resolve here; internal "
+            "jobs use Mercury's manual drill.")
     if resolution in ("not_executed", "failed"):
         won = _transition(p, (p["status"],), FAILED,
                           hold=mercury.HOLD_RELEASED,

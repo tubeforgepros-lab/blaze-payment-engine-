@@ -236,9 +236,12 @@ def reconcile_pool(provider=None, *, stuck_after_seconds=86_400,
             elif status in ("SUBMITTED", "SETTLED") and not (job[3] and job[4]):
                 flag("payer_missing_leg", ref, amount_cents=amount,
                      status=status)
-        if rail == "ach_credit" and status in ("SUBMITTED", "SETTLED") \
-                and not transfer:
+        if rail in ("ach_credit", "wise_payout") and status in (
+                "SUBMITTED", "SETTLED") and not transfer:
             flag("payer_missing_leg", ref, amount_cents=amount, status=status)
+        if rail not in ("mercury_internal", "ach_credit", "wise_payout"):
+            flag("payer_unknown_rail", ref, amount_cents=amount,
+                 status=status)
 
     report = {"backfilled_pool_seeds": backfilled,
               "settled_deposits_seen": len(seen),

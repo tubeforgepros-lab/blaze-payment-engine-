@@ -42,6 +42,9 @@ KIND_ACCOUNTS = {
     "MERCURY_PRODUCTION_QUEUED": ("1010", "1020"),
     "MERCURY_MOVEMENT_APPROVED": ("1010", "1020"),
     "MERCURY_PAYER_ACH_QUEUED": ("1010", "1020"),
+    # Wise hold: an accounting reservation against Mercury cash, not
+    # Wise-balance funding (undesigned live blocker, WISE_PAYOUT.md).
+    "MERCURY_PAYER_WISE_QUEUED": ("1010", "1020"),
     "MERCURY_SANDBOX_QUEUED": ("9010", "9020"),
     "PAYOUT_RESERVATION": ("9010", "9020"),
     "PAYOUT_RELEASE": ("9010", "9020"),

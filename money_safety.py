@@ -44,6 +44,7 @@ BLOCKING_FINDINGS = frozenset({
     "malformed_finding", "malformed_reconciliation",
     "payer_submitting", "payer_unknown", "payer_returned_unacknowledged",
     "payer_hold_mismatch", "payer_missing_leg", "payer_amount_mismatch",
+    "payer_unknown_rail",
 })
 NONBLOCKING_FINDINGS = frozenset({"manual_seed_ignored", "stuck_claim"})
 # Stuck statuses the worker itself is the remedy for.
