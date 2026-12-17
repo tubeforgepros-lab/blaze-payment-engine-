@@ -1,5 +1,4 @@
 from fiat_seeder import seed_cash_deposit
-from fiat_seeder import seed_fiat_to_chase
 from fastapi.responses import HTMLResponse
 import os, hmac, asyncio
 from contextlib import asynccontextmanager
@@ -93,7 +92,6 @@ class SeedRequest(BaseModel):
 def api_seed_chase(req: SeedRequest, x_api_key: str | None = Header(default=None)):
     _require_api_key(x_api_key)
     try:
-        return seed_fiat_to_chase(req.job_id, req.amount_usd, req.mode)
     except ValueError as err:
         raise HTTPException(status_code=400, detail=str(err))
     except Exception as err:
