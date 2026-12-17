@@ -1,0 +1,36 @@
+services:
+  - type: web
+    name: one-push-and-go
+    runtime: docker
+    plan: starter
+    region: oregon
+    autoDeployTrigger: off
+    healthCheckPath: /health
+    envVars:
+      - key: DIRECT_INJECTOR_ENABLED
+        value: "false"
+      - key: PER_TRANSFER_CAP_CENTS
+        value: "100"
+      - key: DAILY_CAP_CENTS
+        value: "100"
+      - key: EXPECTED_DESTINATION_LAST4
+        value: "9804"
+      - key: PRIVATE_PUSH_METHOD
+        sync: false
+      - key: DATABASE_URL
+        fromDatabase: {name: one-push-and-go-db, property: connectionString}
+      - key: MERCURY_API_TOKEN
+        sync: false
+      - key: MERCURY_SOURCE_ACCOUNT_ID
+        sync: false
+      - key: MERCURY_OWN_RECIPIENT_ID
+        sync: false
+      - key: OPERATOR_API_TOKEN
+        sync: false
+databases:
+  - name: one-push-and-go-db
+    plan: basic-256mb
+    region: oregon
+    diskSizeGB: 5
+    databaseName: direct_injector
+    user: direct_injector
