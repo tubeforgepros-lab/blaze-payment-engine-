@@ -1,12 +1,12 @@
-from fiat_seeder import seed_cash_deposit
-from fastapi.responses import HTMLResponse
 import os, hmac, asyncio
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 from db import get_db_connection, is_postgres
 from jpm_injector import execute_native_self_deposit, init_native_db
 from reconciler import run_truth_reconciliation, verify_jpm_webhook
+from fiat_seeder import seed_cash_deposit
 
 ADMIN_API_KEY = os.getenv("INJECTOR_API_KEY", "").strip()
 DEFAULT_JPM_ACCOUNT = os.getenv("JPM_MASTER_ACCOUNT_ID", "VA_POOL_01")
@@ -38,6 +38,17 @@ class InjectRequest(BaseModel):
     source_va: str = Field(..., min_length=4)
     target_chase_dda: str = Field(..., min_length=4)
 
+class CashSeedRequest(BaseModel):
+    job_id: str = Field(..., min_length=4, max_length=128)
+    amount_usd: float = Field(..., gt=0)
+    chase_receipt_ref: str = Field(..., min_length=2, max_length=64)
+    location_note: str = Field(default="CHASE_ATM_BRANCH", max_length=64)
+
+@app.get("/", response_class=HTMLResponse)
+def operator_dashboard():
+    with open("dashboard.html", "r", encoding="utf-8") as f:
+        return f.read()
+
 @app.get("/healthz")
 def healthz():
     return {"status": "ok", "database": "postgres" if is_postgres() else "sqlite"}
@@ -51,6 +62,14 @@ def inject_jpm(req: InjectRequest, x_api_key: str | None = Header(default=None))
         raise HTTPException(status_code=400, detail=str(err))
     except RuntimeError as err:
         raise HTTPException(status_code=409, detail=str(err))
+
+@app.post("/v1/seed/chase")
+def api_seed_chase(req: CashSeedRequest, x_api_key: str | None = Header(default=None)):
+    _require_api_key(x_api_key)
+    try:
+        return seed_cash_deposit(req.job_id, req.amount_usd, req.chase_receipt_ref, req.location_note)
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail=str(err))
 
 @app.get("/v1/ledger/balances")
 def get_balances(x_api_key: str | None = Header(default=None)):
@@ -75,39 +94,3 @@ async def jpm_webhook(request: Request, x_jpm_signature: str | None = Header(def
 def trigger_reconcile(x_api_key: str | None = Header(default=None)):
     _require_api_key(x_api_key)
     return run_truth_reconciliation(DEFAULT_JPM_ACCOUNT)
-
-
-@app.get("/", response_class=HTMLResponse)
-def operator_dashboard():
-    with open("dashboard.html", "r", encoding="utf-8") as f:
-        return f.read()
-
-
-class SeedRequest(BaseModel):
-    job_id: str = Field(..., min_length=4, max_length=128)
-    amount_usd: float = Field(..., gt=0)
-    mode: str = Field(default="ledger_credit")
-
-@app.post("/v1/seed/chase")
-def api_seed_chase(req: SeedRequest, x_api_key: str | None = Header(default=None)):
-    _require_api_key(x_api_key)
-    try:
-    except ValueError as err:
-        raise HTTPException(status_code=400, detail=str(err))
-    except Exception as err:
-        raise HTTPException(status_code=502, detail=str(err))
-
-
-class CashSeedRequest(BaseModel):
-    job_id: str = Field(..., min_length=4, max_length=128)
-    amount_usd: float = Field(..., gt=0)
-    chase_receipt_ref: str = Field(..., min_length=2, max_length=64)
-    location_note: str = Field(default="CHASE_ATM_BRANCH", max_length=64)
-
-@app.post("/v1/seed/chase")
-def api_seed_chase(req: CashSeedRequest, x_api_key: str | None = Header(default=None)):
-    _require_api_key(x_api_key)
-    try:
-        return seed_cash_deposit(req.job_id, req.amount_usd, req.chase_receipt_ref, req.location_note)
-    except ValueError as err:
-        raise HTTPException(status_code=400, detail=str(err))
