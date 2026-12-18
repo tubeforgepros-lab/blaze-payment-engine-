@@ -90,5 +90,19 @@ async function runReconcile(){
 }
 refreshAll();
 </script>
+<script>
+(function(){
+  const el = document.getElementById("apiKey");
+  if (!el) return;
+  const saved = localStorage.getItem("blaze_injector_api_key");
+  if (saved) { el.value = saved; }
+  const save = () => { if (el.value.trim()) localStorage.setItem("blaze_injector_api_key", el.value.trim()); };
+  el.addEventListener("input", save);
+  el.addEventListener("change", save);
+  window.addEventListener("DOMContentLoaded", () => {
+    if (saved && typeof loadBalances === "function") loadBalances();
+  });
+})();
+</script>
 </body>
 </html>
