@@ -1,19 +1,3 @@
-import os, base64, hashlib, time, uuid, requests
-from datetime import datetime, timezone
-from db import get_db_connection, is_postgres, q
-
-MAX_SINGLE_INJECTION_USD = float(os.getenv("MAX_SINGLE_PAYOUT_USD", "1000.00"))
-JPM_PAYMENTS_URL = os.getenv("JPM_PAYMENTS_URL", "https://jpmorgan.com")
-JPM_TOKEN_URL = os.getenv("JPM_TOKEN_URL", "https://jpmorgan.com")
-JPM_JWKS_URL = os.getenv("JPM_JWKS_URL", "https://jpmorgan.com")
-JPM_CLIENT_ID = os.getenv("JPM_CLIENT_ID", "")
-JPM_CLIENT_SECRET = os.getenv("JPM_CLIENT_SECRET", "")
-JPM_KEY_ID = os.getenv("JPM_KEY_ID", "")
-JPM_AUDIENCE = os.getenv("JPM_AUDIENCE", "jpm:uri:prod:payments")
-JPM_ENFORCE_JWS = os.getenv("JPM_ENFORCE_JWS", "true").lower() == "true"
-_TOKEN_CACHE = {"token": None, "expires_at": 0.0}
-_JWKS_CACHE = {"keys": None, "expires_at": 0.0}
-
 def _resolve_mtls_files():
     cert_path, key_path, sig_key_path = os.getenv("JPM_CERT_PATH", ""), os.getenv("JPM_KEY_PATH", ""), os.getenv("JPM_SIG_KEY_PATH", "")
     cert_b64, key_b64, sig_b64 = os.getenv("JPM_MTLS_CERT_B64", ""), os.getenv("JPM_MTLS_KEY_B64", ""), os.getenv("JPM_SIG_KEY_B64", "")
@@ -34,6 +18,24 @@ def _resolve_mtls_files():
     if not sig_key_path and os.path.exists(os.path.join(base_dir, "certs", "jpm_sig.key")):
         sig_key_path = os.path.join(base_dir, "certs", "jpm_sig.key")
     return (cert_path, key_path, sig_key_path) if (cert_path and key_path and os.path.exists(cert_path) and os.path.exists(key_path)) else ("", "", "")
+
+import os, base64, hashlib, time, uuid, requests
+from datetime import datetime, timezone
+from db import get_db_connection, is_postgres, q
+
+MAX_SINGLE_INJECTION_USD = float(os.getenv("MAX_SINGLE_PAYOUT_USD", "1000.00"))
+JPM_PAYMENTS_URL = os.getenv("JPM_PAYMENTS_URL", "https://jpmorgan.com")
+JPM_TOKEN_URL = os.getenv("JPM_TOKEN_URL", "https://jpmorgan.com")
+JPM_JWKS_URL = os.getenv("JPM_JWKS_URL", "https://jpmorgan.com")
+JPM_CLIENT_ID = os.getenv("JPM_CLIENT_ID", "")
+JPM_CLIENT_SECRET = os.getenv("JPM_CLIENT_SECRET", "")
+JPM_KEY_ID = os.getenv("JPM_KEY_ID", "")
+JPM_AUDIENCE = os.getenv("JPM_AUDIENCE", "jpm:uri:prod:payments")
+JPM_ENFORCE_JWS = os.getenv("JPM_ENFORCE_JWS", "true").lower() == "true"
+JPM_CERT_PATH, JPM_KEY_PATH, JPM_SIG_KEY_PATH = _resolve_mtls_files()
+_TOKEN_CACHE = {"token": None, "expires_at": 0.0}
+_JWKS_CACHE = {"keys": None, "expires_at": 0.0}
+
 
 def is_live_mtls_ready() -> bool:
     c, k, _ = _resolve_mtls_files()
