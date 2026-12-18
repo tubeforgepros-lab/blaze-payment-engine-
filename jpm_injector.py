@@ -94,7 +94,7 @@ def verify_jpm_webhook_jws(compact_jws: str, public_pem_or_jwks=None) -> dict:
         return jwt.decode(compact_jws, sk, algorithms=["RS256"], options={"verify_aud": False})
     return jwt.decode(compact_jws, key_mat, algorithms=["RS256"], options={"verify_aud": False})
 
-def _get_jpm_oauth_token():
+def _get_jpm_auth_context():
     c, k, sig = _resolve_mtls_files()
     if not c or not k or not JPM_CLIENT_ID:
         return "sandbox_mock_jpm_token", None, ""
@@ -113,8 +113,11 @@ def _get_jpm_oauth_token():
     _TOKEN_CACHE["token"], _TOKEN_CACHE["expires_at"] = tj["access_token"], now + int(tj.get("expires_in", 3600))
     return _TOKEN_CACHE["token"], (c, k), sig
 
+def _get_jpm_oauth_token() -> str:
+    return _get_jpm_auth_context()[0]
+
 def _dispatch_to_jpm_core(job_id: str, amount_usd: float, source_va: str, target_chase_dda: str) -> dict:
-    token, mtls_cert, sig = _get_jpm_oauth_token()
+    token, mtls_cert, sig = _get_jpm_auth_context()
     if token == "sandbox_mock_jpm_token" or mtls_cert is None:
         return {"status": "POSTED_ON_US", "mode": "native_ledger_fallback", "endToEndId": job_id, "jpmReference": f"JPM-CORE-{job_id[:8].upper()}"}
     payload = {
