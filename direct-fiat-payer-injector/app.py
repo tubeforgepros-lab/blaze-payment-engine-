@@ -5,6 +5,7 @@ from urllib.parse import unquote, urlparse
 from injector.config import Config
 from injector.core import Injector
 from injector.errors import Refusal
+from injector.ledger import PlaidLedgerClient
 from injector.mercury import MercuryClient
 from injector.plaid import PlaidAchPullClient
 from injector.store import InMemoryStore, PostgresStore
@@ -14,7 +15,7 @@ cfg=Config.from_env()
 if cfg.database_url: store=PostgresStore(cfg.database_url)
 elif cfg.allow_inmemory_store: store=InMemoryStore()
 else: raise SystemExit("DATABASE_URL required (or ALLOW_INMEMORY_STORE=true for local dev only)")
-injector=Injector(cfg,store,MercuryClient(cfg),PlaidAchPullClient(cfg))
+injector=Injector(cfg,store,MercuryClient(cfg),PlaidAchPullClient(cfg),PlaidLedgerClient(cfg))
 worker=SeederWorker(injector)  # authoritative seeder; gates default OFF
 _hits=defaultdict(deque)
 def rate_ok(ip,limit=10,window=60):
@@ -39,6 +40,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path=="/health":
                 return self._send(200,{"ok":True,"structure":"1 Push and Go","account":"Chase ••9804","enabled":cfg.enabled,"ach_pull_enabled":cfg.ach_pull_enabled,"push_enabled":cfg.push_enabled,"worker_enabled":cfg.worker_enabled,"seeder_enabled":cfg.seeder_enabled,
+                  "ledger_orchestration_enabled":cfg.ledger_orchestration_enabled,"ledger_sweep_enabled":cfg.ledger_sweep_enabled,
                   "per_transfer_cap_cents":cfg.per_transfer_cap_cents,"daily_cap_cents":cfg.daily_cap_cents})
             if not self._auth(): return self._send(401,{"error":"unauthorized"})
             if path=="/v1/worker/status": return self._send(200,worker.status())

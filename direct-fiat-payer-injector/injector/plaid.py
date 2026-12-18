@@ -3,7 +3,8 @@
 Production-capable, default-off (the core gates decide; this client is
 never called while gates are false). One hard-coded direction: an ACH
 debit of Meg's own host-configured, consent-recorded bank account into
-Plaid Ledger. No credit, RTP, wire or Ledger-withdrawal method exists.
+Plaid Ledger. No credit, RTP or wire method exists here; the Ledger
+withdrawal lives in injector/ledger.py (the worker's Ledger stage).
 
 Authorization first (``/transfer/authorization/create`` with the stable
 pull idempotency key derived from the operator's master key), then
@@ -14,10 +15,12 @@ retried here: a definite 4xx is ProviderDefinite; timeout / network /
 blocks in UNKNOWN -- never a blind second debit.
 
 Honest flow of funds: a settled debit is Plaid Ledger evidence, not
-Mercury money. No verified Ledger-withdrawal API is used, so the sweep
-Ledger -> Mercury happens outside this code and the core requires a
-sweep reference plus a real Mercury available balance before pushing.
-Secrets/IDs are host-only env; none appear in code, logs or responses.
+Mercury money. The Ledger -> Mercury sweep is either recorded through
+advance (manual reference) or driven by the worker's default-off
+Ledger orchestration stage (injector/ledger.py); either way the core
+requires a sweep reference plus a real Mercury available balance
+before pushing. Secrets/IDs are host-only env; none appear in code,
+logs or responses.
 """
 import json, socket, urllib.error, urllib.request
 from decimal import Decimal, InvalidOperation

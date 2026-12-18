@@ -8,7 +8,8 @@ no aggregator, pool or cron.
 
 Defaults shipped: **all gates OFF** (`DIRECT_INJECTOR_ENABLED`,
 `ACH_PULL_ENABLED`, `PUSH_ENABLED`, `WORKER_ENABLED`,
-`SEEDER_ENABLED` all false), $1 (100 cents)
+`SEEDER_ENABLED`, `LEDGER_ORCHESTRATION_ENABLED`,
+`LEDGER_SWEEP_ENABLED` all false), $1 (100 cents)
 per-transfer and daily caps. Mock-tested only; no provider call,
 deployment, enablement or money movement has happened with this build.
 
@@ -47,6 +48,14 @@ manual prefunding step, not the money itself.
       -> ONE justified seed record                                    = SEEDED
       -> existing master/push gates on: ONE direct push (push key)    = SUBMITTED
 
+    With LEDGER_ORCHESTRATION on (default OFF), the worker drives the
+    sweep itself between settlement and seeding -- see next section:
+      -> Ledger balance read: settled amount AVAILABLE in Plaid Ledger
+      -> sweep gate on: ONE Ledger withdrawal (sweep key) to the
+         Ledger's funding account; status tracked read-only to settled
+      -> sweep id becomes the seed's sweep reference, with the Ledger
+         balance evidence and sweep id/status in the justification
+
 ## Authoritative seeder, justified
 
 Assumption: **"justified" means every seed is justified by settled
@@ -76,10 +85,70 @@ a separate Render background worker is an additional paid service, not
 free, and needs its own cost approval.
 
 Honest sweep step: a settled Plaid debit sits in Plaid Ledger, which is
-not Mercury money, and no verified Ledger-withdrawal API is used here.
-The Ledger -> Mercury sweep happens outside this code; `advance` records
-its reference and still rechecks Mercury's real available balance
-before pushing, so the push can never go out short or on Ledger paper.
+not Mercury money. Two paths exist: the manual one above (`advance`
+records a sweep reference made outside this code) and the Ledger
+orchestration stage below (the worker drives the sweep through the
+documented Plaid Ledger API). Either way the worker still rechecks
+Mercury's real available balance before seeding and pushing, so the
+push can never go out short or on Ledger paper.
+
+## Ledger orchestration (default OFF)
+
+Meg's direction: "Gamitin mo ang ledger orchestration" -- the Plaid
+Ledger is the orchestrated settlement stage, driven by the same
+authoritative worker, in `injector/ledger.py`. Verified against
+Plaid's official API reference (Dec 2026): "API - Plaid Ledger"
+(plaid.com/docs/api/products/transfer/ledger/) and "API - Reading
+Transfers" (.../reading-transfers/).
+
+Stage diagram (per master key, inside the worker's locked cycle):
+
+    pull SETTLED (provider evidence)
+      -> POST /transfer/ledger/get        Ledger balance read:
+         settled amount must be in balance.available (pending = hold)
+      -> POST /transfer/ledger/withdraw   ONE withdrawal, only if the
+         sweep gate is on; sweep idempotency key derived from the
+         master key; network ach | same-day-ach; lands in the funding
+         account associated with the Ledger
+      -> POST /transfer/sweep/get         status tracked read-only:
+         pending/posted = keep waiting; settled = complete;
+         returned/failed = never seed, never push
+      -> Mercury available balance recheck (real money, covers amount)
+      -> ONE justified seed: justification now also carries the Ledger
+         available-balance evidence + observation time and the sweep
+         id/status; the sweep id is the seed's sweep reference
+      -> existing push stage, unchanged
+
+Gates, both new and default false: `LEDGER_ORCHESTRATION_ENABLED`
+(the stage runs at all) and `LEDGER_SWEEP_ENABLED` (the stage may make
+the one withdrawal write). Orchestration on + sweep off = read-only
+Ledger tracking only: balances are recorded on the operation, nothing
+is written, nothing seeds from the stage. Orchestration off = behavior
+exactly as before, including the manual `advance` sweep-reference
+path. Ambiguous withdrawal outcome (timeout/409/429/5xx/malformed) =
+blocking `UNKNOWN`, stage `ledger_sweep`, worker-wide, never blindly
+resent (the derived sweep key makes even a manual recovery replay the
+same Plaid operation); definite 4xx = `REJECTED`. Host-only settings:
+`PLAID_LEDGER_ID` (blank = Plaid default ledger),
+`PLAID_SWEEP_FUNDING_ACCOUNT_ID` (blank = the funding account
+associated with the Ledger), `PLAID_LEDGER_WITHDRAW_NETWORK`.
+
+What is automated vs what remains a host/Dashboard prerequisite --
+the docs are explicit that there is NO API for these:
+- The sweep destination (funding account) is created/linked in the
+  Plaid Dashboard (Accounts page) and associated with the Ledger
+  there. The withdraw call can only select an existing
+  `funding_account_id` or omit it to use the Ledger's associated one.
+- Plaid Ledger access itself is requested via the Dashboard / account
+  manager.
+- Whether Mercury accepts the sweep as its inbound funding (i.e. that
+  the Ledger's funding account IS Meg's Mercury account, or sweeps
+  land in an account that funds Mercury) still needs verification in
+  the sandbox proof -- code cannot prove it.
+- Ledger is Plaid's settlement balance: a settled debit is Ledger
+  evidence, not Mercury money. Funds reach Mercury only when the
+  withdrawal sweep actually lands in the Mercury account, which is
+  why the Mercury real-balance recheck still gates every seed.
 
 Ambiguous write outcome (timeout/network/409/429/5xx/malformed success,
 or a crash mid-write) = blocking `UNKNOWN` with its stage (`pull` or
@@ -114,7 +183,16 @@ gates, justified seed exactly once across restart, returned/no-sweep/
 short never seeds, manual seed refused and only worker.py seeds,
 UNKNOWN blocking, cycle lock, lease/backoff, status/graceful stop,
 and a local HTTP mock-provider integration (one debit, one justified
-seed, one push, replays write nothing). 17 tests.
+seed, one push, replays write nothing). Ledger orchestration adds:
+new gates default off, orchestration off = old behavior with the
+Ledger never touched, orchestration on + sweep off = read-only
+tracking (no write, no seed), Ledger balance short = no sweep/no
+seed, sweep initiated exactly once across replay/restart with the
+derived sweep key, sweep failed/returned never seeds or pushes,
+sweep settled + Mercury covers = justified seed carrying the Ledger
+evidence (hash verified), withdrawal UNKNOWN blocks the worker and
+is never resent, definite 4xx = REJECTED, and the Ledger client
+against the documented endpoints only. 27 tests.
 
 ## Go-live inputs (each its own exact approval)
 Plaid Transfer production ACH-debit approval and sandbox proof, Link

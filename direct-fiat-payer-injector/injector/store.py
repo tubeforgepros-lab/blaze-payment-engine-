@@ -21,12 +21,17 @@ FIELDS = ("idempotency_key", "request_hash", "amount_cents", "method", "state",
           "pull_transaction_id", "pull_status", "sweep_reference", "unknown_stage",
           "provider_transaction_id", "provider_status", "error", "created_date",
           "settled_observed_at", "claim_owner", "claim_expires_at",
-          "next_attempt_at", "attempts")
+          "next_attempt_at", "attempts",
+          "ledger_available_cents", "ledger_observed_at",
+          "ledger_sweep_id", "ledger_sweep_status",
+          "ledger_sweep_idempotency_key")
 SEED_FIELDS = ("master_key", "pull_idempotency_key", "push_idempotency_key",
                "pull_transaction_id", "amount_cents", "settled_status",
                "settled_observed_at", "sweep_reference",
                "mercury_available_cents", "balance_observed_at",
-               "reason_code", "justification_hash", "created_at")
+               "reason_code", "justification_hash", "created_at",
+               "ledger_available_cents", "ledger_observed_at",
+               "ledger_sweep_id", "ledger_sweep_status")
 
 
 def _check_insert(records, record, daily_cap):
@@ -143,9 +148,12 @@ class PostgresStore:
             for col in ("pull_idempotency_key", "push_idempotency_key",
                         "pull_transaction_id", "pull_status", "sweep_reference",
                         "unknown_stage", "settled_observed_at", "claim_owner",
-                        "claim_expires_at", "next_attempt_at"):
+                        "claim_expires_at", "next_attempt_at",
+                        "ledger_observed_at", "ledger_sweep_id",
+                        "ledger_sweep_status", "ledger_sweep_idempotency_key"):
                 c.execute(f"ALTER TABLE injections ADD COLUMN IF NOT EXISTS {col} TEXT")
             c.execute("ALTER TABLE injections ADD COLUMN IF NOT EXISTS attempts BIGINT NOT NULL DEFAULT 0")
+            c.execute("ALTER TABLE injections ADD COLUMN IF NOT EXISTS ledger_available_cents BIGINT")
             c.execute("""CREATE TABLE IF NOT EXISTS injection_audit(
               id BIGSERIAL PRIMARY KEY, event TEXT NOT NULL, idempotency_key TEXT,
               detail TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now())""")
@@ -157,6 +165,11 @@ class PostgresStore:
               sweep_reference TEXT NOT NULL, mercury_available_cents BIGINT NOT NULL,
               balance_observed_at TEXT NOT NULL, reason_code TEXT NOT NULL,
               justification_hash TEXT NOT NULL, created_at TEXT NOT NULL)""")
+            for col, typ in (("ledger_available_cents", "BIGINT"),
+                             ("ledger_observed_at", "TEXT"),
+                             ("ledger_sweep_id", "TEXT"),
+                             ("ledger_sweep_status", "TEXT")):
+                c.execute(f"ALTER TABLE justified_seeds ADD COLUMN IF NOT EXISTS {col} {typ}")
 
     @staticmethod
     def _norm(r):

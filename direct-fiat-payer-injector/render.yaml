@@ -35,6 +35,16 @@ services:
         value: "false"
       - key: SEEDER_ENABLED
         value: "false"
+      - key: LEDGER_ORCHESTRATION_ENABLED
+        value: "false"
+      - key: LEDGER_SWEEP_ENABLED
+        value: "false"
+      - key: PLAID_LEDGER_ID
+        sync: false
+      - key: PLAID_SWEEP_FUNDING_ACCOUNT_ID
+        sync: false
+      - key: PLAID_LEDGER_WITHDRAW_NETWORK
+        sync: false
       - key: PLAID_CLIENT_ID
         sync: false
       - key: PLAID_SECRET

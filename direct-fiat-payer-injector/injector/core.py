@@ -37,8 +37,9 @@ def derive_key(master_key, leg):
     return hashlib.sha256(f"1-push-and-go:{leg}:{master_key}".encode()).hexdigest()[:50]
 
 class Injector:
-    def __init__(self, cfg, store, mercury, plaid=None):
+    def __init__(self, cfg, store, mercury, plaid=None, ledger=None):
         self.cfg = cfg; self.store = store; self.mercury = mercury; self.plaid = plaid
+        self.ledger = ledger  # Plaid Ledger client for the worker's Ledger stage
     def _hash(self, amount_cents):
         raw = json.dumps({"amount_cents": amount_cents, "method": self.cfg.private_push_method,
           "pull_account": self.cfg.plaid_account_id, "consent": self.cfg.ach_authorization_ref,
@@ -50,6 +51,8 @@ class Injector:
                 **{k: r.get(k) for k in ("idempotency_key", "amount_cents", "state",
                    "pull_idempotency_key", "push_idempotency_key", "pull_transaction_id",
                    "pull_status", "sweep_reference", "unknown_stage", "settled_observed_at",
+                   "ledger_available_cents", "ledger_observed_at", "ledger_sweep_id",
+                   "ledger_sweep_status",
                    "provider_transaction_id", "provider_status", "error", "created_date")},
                 "seed": self.store.get_seed(r["idempotency_key"])}
     def seed(self, *a, **k):
@@ -116,6 +119,9 @@ class Injector:
           "pull_idempotency_key": derive_key(key, "pull"),
           "push_idempotency_key": derive_key(key, "push"),
           "pull_transaction_id": None, "pull_status": None, "sweep_reference": None,
+          "ledger_available_cents": None, "ledger_observed_at": None,
+          "ledger_sweep_id": None, "ledger_sweep_status": None,
+          "ledger_sweep_idempotency_key": None,
           "unknown_stage": None, "provider_transaction_id": None, "provider_status": None,
           "error": None, "created_date": datetime.now(timezone.utc).date().isoformat(),
           "settled_observed_at": None, "claim_owner": None, "claim_expires_at": None,

@@ -15,6 +15,29 @@ these are true at the same time:
   3. Mercury shows a real available balance covering the amount,
      with the bound Chase ••9804 destination rechecked.
 
+LEDGER ORCHESTRATION (default OFF, gates LEDGER_ORCHESTRATION_ENABLED
+and LEDGER_SWEEP_ENABLED): when orchestration is on, step 2 is driven
+by this worker through injector/ledger.py instead of the manual
+advance() sweep reference. Per master key, after pull settlement:
+
+  -> Ledger balance read (/transfer/ledger/get): the settled amount
+     must show in the Ledger's AVAILABLE balance (pending never counts)
+  -> if the sweep gate is also on, ONE Ledger withdrawal
+     (/transfer/ledger/withdraw, sweep key derived from the master key)
+     to the Ledger's Dashboard-configured funding account; with the
+     sweep gate off the stage is read-only tracking and never writes
+  -> sweep status tracked read-only (/transfer/sweep/get) until
+     settled; a returned/failed sweep never seeds or pushes
+  -> only then the justified seed, whose record now also carries the
+     Ledger balance evidence and the sweep id/status, and whose
+     sweep_reference is the completed sweep id.
+
+An ambiguous withdrawal outcome blocks the whole worker in UNKNOWN
+(stage "ledger_sweep"), exactly like the pull/push legs, and is never
+blindly resent; a definite 4xx rejection is recorded REJECTED. With
+orchestration off, behavior is exactly the manual sweep-reference path
+above.
+
 The justification record carries the master and derived keys, provider
 transfer id, amount, settled status and timestamp (provider's if it
 exposes one, otherwise when settlement was observed), sweep reference,
@@ -37,7 +60,9 @@ import os
 import threading
 from datetime import datetime, timedelta, timezone
 
-from .errors import Refusal
+from .core import derive_key
+from .errors import ProviderAmbiguous, ProviderDefinite, Refusal
+from .ledger import SWEEP_DONE, SWEEP_FAILED
 from .mercury import balance_cents
 
 REASON = "SETTLED_ACH_PULL_SWEEP_AND_BALANCE_CONFIRMED"
@@ -63,6 +88,8 @@ class SeederWorker:
     def status(self):
         return {"worker_enabled": self.cfg.worker_enabled,
                 "seeder_enabled": self.cfg.seeder_enabled,
+                "ledger_orchestration_enabled": self.cfg.ledger_orchestration_enabled,
+                "ledger_sweep_enabled": self.cfg.ledger_sweep_enabled,
                 "owner": self.owner, "stopped": self.stop_event.is_set(),
                 **self._status}
 
@@ -77,10 +104,70 @@ class SeederWorker:
                                  next_attempt_at=(now + timedelta(seconds=delay)).isoformat(),
                                  attempts=attempts)
 
+    def _ledger_stage(self, r, now):
+        """Ledger orchestration for one PULL_SETTLED record. Returns the
+        record; seeding is allowed only when this leaves a completed
+        sweep (ledger_sweep_id + settled status) on it. Read failures
+        raise Refusal (the cycle holds and backs off, no write)."""
+        ledger = self.inj.ledger
+        key = r["idempotency_key"]
+        if ledger is None:
+            return r  # orchestration on but no Ledger client configured: hold
+        bal = ledger.balance()  # read-only tracking, always first
+        r = self.store.update(key, ledger_available_cents=bal["available_cents"],
+                              ledger_observed_at=now.isoformat())
+        if bal["available_cents"] < r["amount_cents"]:
+            self.store.audit("ledger_waiting_available", key,
+                             f"available={bal['available_cents']}")
+            return r  # settled amount not yet available in the Ledger
+        if r.get("ledger_sweep_id"):
+            ev = ledger.sweep_status(r["ledger_sweep_id"])  # read-only
+            r = self.store.update(key, ledger_sweep_status=ev["sweep_status"])
+            if ev["sweep_status"] in SWEEP_FAILED:
+                self.store.audit("ledger_sweep_failed", key, ev["sweep_status"])
+                r = self.store.update(
+                    key, error=f"Ledger sweep {ev['sweep_status']}; never seeded or pushed")
+            elif ev["sweep_status"] in SWEEP_DONE and not r.get("sweep_reference"):
+                r = self.store.update(key, sweep_reference=r["ledger_sweep_id"])
+                self.store.audit("ledger_sweep_settled", key, r["ledger_sweep_id"])
+            return r
+        if not self.cfg.ledger_sweep_enabled:
+            return r  # read-only tracking only; the write has its own gate
+        sweep_key = derive_key(key, "sweep")
+        r = self.store.update(key, ledger_sweep_idempotency_key=sweep_key)
+        self.store.audit("ledger_sweep_submitting", key, sweep_key)
+        try:
+            res = ledger.withdraw(amount_cents=r["amount_cents"],
+                                  idempotency_key=sweep_key)
+        except ProviderDefinite as e:
+            r = self.store.update(key, state="REJECTED", error=str(e)[:300])
+            self.store.audit("ledger_sweep_rejected", key, str(e)[:200]); return r
+        except ProviderAmbiguous as e:
+            r = self.store.update(key, state="UNKNOWN", unknown_stage="ledger_sweep",
+                                  error=str(e)[:300])
+            self.store.audit("unknown", key, f"ledger_sweep: {str(e)[:200]}"); return r
+        fields = {"ledger_sweep_id": res["sweep_id"],
+                  "ledger_sweep_status": res["sweep_status"]}
+        if res["sweep_status"] in SWEEP_DONE:
+            fields["sweep_reference"] = res["sweep_id"]
+        r = self.store.update(key, **fields)
+        self.store.audit("ledger_sweep_initiated", key, res["sweep_id"])
+        return r
+
     def _seed(self, r, now):
         """Create the justified seed, or hold. Returns the record."""
-        if not self.cfg.seeder_enabled or not r.get("sweep_reference"):
-            return r  # seeder gate off, or Ledger money not swept yet
+        if not self.cfg.seeder_enabled:
+            return r  # seeder gate off
+        if self.cfg.ledger_orchestration_enabled:
+            r = self._ledger_stage(r, now)
+            if r["state"] != "PULL_SETTLED":
+                return r  # UNKNOWN / REJECTED decided inside the stage
+            if not (r.get("ledger_sweep_id")
+                    and r.get("ledger_sweep_status") in SWEEP_DONE
+                    and r.get("sweep_reference")):
+                return r  # Ledger stage still in progress: no seed yet
+        elif not r.get("sweep_reference"):
+            return r  # Ledger money not swept yet (manual reference path)
         account = self.inj._check_destination()  # bound Chase ••9804, again
         available = balance_cents(account)
         if available < r["amount_cents"]:
@@ -96,6 +183,10 @@ class SeederWorker:
                 "mercury_available_cents": available,
                 "balance_observed_at": now.isoformat(),
                 "reason_code": REASON,
+                "ledger_available_cents": r.get("ledger_available_cents"),
+                "ledger_observed_at": r.get("ledger_observed_at"),
+                "ledger_sweep_id": r.get("ledger_sweep_id"),
+                "ledger_sweep_status": r.get("ledger_sweep_status"),
                 "created_at": now.isoformat()}
         seed["justification_hash"] = justification_hash(seed)
         seed, created = self.store.insert_seed(seed)

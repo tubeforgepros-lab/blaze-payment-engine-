@@ -9,6 +9,8 @@ class Config:
     push_enabled: bool=False            # direct push leg
     worker_enabled: bool=False          # background worker (separate gate)
     seeder_enabled: bool=False          # worker may create justified seeds
+    ledger_orchestration_enabled: bool=False  # worker runs the Ledger stage
+    ledger_sweep_enabled: bool=False    # Ledger stage may initiate the withdrawal (separate gate)
     worker_interval_seconds: int=60
     worker_lease_seconds: int=300
     worker_backoff_base_seconds: int=60
@@ -30,6 +32,12 @@ class Config:
     plaid_debit_ach_class: str=""       # explicit SEC class, never defaulted
     plaid_env: str="production"
     ach_authorization_ref: str=""       # recorded Nacha consent reference
+    # Ledger orchestration (Plaid Ledger stage), host-only
+    plaid_ledger_id: str=""             # blank = Plaid default ledger
+    plaid_sweep_funding_account_id: str=""  # blank = funding account associated
+                                        # with the Ledger (Dashboard-configured);
+                                        # the intended destination is Mercury
+    plaid_ledger_withdraw_network: str="ach"  # ach | same-day-ach (docs)
     operator_api_token: str=""
     database_url: str=""
     allow_inmemory_store: bool=False
@@ -43,6 +51,8 @@ class Config:
             push_enabled=_bool(os.getenv("PUSH_ENABLED","false")),
             worker_enabled=_bool(os.getenv("WORKER_ENABLED","false")),
             seeder_enabled=_bool(os.getenv("SEEDER_ENABLED","false")),
+            ledger_orchestration_enabled=_bool(os.getenv("LEDGER_ORCHESTRATION_ENABLED","false")),
+            ledger_sweep_enabled=_bool(os.getenv("LEDGER_SWEEP_ENABLED","false")),
             worker_interval_seconds=int(os.getenv("WORKER_INTERVAL_SECONDS","60")),
             worker_lease_seconds=int(os.getenv("WORKER_LEASE_SECONDS","300")),
             worker_backoff_base_seconds=int(os.getenv("WORKER_BACKOFF_BASE_SECONDS","60")),
@@ -62,6 +72,9 @@ class Config:
             plaid_debit_ach_class=os.getenv("PLAID_DEBIT_ACH_CLASS","").strip().lower(),
             plaid_env=os.getenv("PLAID_ENV","production").strip().lower(),
             ach_authorization_ref=os.getenv("ACH_AUTHORIZATION_REF",""),
+            plaid_ledger_id=os.getenv("PLAID_LEDGER_ID",""),
+            plaid_sweep_funding_account_id=os.getenv("PLAID_SWEEP_FUNDING_ACCOUNT_ID",""),
+            plaid_ledger_withdraw_network=os.getenv("PLAID_LEDGER_WITHDRAW_NETWORK","ach").strip().lower(),
             operator_api_token=os.getenv("OPERATOR_API_TOKEN",""),
             database_url=os.getenv("DATABASE_URL",""),
             allow_inmemory_store=_bool(os.getenv("ALLOW_INMEMORY_STORE","false")),
