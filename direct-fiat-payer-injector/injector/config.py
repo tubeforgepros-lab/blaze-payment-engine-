@@ -11,6 +11,8 @@ class Config:
     seeder_enabled: bool=False          # worker may create justified seeds
     ledger_orchestration_enabled: bool=False  # worker runs the Ledger stage
     ledger_sweep_enabled: bool=False    # Ledger stage may initiate the withdrawal (separate gate)
+    assigned_account_enabled: bool=False  # push leg runs through the assigned
+                                        # account's rail-token binding (separate gate)
     worker_interval_seconds: int=60
     worker_lease_seconds: int=300
     worker_backoff_base_seconds: int=60
@@ -53,6 +55,8 @@ class Config:
                                         # Plaid Auth processor token instead
     dwolla_balance_funding_source_id: str=""  # blank = resolved from the Customer
     dwolla_mercury_funding_source_id: str=""  # external source w/ Mercury details
+    dwolla_push_destination_funding_source_id: str=""  # assigned-account push
+                                        # destination (Chase ••9804 source)
     operator_api_token: str=""
     database_url: str=""
     allow_inmemory_store: bool=False
@@ -68,6 +72,7 @@ class Config:
             seeder_enabled=_bool(os.getenv("SEEDER_ENABLED","false")),
             ledger_orchestration_enabled=_bool(os.getenv("LEDGER_ORCHESTRATION_ENABLED","false")),
             ledger_sweep_enabled=_bool(os.getenv("LEDGER_SWEEP_ENABLED","false")),
+            assigned_account_enabled=_bool(os.getenv("ASSIGNED_ACCOUNT_ENABLED","false")),
             worker_interval_seconds=int(os.getenv("WORKER_INTERVAL_SECONDS","60")),
             worker_lease_seconds=int(os.getenv("WORKER_LEASE_SECONDS","300")),
             worker_backoff_base_seconds=int(os.getenv("WORKER_BACKOFF_BASE_SECONDS","60")),
@@ -101,6 +106,7 @@ class Config:
             dwolla_plaid_processor_token=os.getenv("DWOLLA_PLAID_PROCESSOR_TOKEN",""),
             dwolla_balance_funding_source_id=os.getenv("DWOLLA_BALANCE_FUNDING_SOURCE_ID",""),
             dwolla_mercury_funding_source_id=os.getenv("DWOLLA_MERCURY_FUNDING_SOURCE_ID",""),
+            dwolla_push_destination_funding_source_id=os.getenv("DWOLLA_PUSH_DESTINATION_FUNDING_SOURCE_ID",""),
             operator_api_token=os.getenv("OPERATOR_API_TOKEN",""),
             database_url=os.getenv("DATABASE_URL",""),
             allow_inmemory_store=_bool(os.getenv("ALLOW_INMEMORY_STORE","false")),

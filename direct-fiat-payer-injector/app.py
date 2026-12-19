@@ -43,6 +43,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200,{"ok":True,"structure":"1 Push and Go","account":"Chase ••9804","enabled":cfg.enabled,"ach_pull_enabled":cfg.ach_pull_enabled,"push_enabled":cfg.push_enabled,"worker_enabled":cfg.worker_enabled,"seeder_enabled":cfg.seeder_enabled,
                   "ledger_orchestration_enabled":cfg.ledger_orchestration_enabled,"ledger_sweep_enabled":cfg.ledger_sweep_enabled,
                   "pull_provider":cfg.pull_provider,"dwolla_enabled":cfg.dwolla_enabled,"dwolla_pull_enabled":cfg.dwolla_pull_enabled,
+                  "assigned_account_configured":injector.assigned_account_configured(),"assigned_account_enabled":cfg.assigned_account_enabled,
                   "per_transfer_cap_cents":cfg.per_transfer_cap_cents,"daily_cap_cents":cfg.daily_cap_cents})
             if not self._auth(): return self._send(401,{"error":"unauthorized"})
             if path=="/v1/worker/status": return self._send(200,worker.status())

@@ -83,6 +83,10 @@ services:
         sync: false
       - key: DWOLLA_MERCURY_FUNDING_SOURCE_ID
         sync: false
+      - key: ASSIGNED_ACCOUNT_ENABLED
+        value: "false"
+      - key: DWOLLA_PUSH_DESTINATION_FUNDING_SOURCE_ID
+        sync: false
 databases:
   - name: one-push-and-go-db
     plan: basic-256mb

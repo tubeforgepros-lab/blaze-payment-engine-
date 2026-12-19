@@ -25,6 +25,7 @@ seed and only if the existing gates allow it.
 """
 import hashlib, json
 from datetime import datetime, timezone
+from .assigned import AssignedAccountPusher
 from .errors import ProviderAmbiguous, ProviderDefinite, Refusal
 from .mercury import balance_cents, exposed_last4
 
@@ -41,6 +42,10 @@ class Injector:
         self.cfg = cfg; self.store = store; self.mercury = mercury; self.plaid = plaid
         self.ledger = ledger  # Plaid Ledger client for the worker's Ledger stage
         self.dwolla = dwolla  # Dwolla client for the alternative pull rail
+        # Assigned account + rail-token push (injector/assigned.py):
+        # Meg's settled push design, gate ASSIGNED_ACCOUNT_ENABLED.
+        self.assigned = AssignedAccountPusher(cfg, store, dwolla=dwolla,
+                                              plaid=plaid)
     def _provider_name(self):
         return "dwolla" if self.cfg.pull_provider == "dwolla" else "plaid"
     def _provider_for(self, record=None):
@@ -69,6 +74,20 @@ class Injector:
         raise Refusal("authoritative_seeder_only",
             "Only the background worker can seed, from settled provider evidence; "
             "there is no manual or API seed", 403)
+    def create_assigned_account(self, provider, enrollment=None, *, idempotency_key):
+        """Enrollment entry point for the assigned account (operator
+        path, gated by ASSIGNED_ACCOUNT_ENABLED): creation goes
+        through the provider client interface; see injector/assigned.py."""
+        return self.assigned.create_assigned_account(
+            provider, enrollment, idempotency_key=idempotency_key)
+    def assigned_account_configured(self):
+        """Health-safe boolean for the active pull provider: an active
+        assigned account exists and its rail-token binding is
+        configured. Never exposes identifiers or token material."""
+        try:
+            return self.assigned.configured(self._provider_name())
+        except Exception:
+            return False
     def _replay(self, existing, request_hash):
         if existing["request_hash"] != request_hash:
             raise Refusal("idempotency_hash_mismatch", "Idempotency key was used with a different request", 409)
@@ -225,6 +244,13 @@ class Injector:
                      else self.cfg.enabled)
         if not (master_on and self.cfg.push_enabled):
             return r
+        if self.cfg.assigned_account_enabled:
+            # Meg's settled push design: the push runs ONLY through the
+            # assigned account's rail-token binding. The executor
+            # refuses (no provider write) without an assigned account,
+            # a token binding, or within caps; a Refusal here surfaces
+            # to the worker as a hold, never a Mercury fallback push.
+            return self.assigned.execute_push(r)
         account = self._check_destination()
         if balance_cents(account) < r["amount_cents"]:
             return r  # never push short, seed or not

@@ -9,8 +9,8 @@ no aggregator, pool or cron.
 Defaults shipped: **all gates OFF** (`DIRECT_INJECTOR_ENABLED`,
 `ACH_PULL_ENABLED`, `PUSH_ENABLED`, `WORKER_ENABLED`,
 `SEEDER_ENABLED`, `LEDGER_ORCHESTRATION_ENABLED`,
-`LEDGER_SWEEP_ENABLED`, `DWOLLA_ENABLED`, `DWOLLA_PULL_ENABLED`
-all false), $1 (100 cents)
+`LEDGER_SWEEP_ENABLED`, `DWOLLA_ENABLED`, `DWOLLA_PULL_ENABLED`,
+`ASSIGNED_ACCOUNT_ENABLED` all false), $1 (100 cents)
 per-transfer and daily caps. Mock-tested only; no provider call,
 deployment, enablement or money movement has happened with this build.
 
@@ -249,6 +249,39 @@ Honest limits:
   the sandbox dashboard's "Process bank transfers" control advances
   them to `processed` during the proof.
 
+## Assigned account push (default OFF)
+
+Meg's settled push design, in her terms: **an assigned account is
+created, and the rail token bound to that assigned account is what
+pushes the money.** Gate `ASSIGNED_ACCOUNT_ENABLED` (default false);
+while it is off, the push leg is the Mercury push exactly as before.
+
+- One assigned account per rail, stored as identifiers only
+  (`assigned_accounts`: provider, provider customer/account id,
+  funding-source id, status, timestamps). For Dwolla it is the
+  TubeForge Digital Verified Customer plus its funding source; for
+  Plaid it is the authorized linked account slot. Creation goes
+  through the provider client interface (`Injector.create_assigned_account`,
+  gated, enrollment payload operator-supplied -- no business or
+  personal data in code).
+- The rail token lives ONLY in host config: Dwolla key/secret (the
+  client fetches, caches and refreshes the OAuth token) or Plaid's
+  access token. Token values are never hardcoded, logged, stored or
+  returned; `/health` exposes only `assigned_account_configured` and
+  `assigned_account_enabled` (booleans).
+- With the gate on, the push leg runs ONLY through the assigned
+  account's token binding (`injector/assigned.py`), on a SEEDED
+  record only -- settled pool funds, after the worker's justified
+  seed; pull, Ledger, sweep and seeder logic are unchanged. The
+  executor refuses (clear error, no provider write) with no assigned
+  account, an inactive one, no token binding, a gate off, or an
+  amount over the per-transfer cap. The provider write carries the
+  stable push key derived from the master key: one master key, at
+  most one push; a replay returns the original record. Definite 4xx
+  = REJECTED; ambiguous = UNKNOWN (stage `push`), never resent.
+  There is no silent fallback to the Mercury push while the gate is
+  on -- a refusal holds the seeded operation for recovery.
+
 ## API
 - `GET /health` (no auth; gates/caps only)
 - `POST /v1/1-push-and-go` (Bearer operator token + Idempotency-Key header,
@@ -293,7 +326,18 @@ failed credit never seeding or pushing, Dwolla balance short = no
 credit/no seed, credit gate off = read-only tracking, and one
 end-to-end mock worker cycle (debit processed -> credit processed
 -> justified seed carrying the Dwolla evidence, hash verified ->
-one push). 40 tests.
+one push). The assigned-account push adds: gate default off and
+/health exposing only the two booleans, creation through the mock
+provider (refused with the gate off or without a token binding),
+Dwolla OAuth token fetch/cache/refresh against a mock transport,
+Plaid assigned-account bind as a read-only verification and its
+credit push carrying the derived push key, a push executed through
+the assigned binding with the Mercury push untouched, refusals with
+no assigned account / no token binding / gates off / over cap (zero
+provider writes), replay with no second push, ambiguous push ->
+UNKNOWN never resent, definite 4xx -> REJECTED, gate off = the
+Mercury push path unchanged, and a Dwolla end-to-end mock cycle
+(debit -> credit -> seed -> assigned push). 60 tests.
 
 ## Go-live inputs (each its own exact approval)
 Plaid Transfer production ACH-debit approval and sandbox proof, Link

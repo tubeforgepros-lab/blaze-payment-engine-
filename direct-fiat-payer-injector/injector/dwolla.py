@@ -51,7 +51,7 @@ Dwolla creates answer 201 with an empty body and the new resource URL
 in the Location header; a 201 without one is malformed success.
 Secrets/IDs are host-only env; none appear in code, logs or responses.
 """
-import base64, json, socket, urllib.error, urllib.parse, urllib.request
+import base64, json, socket, time, urllib.error, urllib.parse, urllib.request
 from decimal import Decimal, InvalidOperation
 from .errors import ProviderAmbiguous, ProviderDefinite, Refusal
 
@@ -78,6 +78,7 @@ class DwollaPullClient:
         self.accounts = ("https://accounts-sandbox.dwolla.com" if sandbox
                          else "https://accounts.dwolla.com")
         self._token = None
+        self._token_expires_at = 0.0  # monotonic clock; refetch at expiry
     # -- transport ------------------------------------------------------
     def _request(self, method, url, body=None, form=None, headers=None):
         data = None
@@ -95,11 +96,19 @@ class DwollaPullClient:
                 return r.status, r.read().decode(), dict(r.headers.items())
         except urllib.error.HTTPError as e:
             return e.code, e.read().decode(errors="replace"), dict(e.headers.items())
+    def token_configured(self):
+        """Whether the rail-token binding for the assigned account is
+        present in host config (key/secret). The token VALUE is never
+        exposed; this answers only "is a binding configured"."""
+        return bool(self.cfg.dwolla_key and self.cfg.dwolla_secret)
     def _token_value(self):
-        """OAuth2 client-credentials token. Fetched before any write in
-        every public method, so a token failure is a pre-write Refusal,
-        never an UNKNOWN."""
-        if self._token: return self._token
+        """OAuth2 client-credentials token: the rail token bound to the
+        assigned account's application. Cached in memory only and
+        refreshed at expiry; never logged, stored or returned. Fetched
+        before any write in every public method, so a token failure is
+        a pre-write Refusal, never an UNKNOWN."""
+        if self._token and time.monotonic() < self._token_expires_at:
+            return self._token
         basic = base64.b64encode(
             f"{self.cfg.dwolla_key}:{self.cfg.dwolla_secret}".encode()).decode()
         try:
@@ -116,6 +125,9 @@ class DwollaPullClient:
             raise Refusal("provider_read_failed",
                           f"Dwolla token fetch returned {status} before any write", 502)
         self._token = data["access_token"]
+        try: expires_in = int(data.get("expires_in") or 3600)
+        except (TypeError, ValueError): expires_in = 3600
+        self._token_expires_at = time.monotonic() + max(0, expires_in - 30)
         return self._token
     def _call(self, method, url, body=None, write=False, idempotency_key=None):
         headers = {"Authorization": f"Bearer {self._token_value()}"}
@@ -151,14 +163,14 @@ class DwollaPullClient:
     def _customer_url(self):
         v = self.cfg.dwolla_customer_id
         return v if str(v).startswith("http") else f"{self.base}/customers/{v}"
-    def _balance_fs_id(self):
-        """The Dwolla balance funding source: host-configured, else
-        resolved read-only from the Customer's funding sources."""
-        if self.cfg.dwolla_balance_funding_source_id:
-            return _resource_id(self.cfg.dwolla_balance_funding_source_id) \
-                if str(self.cfg.dwolla_balance_funding_source_id).startswith("http") \
-                else self.cfg.dwolla_balance_funding_source_id
-        data = self._read_json(self._customer_url() + "/funding-sources")
+    def _balance_fs_id_for(self, customer_url, configured_id=""):
+        """A Customer's Dwolla balance funding source: the configured
+        id when one applies, else resolved read-only from that
+        Customer's funding sources."""
+        if configured_id:
+            return _resource_id(configured_id) \
+                if str(configured_id).startswith("http") else configured_id
+        data = self._read_json(customer_url + "/funding-sources")
         items = (data.get("_embedded") or {}).get("funding-sources") or []
         for fs in items:
             if fs.get("type") == "balance" and fs.get("status") == "verified":
@@ -166,14 +178,27 @@ class DwollaPullClient:
                                     or fs.get("id"))
         raise Refusal("dwolla_balance_source_missing",
                       "No verified Dwolla balance funding source on the Customer", 500)
+    def _balance_fs_id(self):
+        """The Dwolla balance funding source: host-configured, else
+        resolved read-only from the Customer's funding sources."""
+        return self._balance_fs_id_for(
+            self._customer_url(), self.cfg.dwolla_balance_funding_source_id)
     # -- funding source (enrollment artifact) -----------------------------
+    def _create_funding_source_on(self, customer_url, processor_token, *,
+                                  idempotency_key, name="1 Push and Go"):
+        """Create a bank funding source on a Customer from a Plaid Auth
+        processor token (Dwolla fetches the account/routing numbers
+        via Plaid; raw numbers never pass through this code). One write."""
+        return self._created_id(
+            customer_url + "/funding-sources",
+            {"plaidToken": processor_token, "name": name}, idempotency_key)
     def create_funding_source(self, processor_token, *, idempotency_key, name="1 Push and Go"):
         """Create Meg's bank funding source from a Plaid Auth processor
         token (Dwolla fetches the account/routing numbers via Plaid;
         raw numbers never pass through this code). One write."""
-        return self._created_id(
-            self._customer_url() + "/funding-sources",
-            {"plaidToken": processor_token, "name": name}, idempotency_key)
+        return self._create_funding_source_on(
+            self._customer_url(), processor_token,
+            idempotency_key=idempotency_key, name=name)
     def _source_fs_id(self, pull_key):
         if self.cfg.dwolla_funding_source_id:
             v = self.cfg.dwolla_funding_source_id
@@ -255,3 +280,63 @@ class DwollaPullClient:
         """Read-only credit evidence for a balance -> Mercury transfer."""
         data = self._transfer(credit_id)
         return {"credit_id": credit_id, "credit_status": data["status"]}
+    # -- assigned account + token-bound push (Meg's settled design) --------
+    def create_assigned_account(self, enrollment, *, idempotency_key):
+        """Create the ASSIGNED ACCOUNT on this rail: the TubeForge
+        Digital Verified Customer, plus its bank funding source when a
+        Plaid processor token is supplied in the enrollment. The
+        enrollment payload (business/owner fields Dwolla requires for
+        a Verified Customer) is operator-supplied at enrollment time;
+        no business or personal data lives in this code. Writes carry
+        the caller's idempotency key, so an enrollment replay returns
+        the same Dwolla resources. Returns identifiers + status only."""
+        enrollment = enrollment or {}
+        customer = enrollment.get("customer") or enrollment
+        if not isinstance(customer, dict) or not customer:
+            raise Refusal("assigned_enrollment_missing",
+                          "Verified Customer enrollment payload required", 500)
+        customer_id = self._created_id(self.base + "/customers", customer,
+                                       idempotency_key)
+        customer_url = f"{self.base}/customers/{customer_id}"
+        fs_id = None
+        processor_token = enrollment.get("plaid_processor_token")
+        if processor_token:
+            fs_id = self._create_funding_source_on(
+                customer_url, processor_token,
+                idempotency_key=f"{idempotency_key}:fs",
+                name=enrollment.get("funding_source_name") or "1 Push and Go")
+        data = self._read_json(customer_url)
+        status = data.get("status") if isinstance(data, dict) else None
+        if not status:
+            raise Refusal("provider_read_failed",
+                          "Malformed Dwolla customer read after create", 502)
+        return {"provider_customer_id": customer_id,
+                "funding_source_id": fs_id, "status": status}
+    def push(self, *, assigned_account, amount_cents, idempotency_key):
+        """ONE Dwolla transfer executed through the assigned account's
+        rail-token binding: source = the assigned Customer's Dwolla
+        balance funding source (settled pool funds on this rail),
+        destination = the host-configured push destination funding
+        source (Chase ••9804). The OAuth token is the binding's
+        credential -- fetched and cached by this client, never logged
+        or returned. idempotency_key is the stable push key derived
+        from the master key, sent as Dwolla's Idempotency-Key header."""
+        if not self.cfg.dwolla_push_destination_funding_source_id:
+            raise Refusal("dwolla_push_destination_missing",
+                          "Configure DWOLLA_PUSH_DESTINATION_FUNDING_SOURCE_ID", 500)
+        customer_id = (assigned_account or {}).get("provider_customer_id")
+        if not customer_id:
+            raise Refusal("assigned_account_missing",
+                          "Assigned account has no Dwolla Customer id", 500)
+        configured = (self.cfg.dwolla_balance_funding_source_id
+                      if customer_id == self.cfg.dwolla_customer_id else "")
+        balance_id = self._balance_fs_id_for(
+            f"{self.base}/customers/{customer_id}", configured)
+        tid = self._created_id(self.base + "/transfers", {
+            "_links": {"source": {"href": self._fs_url(balance_id)},
+                       "destination": {"href": self._fs_url(
+                           self.cfg.dwolla_push_destination_funding_source_id)}},
+            "amount": {"currency": "USD",
+                       "value": f"{amount_cents // 100}.{amount_cents % 100:02d}"}},
+            idempotency_key)
+        return {"provider_transaction_id": tid, "provider_status": "pending"}

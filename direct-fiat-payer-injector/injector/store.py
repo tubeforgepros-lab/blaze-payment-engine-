@@ -29,6 +29,8 @@ FIELDS = ("idempotency_key", "request_hash", "amount_cents", "method", "state",
           "dwolla_balance_cents", "dwolla_observed_at",
           "dwolla_credit_id", "dwolla_credit_status",
           "dwolla_credit_idempotency_key")
+ASSIGNED_FIELDS = ("provider", "provider_customer_id", "funding_source_id",
+                   "status", "created_at", "updated_at")
 SEED_FIELDS = ("master_key", "pull_idempotency_key", "push_idempotency_key",
                "pull_transaction_id", "amount_cents", "settled_status",
                "settled_observed_at", "sweep_reference",
@@ -59,6 +61,7 @@ def _due(r, now):
 class InMemoryStore:
     def __init__(self):
         self.records = {}; self.seeds = {}; self.audits = []
+        self.assigned_accounts = {}
         self.lock = threading.Lock(); self._cycle = threading.Lock()
 
     @contextmanager
@@ -120,6 +123,18 @@ class InMemoryStore:
         s = self.seeds.get(key)
         return deepcopy(s) if s else None
 
+    def put_assigned_account(self, record):
+        """One assigned account per provider (Meg's design: one assigned
+        account per rail). Upserts by provider; identifiers only, the
+        rail token itself never enters the store."""
+        with self.lock:
+            self.assigned_accounts[record["provider"]] = deepcopy(record)
+            return deepcopy(record)
+
+    def get_assigned_account(self, provider):
+        r = self.assigned_accounts.get(provider)
+        return deepcopy(r) if r else None
+
 
 class PostgresStore:
     def __init__(self, url):
@@ -167,6 +182,10 @@ class PostgresStore:
             c.execute("""CREATE TABLE IF NOT EXISTS injection_audit(
               id BIGSERIAL PRIMARY KEY, event TEXT NOT NULL, idempotency_key TEXT,
               detail TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now())""")
+            c.execute("""CREATE TABLE IF NOT EXISTS assigned_accounts(
+              provider TEXT PRIMARY KEY, provider_customer_id TEXT,
+              funding_source_id TEXT, status TEXT,
+              created_at TEXT, updated_at TEXT)""")
             c.execute("""CREATE TABLE IF NOT EXISTS justified_seeds(
               master_key TEXT PRIMARY KEY REFERENCES injections(idempotency_key),
               pull_idempotency_key TEXT NOT NULL, push_idempotency_key TEXT NOT NULL,
@@ -273,4 +292,26 @@ class PostgresStore:
         with self._conn() as c:
             r = c.execute("SELECT * FROM justified_seeds WHERE master_key=%s",
                           (key,)).fetchone()
+            return dict(r) if r else None
+
+    def put_assigned_account(self, record):
+        """One assigned account per provider (Meg's design: one assigned
+        account per rail). Upserts by provider; identifiers only, the
+        rail token itself never enters the store."""
+        with self._conn() as c:
+            row = c.execute(
+                f"INSERT INTO assigned_accounts({','.join(ASSIGNED_FIELDS)}) "
+                f"VALUES ({','.join(['%s'] * len(ASSIGNED_FIELDS))}) "
+                "ON CONFLICT (provider) DO UPDATE SET "
+                "provider_customer_id=EXCLUDED.provider_customer_id, "
+                "funding_source_id=EXCLUDED.funding_source_id, "
+                "status=EXCLUDED.status, updated_at=EXCLUDED.updated_at "
+                "RETURNING *",
+                tuple(record.get(f) for f in ASSIGNED_FIELDS)).fetchone()
+            return dict(row)
+
+    def get_assigned_account(self, provider):
+        with self._conn() as c:
+            r = c.execute("SELECT * FROM assigned_accounts WHERE provider=%s",
+                          (provider,)).fetchone()
             return dict(r) if r else None

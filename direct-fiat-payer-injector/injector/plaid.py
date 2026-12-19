@@ -77,10 +77,10 @@ class PlaidAchPullClient:
                 b = a.get("balances") or {}
                 return _cents(b.get("available")) if b.get("iso_currency_code") == "USD" else None
         return None
-    def _evidence(self, transfer, expected_cents=None):
+    def _evidence(self, transfer, expected_cents=None, expected_type="debit"):
         if (not isinstance(transfer, dict) or not isinstance(transfer.get("id"), str)
                 or transfer.get("status") not in STATUSES
-                or transfer.get("type") != "debit" or transfer.get("network") != "ach"):
+                or transfer.get("type") != expected_type or transfer.get("network") != "ach"):
             raise ProviderAmbiguous("Plaid transfer evidence malformed or wrong direction/network")
         if expected_cents is not None and _cents(transfer.get("amount")) != expected_cents:
             raise ProviderAmbiguous("Plaid transfer amount does not match the command")
@@ -122,3 +122,68 @@ class PlaidAchPullClient:
         return out
     def pull_status(self, pull_transaction_id):
         return self.pull_evidence(pull_transaction_id)["pull_status"]
+    # -- assigned account + token-bound push (Meg's settled design) --------
+    def token_configured(self):
+        """Whether the rail-token binding for the assigned account is
+        present in host config (client id/secret + the account's
+        access token). The token VALUE is never exposed; this answers
+        only "is a binding configured"."""
+        return bool(self.cfg.plaid_client_id and self.cfg.plaid_secret
+                    and self.cfg.plaid_access_token)
+    def create_assigned_account(self, enrollment=None, *, idempotency_key):
+        """Bind the ASSIGNED ACCOUNT on this rail: the authorized linked
+        account slot. Plaid has no create-account write -- the account
+        is authorized by Meg through Link outside this code -- so
+        creation here is a read-only verification that the
+        host-configured account is the linked one, returning its slot
+        identifiers. No write is made."""
+        body = self._post("/accounts/get", {
+            "access_token": self.cfg.plaid_access_token,
+            "options": {"account_ids": [self.cfg.plaid_account_id]}})
+        for a in body.get("accounts") or []:
+            if a.get("account_id") == self.cfg.plaid_account_id:
+                return {"provider_customer_id": self.cfg.plaid_account_id,
+                        "funding_source_id": self.cfg.plaid_account_id,
+                        "status": "active"}
+        raise Refusal("assigned_account_not_found",
+                      "Host-configured Plaid account is not the linked account", 500)
+    def push(self, *, assigned_account, amount_cents, idempotency_key):
+        """ONE Plaid Transfer CREDIT executed through the assigned
+        account's token binding: the access token bound to the
+        assigned (linked) account authorizes the push into that
+        account. Mirrors pull(): authorization first (stable push
+        idempotency key), create only for an approved authorization of
+        the exact amount. Writes are never retried here: definite 4xx
+        is ProviderDefinite; ambiguous outcomes block in UNKNOWN in
+        the caller -- never a blind second push."""
+        if self.cfg.plaid_debit_ach_class not in ACH_CLASSES:
+            raise Refusal("ach_class_missing", "Explicit PLAID_DEBIT_ACH_CLASS required", 500)
+        account_id = (assigned_account or {}).get("funding_source_id") \
+            or (assigned_account or {}).get("provider_customer_id")
+        if not account_id:
+            raise Refusal("assigned_account_missing",
+                          "Assigned account has no Plaid account id", 500)
+        amount = f"{amount_cents // 100}.{amount_cents % 100:02d}"
+        body = self._post("/transfer/authorization/create", {
+            "access_token": self.cfg.plaid_access_token,
+            "account_id": account_id,
+            "type": "credit", "network": "ach", "amount": amount,
+            "ach_class": self.cfg.plaid_debit_ach_class,
+            "user": {"legal_name": self.cfg.plaid_legal_name},
+            "idempotency_key": idempotency_key,
+        }, write=True)
+        auth = body.get("authorization")
+        if not isinstance(auth, dict) or not isinstance(auth.get("id"), str):
+            raise ProviderAmbiguous("Plaid authorization response malformed")
+        if auth.get("decision") != "approved":
+            raise ProviderDefinite(f"Plaid authorization decision: {auth.get('decision')}")
+        body = self._post("/transfer/create", {
+            "access_token": self.cfg.plaid_access_token,
+            "account_id": account_id,
+            "authorization_id": auth["id"], "amount": amount,
+            "description": "1 Push and Go",
+        }, write=True)
+        ev = self._evidence(body.get("transfer"), amount_cents,
+                            expected_type="credit")
+        return {"provider_transaction_id": ev["pull_transaction_id"],
+                "provider_status": ev["pull_status"]}
