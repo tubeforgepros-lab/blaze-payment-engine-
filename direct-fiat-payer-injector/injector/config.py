@@ -68,6 +68,8 @@ class Config:
                                         # store holds only the paykey id
     straddle_consent_type: str="internet"  # recorded consent channel (Nacha)
     straddle_device_ip: str=""          # device IP recorded at consent, if any
+    straddle_webhook_enabled: bool=False  # webhook receiver gate (notification only)
+    straddle_webhook_secret: str=""     # whsec_ signing secret from the dashboard
     operator_api_token: str=""
     database_url: str=""
     allow_inmemory_store: bool=False
@@ -126,6 +128,8 @@ class Config:
             straddle_paykey=os.getenv("STRADDLE_PAYKEY",""),
             straddle_consent_type=os.getenv("STRADDLE_CONSENT_TYPE","internet").strip().lower(),
             straddle_device_ip=os.getenv("STRADDLE_DEVICE_IP",""),
+            straddle_webhook_enabled=_bool(os.getenv("STRADDLE_WEBHOOK_ENABLED","false")),
+            straddle_webhook_secret=os.getenv("STRADDLE_WEBHOOK_SECRET",""),
             operator_api_token=os.getenv("OPERATOR_API_TOKEN",""),
             database_url=os.getenv("DATABASE_URL",""),
             allow_inmemory_store=_bool(os.getenv("ALLOW_INMEMORY_STORE","false")),

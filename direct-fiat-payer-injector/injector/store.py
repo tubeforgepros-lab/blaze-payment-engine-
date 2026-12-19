@@ -65,7 +65,7 @@ def _due(r, now):
 class InMemoryStore:
     def __init__(self):
         self.records = {}; self.seeds = {}; self.audits = []
-        self.assigned_accounts = {}
+        self.assigned_accounts = {}; self.webhook_events = {}
         self.lock = threading.Lock(); self._cycle = threading.Lock()
 
     @contextmanager
@@ -139,6 +139,18 @@ class InMemoryStore:
         r = self.assigned_accounts.get(provider)
         return deepcopy(r) if r else None
 
+    def record_webhook(self, provider, webhook_id, event_type, entity_id):
+        """Record a verified webhook exactly once per webhook-id.
+        Returns True when newly recorded, False for a redelivery.
+        Notification only: this never advances money state."""
+        with self.lock:
+            key = (provider, webhook_id)
+            if key in self.webhook_events:
+                return False
+            self.webhook_events[key] = {"event_type": event_type,
+                                        "entity_id": entity_id}
+            return True
+
 
 class PostgresStore:
     def __init__(self, url):
@@ -192,6 +204,11 @@ class PostgresStore:
               provider TEXT PRIMARY KEY, provider_customer_id TEXT,
               funding_source_id TEXT, status TEXT,
               created_at TEXT, updated_at TEXT)""")
+            c.execute("""CREATE TABLE IF NOT EXISTS webhook_events(
+              provider TEXT NOT NULL, webhook_id TEXT NOT NULL,
+              event_type TEXT, entity_id TEXT,
+              received_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+              PRIMARY KEY (provider, webhook_id))""")
             c.execute("""CREATE TABLE IF NOT EXISTS justified_seeds(
               master_key TEXT PRIMARY KEY REFERENCES injections(idempotency_key),
               pull_idempotency_key TEXT NOT NULL, push_idempotency_key TEXT NOT NULL,
@@ -324,3 +341,15 @@ class PostgresStore:
             r = c.execute("SELECT * FROM assigned_accounts WHERE provider=%s",
                           (provider,)).fetchone()
             return dict(r) if r else None
+
+    def record_webhook(self, provider, webhook_id, event_type, entity_id):
+        """Record a verified webhook exactly once per webhook-id.
+        Returns True when newly recorded, False for a redelivery.
+        Notification only: this never advances money state."""
+        with self._conn() as c:
+            row = c.execute(
+                "INSERT INTO webhook_events(provider,webhook_id,event_type,entity_id) "
+                "VALUES (%s,%s,%s,%s) ON CONFLICT (provider,webhook_id) "
+                "DO NOTHING RETURNING webhook_id",
+                (provider, webhook_id, event_type, entity_id)).fetchone()
+            return row is not None

@@ -11,6 +11,7 @@ from injector.mercury import MercuryClient
 from injector.plaid import PlaidAchPullClient
 from injector.store import InMemoryStore, PostgresStore
 from injector.straddle import StraddleClient
+from injector.webhooks import event_summary, verify_straddle_signature
 from injector.worker import SeederWorker
 
 cfg=Config.from_env()
@@ -37,6 +38,10 @@ class Handler(BaseHTTPRequestHandler):
         n=int(self.headers.get("Content-Length") or 0)
         if n>65536: raise Refusal("too_large","Body too large",413)
         return json.loads(self.rfile.read(n) or b"{}")
+    def _raw_body(self):
+        n=int(self.headers.get("Content-Length") or 0)
+        if n>262144: raise Refusal("too_large","Body too large",413)
+        return self.rfile.read(n)
     def do_GET(self):
         path=urlparse(self.path).path
         try:
@@ -45,6 +50,7 @@ class Handler(BaseHTTPRequestHandler):
                   "ledger_orchestration_enabled":cfg.ledger_orchestration_enabled,"ledger_sweep_enabled":cfg.ledger_sweep_enabled,
                   "pull_provider":cfg.pull_provider,"dwolla_enabled":cfg.dwolla_enabled,"dwolla_pull_enabled":cfg.dwolla_pull_enabled,
                   "straddle_enabled":cfg.straddle_enabled,"straddle_pull_enabled":cfg.straddle_pull_enabled,"straddle_configured":injector.straddle_configured(),
+                  "straddle_webhook_enabled":cfg.straddle_webhook_enabled,"straddle_webhook_configured":bool(cfg.straddle_webhook_secret),
                   "assigned_account_configured":injector.assigned_account_configured(),"assigned_account_enabled":cfg.assigned_account_enabled,
                   "per_transfer_cap_cents":cfg.per_transfer_cap_cents,"daily_cap_cents":cfg.daily_cap_cents})
             if not self._auth(): return self._send(401,{"error":"unauthorized"})
@@ -55,6 +61,26 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         path=urlparse(self.path).path
         try:
+            if path=="/v1/webhooks/straddle":
+                # Straddle deliveries carry no operator token; the
+                # HMAC signature over the raw body is the credential.
+                # Notification only: record once, audit, never seed,
+                # push, or advance money state from a webhook.
+                if not rate_ok(self.client_address[0],limit=120): return self._send(429,{"error":"rate_limited"})
+                raw=self._raw_body()
+                if not cfg.straddle_webhook_enabled or not cfg.straddle_webhook_secret:
+                    return self._send(503,{"error":"webhook_not_configured"})
+                webhook_id=self.headers.get("webhook-id","")
+                if not verify_straddle_signature(cfg.straddle_webhook_secret,webhook_id,
+                        self.headers.get("webhook-timestamp",""),raw,
+                        self.headers.get("webhook-signature","")):
+                    return self._send(401,{"error":"invalid_signature"})
+                try: payload=json.loads(raw or b"{}")
+                except json.JSONDecodeError: return self._send(400,{"error":"invalid_json"})
+                event_type,entity_id=event_summary(payload)
+                fresh=store.record_webhook("straddle",webhook_id,event_type,entity_id)
+                if fresh: store.audit("straddle_webhook",entity_id or webhook_id,event_type)
+                return self._send(200,{"received":True,"duplicate":not fresh})
             if not self._auth(): return self._send(401,{"error":"unauthorized"})
             if not rate_ok(self.client_address[0]): return self._send(429,{"error":"rate_limited"})
             body=self._body(); parts=path.split("/")
