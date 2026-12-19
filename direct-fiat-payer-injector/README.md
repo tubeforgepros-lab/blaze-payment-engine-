@@ -9,7 +9,8 @@ no aggregator, pool or cron.
 Defaults shipped: **all gates OFF** (`DIRECT_INJECTOR_ENABLED`,
 `ACH_PULL_ENABLED`, `PUSH_ENABLED`, `WORKER_ENABLED`,
 `SEEDER_ENABLED`, `LEDGER_ORCHESTRATION_ENABLED`,
-`LEDGER_SWEEP_ENABLED` all false), $1 (100 cents)
+`LEDGER_SWEEP_ENABLED`, `DWOLLA_ENABLED`, `DWOLLA_PULL_ENABLED`
+all false), $1 (100 cents)
 per-transfer and daily caps. Mock-tested only; no provider call,
 deployment, enablement or money movement has happened with this build.
 
@@ -159,6 +160,95 @@ as `REJECTED`. Push method is host-only and explicit (`ach` or `rtp`),
 no fallback; Chase ••9804 had ACH on file when last checked, RTP routing
 unconfirmed.
 
+## Dwolla alternative pull rail (default OFF)
+
+Plaid Transfer is not available to sole proprietorships in Plaid's
+onboarding flow, so the pull stage has a second, selectable provider:
+**Plaid Auth + Dwolla** (`PULL_PROVIDER=dwolla`, client in
+`injector/dwolla.py`). The documented examination behind this choice
+is in the Blaze goal files (`rails-no-deposit-examination.md`): of
+the rails examined, Dwolla is the compliant alternative that supports
+sole proprietorships with no beneficial-owner blocker and a
+self-serve sandbox. Everything downstream of the pull -- settlement
+evidence, the authoritative worker, the justified seed, the Mercury
+push to Chase ••9804 -- is unchanged. Only the pull stage differs:
+
+    POST /v1/1-push-and-go     (same command, same master key)
+      -> gates: DWOLLA_ENABLED + DWOLLA_PULL_ENABLED (both default
+         false) instead of the Plaid Transfer gates; same $1 caps,
+         recorded ACH consent, Chase ••9804 binding check
+      -> NO pre-pull balance check: Dwolla cannot read the external
+         account's balance (see honest limits)
+      -> ONE Dwolla transfer (pull key as Dwolla's Idempotency-Key
+         header): Meg's bank funding source -> her Dwolla balance.
+         Dwolla ORIGINATES the ACH debit itself; Meg never deposits
+         or prefunds anything -- the balance is a pass-through
+         settlement stage funded by the pull itself   = PULL_PENDING
+      -> status tracked read-only: pending -> processed (Dwolla waits
+         out the common return window, ~3-4 business days standard
+         ACH) = settled evidence; failed/cancelled = PULL_RETURNED,
+         never seeded or pushed
+
+    Background worker, Dwolla stage (replaces the Ledger stage for
+    Dwolla records; the write is gated by DWOLLA_PULL_ENABLED):
+      -> Dwolla balance read: processed amount must show in the
+         balance funding source (a pending debit is not in it)
+      -> ONE Dwolla transfer (credit key derived from the master
+         key): Dwolla balance -> the external funding source holding
+         Meg's Mercury account details (ACH credit, ~1-2 business
+         days); status tracked read-only to processed
+      -> the credit transfer id becomes the seed's sweep reference;
+         the justification also carries the Dwolla balance evidence
+         and the credit id/status
+      -> real Mercury available balance recheck -> ONE justified
+         seed -> the existing push, unchanged
+
+Failure semantics are identical to the Plaid legs: definite 4xx =
+`REJECTED`; timeout/409/429/5xx/malformed success on a write =
+blocking `UNKNOWN` (stage `pull` or `dwolla_credit`), never blindly
+resent -- the derived Idempotency-Key makes even a manual recovery
+replay the same Dwolla operation. Host-only settings: `DWOLLA_KEY`,
+`DWOLLA_SECRET`, `DWOLLA_ENV` (default `sandbox`),
+`DWOLLA_CUSTOMER_ID`, `DWOLLA_FUNDING_SOURCE_ID` (the bank funding
+source created at enrollment) or `DWOLLA_PLAID_PROCESSOR_TOKEN`
+(create that source from a Plaid Auth processor token instead),
+`DWOLLA_BALANCE_FUNDING_SOURCE_ID` (blank = resolved read-only from
+the Customer's funding sources), `DWOLLA_MERCURY_FUNDING_SOURCE_ID`.
+
+What is automated vs what remains Meg's / enrollment:
+- Automated here: OAuth token, funding-source creation from a Plaid
+  processor token, the debit, status tracking, the balance read, the
+  credit to the Mercury funding source, and all worker stages.
+- Meg's steps, outside this code: the Dwolla account signup itself
+  (sandbox is self-serve and free, email only; production onboarding
+  is sales/contract-led per the examination, with no published
+  timeline and no published pricing), creating and verifying her
+  Business Verified Customer (Dwolla supports
+  `businessType: soleProprietorship` with no Controller or
+  beneficial-owner collection and an optional EIN), linking the
+  Mercury account as an external funding source, and the Plaid side:
+  enabling the Dwolla integration in the Plaid Dashboard and
+  connecting her bank through Link so a processor token can be
+  minted (that uses Plaid **Auth** -- the product already in the
+  production request under Plaid review -- not Transfer).
+
+Honest limits:
+- No pre-pull balance check exists on this rail (Dwolla cannot read
+  the external account's balance), so an underfunded debit is only
+  known when it returns failed -- the operation then ends
+  PULL_RETURNED and nothing seeds or pushes. The seed still requires
+  the processed credit plus a real Mercury balance, as on every rail.
+- End to end is slower than the Plaid Ledger model: ~3-4 business
+  days for the debit plus ~1-2 for the credit (~4-6 total) before
+  the Mercury push. The debit delay is itself the return-window
+  wait, which strengthens the settled-evidence standard.
+- A Dwolla "processed" credit is Dwolla's evidence the ACH credit
+  was sent, not proof it landed in Mercury -- which is why the
+  Mercury real-balance recheck still gates every seed.
+- In the Dwolla sandbox, ACH transfers do not clear on a schedule;
+  the sandbox dashboard's "Process bank transfers" control advances
+  them to `processed` during the proof.
+
 ## API
 - `GET /health` (no auth; gates/caps only)
 - `POST /v1/1-push-and-go` (Bearer operator token + Idempotency-Key header,
@@ -192,13 +282,29 @@ derived sweep key, sweep failed/returned never seeds or pushes,
 sweep settled + Mercury covers = justified seed carrying the Ledger
 evidence (hash verified), withdrawal UNKNOWN blocks the worker and
 is never resent, definite 4xx = REJECTED, and the Ledger client
-against the documented endpoints only. 27 tests.
+against the documented endpoints only. The Dwolla rail adds: new
+gates default off and the command refused while they are off, token
+fetch (a token failure is a pre-write Refusal, never UNKNOWN),
+funding-source creation from a Plaid processor token, debit
+initiation carrying the derived pull Idempotency-Key, replay with
+no second debit, credit UNKNOWN blocking the worker and never
+resent, definite 4xx = REJECTED, a failed/cancelled debit and a
+failed credit never seeding or pushing, Dwolla balance short = no
+credit/no seed, credit gate off = read-only tracking, and one
+end-to-end mock worker cycle (debit processed -> credit processed
+-> justified seed carrying the Dwolla evidence, hash verified ->
+one push). 40 tests.
 
 ## Go-live inputs (each its own exact approval)
 Plaid Transfer production ACH-debit approval and sandbox proof, Link
 enrollment of Meg's own account with recorded Nacha consent, host-only
 credentials/IDs/SEC class, Mercury Send Money token + IP whitelist,
 Ledger sweep procedure, deployment and cost, then Meg's exact approval
-naming gates, caps, amount and idempotency key. Intended later transfer
+naming gates, caps, amount and idempotency key. For the Dwolla rail
+instead: Meg's own Dwolla sandbox signup and sandbox proof, the
+sales-led Dwolla production agreement, Plaid Auth production approval
+(already in the submitted request), the Dwolla integration enabled in
+the Plaid Dashboard, host-only Dwolla credentials/IDs, then the same
+exact go-live approval. Intended later transfer
 remains $2,000 exact to Chase ••9804 with a $2,500 cap only by that
 later approval; confirm received-amount vs total debit first.

@@ -28,7 +28,7 @@ from datetime import datetime, timezone
 from .errors import ProviderAmbiguous, ProviderDefinite, Refusal
 from .mercury import balance_cents, exposed_last4
 
-SETTLED = {"settled", "funds_available"}
+SETTLED = {"settled", "funds_available", "processed"}  # "processed" = Dwolla's settled
 RETURNED = {"returned", "failed", "cancelled"}
 
 def derive_key(master_key, leg):
@@ -37,12 +37,20 @@ def derive_key(master_key, leg):
     return hashlib.sha256(f"1-push-and-go:{leg}:{master_key}".encode()).hexdigest()[:50]
 
 class Injector:
-    def __init__(self, cfg, store, mercury, plaid=None, ledger=None):
+    def __init__(self, cfg, store, mercury, plaid=None, ledger=None, dwolla=None):
         self.cfg = cfg; self.store = store; self.mercury = mercury; self.plaid = plaid
         self.ledger = ledger  # Plaid Ledger client for the worker's Ledger stage
+        self.dwolla = dwolla  # Dwolla client for the alternative pull rail
+    def _provider_name(self):
+        return "dwolla" if self.cfg.pull_provider == "dwolla" else "plaid"
+    def _provider_for(self, record=None):
+        name = (record or {}).get("pull_provider") or self._provider_name()
+        return self.dwolla if name == "dwolla" else self.plaid
     def _hash(self, amount_cents):
         raw = json.dumps({"amount_cents": amount_cents, "method": self.cfg.private_push_method,
+          "provider": self._provider_name(),
           "pull_account": self.cfg.plaid_account_id, "consent": self.cfg.ach_authorization_ref,
+          "dwolla_source": self.cfg.dwolla_funding_source_id or self.cfg.dwolla_customer_id,
           "source": self.cfg.mercury_source_account_id, "recipient": self.cfg.mercury_own_recipient_id},
           sort_keys=True, separators=(",", ":")).encode()
         return hashlib.sha256(raw).hexdigest()
@@ -52,7 +60,9 @@ class Injector:
                    "pull_idempotency_key", "push_idempotency_key", "pull_transaction_id",
                    "pull_status", "sweep_reference", "unknown_stage", "settled_observed_at",
                    "ledger_available_cents", "ledger_observed_at", "ledger_sweep_id",
-                   "ledger_sweep_status",
+                   "ledger_sweep_status", "pull_provider",
+                   "dwolla_balance_cents", "dwolla_observed_at", "dwolla_credit_id",
+                   "dwolla_credit_status",
                    "provider_transaction_id", "provider_status", "error", "created_date")},
                 "seed": self.store.get_seed(r["idempotency_key"])}
     def seed(self, *a, **k):
@@ -91,28 +101,49 @@ class Injector:
         key = str(idempotency_key); request_hash = self._hash(amount_cents)
         existing = self.store.get(key)
         if existing: return self._replay(existing, request_hash)
-        if not self.cfg.enabled: raise Refusal("disabled", "1 Push and Go gate is OFF", 403)
-        if not self.cfg.ach_pull_enabled: raise Refusal("pull_disabled", "ACH pull gate is OFF", 403)
+        provider_name = self._provider_name()
+        if self.cfg.pull_provider not in {"plaid", "dwolla"}:
+            raise Refusal("invalid_provider", "PULL_PROVIDER must be 'plaid' or 'dwolla'", 500)
+        if provider_name == "dwolla":
+            if not self.cfg.dwolla_enabled: raise Refusal("disabled", "Dwolla rail gate is OFF", 403)
+            if not self.cfg.dwolla_pull_enabled: raise Refusal("pull_disabled", "Dwolla pull gate is OFF", 403)
+        else:
+            if not self.cfg.enabled: raise Refusal("disabled", "1 Push and Go gate is OFF", 403)
+            if not self.cfg.ach_pull_enabled: raise Refusal("pull_disabled", "ACH pull gate is OFF", 403)
         if self.cfg.per_transfer_cap_cents <= 0 or self.cfg.daily_cap_cents <= 0:
             raise Refusal("caps_invalid", "Caps must be positive", 500)
         if amount_cents > self.cfg.per_transfer_cap_cents:
             raise Refusal("per_transfer_cap_exceeded", "Per-transfer cap exceeded")
         if amount_cents > self.cfg.daily_cap_cents:
             raise Refusal("daily_cap_exceeded", "Daily cap exceeded")
-        if not (self.cfg.mercury_api_token and self.cfg.mercury_source_account_id
+        if provider_name == "dwolla":
+            if not (self.cfg.mercury_api_token and self.cfg.mercury_source_account_id
+                    and self.cfg.mercury_own_recipient_id and self.cfg.dwolla_key
+                    and self.cfg.dwolla_secret and self.cfg.dwolla_customer_id
+                    and (self.cfg.dwolla_funding_source_id
+                         or self.cfg.dwolla_plaid_processor_token)
+                    and self.cfg.dwolla_mercury_funding_source_id
+                    and self.cfg.ach_authorization_ref and self.dwolla is not None):
+                raise Refusal("binding_missing", "Host Dwolla pull/push binding or recorded ACH consent is not configured", 500)
+        elif not (self.cfg.mercury_api_token and self.cfg.mercury_source_account_id
                 and self.cfg.mercury_own_recipient_id and self.cfg.plaid_client_id
                 and self.cfg.plaid_secret and self.cfg.plaid_access_token
                 and self.cfg.plaid_account_id and self.cfg.plaid_legal_name
                 and self.cfg.ach_authorization_ref and self.plaid is not None):
             raise Refusal("binding_missing", "Host pull/push binding or recorded ACH consent is not configured", 500)
         self._check_destination()  # never pull toward a wrong/ineligible destination
-        available = self.plaid.available_cents()
-        if available is None:
-            raise Refusal("balance_unavailable", "Authorized account balance unavailable", 502)
-        if available < amount_cents:
-            # Refused before any record or write: the same key may be
-            # presented again when Meg's authorized account has the money.
-            raise Refusal("insufficient_balance", "Authorized account balance is below the command amount; nothing pulled or pushed")
+        provider = self._provider_for()
+        if provider_name == "plaid":
+            available = provider.available_cents()
+            if available is None:
+                raise Refusal("balance_unavailable", "Authorized account balance unavailable", 502)
+            if available < amount_cents:
+                # Refused before any record or write: the same key may be
+                # presented again when Meg's authorized account has the money.
+                raise Refusal("insufficient_balance", "Authorized account balance is below the command amount; nothing pulled or pushed")
+        # Dwolla rail: no pre-pull balance check exists (Dwolla cannot read
+        # the external account's balance). An underfunded debit returns as
+        # a failed transfer -> PULL_RETURNED; it never seeds or pushes.
         record = {"idempotency_key": key, "request_hash": request_hash, "amount_cents": amount_cents,
           "method": self.cfg.private_push_method, "state": "PULL_SUBMITTING",
           "destination_last4": self.cfg.expected_destination_last4,
@@ -122,6 +153,10 @@ class Injector:
           "ledger_available_cents": None, "ledger_observed_at": None,
           "ledger_sweep_id": None, "ledger_sweep_status": None,
           "ledger_sweep_idempotency_key": None,
+          "pull_provider": provider_name,
+          "dwolla_balance_cents": None, "dwolla_observed_at": None,
+          "dwolla_credit_id": None, "dwolla_credit_status": None,
+          "dwolla_credit_idempotency_key": None,
           "unknown_stage": None, "provider_transaction_id": None, "provider_status": None,
           "error": None, "created_date": datetime.now(timezone.utc).date().isoformat(),
           "settled_observed_at": None, "claim_owner": None, "claim_expires_at": None,
@@ -130,8 +165,8 @@ class Injector:
         if not created: return self._replay(record, request_hash)
         self.store.audit("pull_submitting", key, record["pull_idempotency_key"])
         try:
-            result = self.plaid.pull(amount_cents=amount_cents,
-                                     idempotency_key=record["pull_idempotency_key"])
+            result = provider.pull(amount_cents=amount_cents,
+                                   idempotency_key=record["pull_idempotency_key"])
         except ProviderDefinite as e:
             r = self.store.update(key, state="REJECTED", error=str(e)[:300])
             self.store.audit("pull_rejected", key, str(e)[:200]); return self.public(r)
@@ -141,11 +176,13 @@ class Injector:
         r = self.store.update(key, state="PULL_PENDING", error=None, **result)
         self.store.audit("pull_pending", key, result["pull_status"]); return self.public(r)
     def poll_settlement(self, r):
-        """Read-only settlement evidence for a PULL_PENDING record."""
+        """Read-only settlement evidence for a PULL_PENDING record, read
+        from the record's own pull provider (Plaid Transfer or Dwolla)."""
         key = r["idempotency_key"]
-        evidence = (self.plaid.pull_evidence(r["pull_transaction_id"])
-                    if hasattr(self.plaid, "pull_evidence")
-                    else {"pull_status": self.plaid.pull_status(r["pull_transaction_id"])})
+        provider = self._provider_for(r)
+        evidence = (provider.pull_evidence(r["pull_transaction_id"])
+                    if hasattr(provider, "pull_evidence")
+                    else {"pull_status": provider.pull_status(r["pull_transaction_id"])})
         status = evidence["pull_status"]
         if status in RETURNED:
             r = self.store.update(key, state="PULL_RETURNED", pull_status=status,
@@ -184,7 +221,9 @@ class Injector:
         r = self.store.get(key)
         if not r or r["state"] != "SEEDED" or not self.store.get_seed(key):
             return r  # no justified seed, no push -- ever
-        if not (self.cfg.enabled and self.cfg.push_enabled):
+        master_on = (self.cfg.dwolla_enabled if r.get("pull_provider") == "dwolla"
+                     else self.cfg.enabled)
+        if not (master_on and self.cfg.push_enabled):
             return r
         account = self._check_destination()
         if balance_cents(account) < r["amount_cents"]:

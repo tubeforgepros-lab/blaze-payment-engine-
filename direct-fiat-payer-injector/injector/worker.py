@@ -38,6 +38,19 @@ blindly resent; a definite 4xx rejection is recorded REJECTED. With
 orchestration off, behavior is exactly the manual sweep-reference path
 above.
 
+DWOLLA RAIL (pull provider "dwolla", gates DWOLLA_ENABLED and
+DWOLLA_PULL_ENABLED, both default OFF): for a record pulled through
+Dwolla, the sweep stage above is replaced by the Dwolla credit stage
+(injector/dwolla.py): the processed debit sits in Meg's Dwolla
+balance, so the worker reads that balance, makes ONE Dwolla transfer
+from the balance to the external funding source holding her Mercury
+account details (credit key derived from the master key), tracks it
+read-only to "processed", and uses the credit transfer id as the
+seed's sweep reference -- then the same real-Mercury-balance recheck
+gates the seed, exactly as on every rail. A failed/cancelled credit
+never seeds or pushes; an ambiguous credit outcome blocks the worker
+in UNKNOWN (stage "dwolla_credit") and is never blindly resent.
+
 The justification record carries the master and derived keys, provider
 transfer id, amount, settled status and timestamp (provider's if it
 exposes one, otherwise when settlement was observed), sweep reference,
@@ -61,6 +74,7 @@ import threading
 from datetime import datetime, timedelta, timezone
 
 from .core import derive_key
+from .dwolla import CREDIT_DONE, CREDIT_FAILED
 from .errors import ProviderAmbiguous, ProviderDefinite, Refusal
 from .ledger import SWEEP_DONE, SWEEP_FAILED
 from .mercury import balance_cents
@@ -90,6 +104,9 @@ class SeederWorker:
                 "seeder_enabled": self.cfg.seeder_enabled,
                 "ledger_orchestration_enabled": self.cfg.ledger_orchestration_enabled,
                 "ledger_sweep_enabled": self.cfg.ledger_sweep_enabled,
+                "pull_provider": self.cfg.pull_provider,
+                "dwolla_enabled": self.cfg.dwolla_enabled,
+                "dwolla_pull_enabled": self.cfg.dwolla_pull_enabled,
                 "owner": self.owner, "stopped": self.stop_event.is_set(),
                 **self._status}
 
@@ -154,11 +171,73 @@ class SeederWorker:
         self.store.audit("ledger_sweep_initiated", key, res["sweep_id"])
         return r
 
+    def _dwolla_stage(self, r, now):
+        """Dwolla credit stage for one PULL_SETTLED Dwolla record: the
+        debit is processed and the money sits in Meg's Dwolla balance.
+        Returns the record; seeding is allowed only when this leaves a
+        completed credit (dwolla_credit_id + processed status, its id
+        recorded as the sweep reference) on it. The credit write is
+        gated by DWOLLA_PULL_ENABLED (the Dwolla rail's write gate);
+        with it off the stage is read-only tracking. Read failures
+        raise Refusal (the cycle holds and backs off, no write)."""
+        dwolla = self.inj.dwolla
+        key = r["idempotency_key"]
+        if dwolla is None:
+            return r  # Dwolla rail selected but no client configured: hold
+        bal = dwolla.balance()  # read-only tracking, always first
+        r = self.store.update(key, dwolla_balance_cents=bal["available_cents"],
+                              dwolla_observed_at=now.isoformat())
+        if bal["available_cents"] < r["amount_cents"]:
+            self.store.audit("dwolla_waiting_available", key,
+                             f"available={bal['available_cents']}")
+            return r  # settled amount not yet in the Dwolla balance
+        if r.get("dwolla_credit_id"):
+            ev = dwolla.credit_status(r["dwolla_credit_id"])  # read-only
+            r = self.store.update(key, dwolla_credit_status=ev["credit_status"])
+            if ev["credit_status"] in CREDIT_FAILED:
+                self.store.audit("dwolla_credit_failed", key, ev["credit_status"])
+                r = self.store.update(
+                    key, error=f"Dwolla credit to Mercury {ev['credit_status']}; never seeded or pushed")
+            elif ev["credit_status"] in CREDIT_DONE and not r.get("sweep_reference"):
+                r = self.store.update(key, sweep_reference=r["dwolla_credit_id"])
+                self.store.audit("dwolla_credit_processed", key, r["dwolla_credit_id"])
+            return r
+        if not self.cfg.dwolla_pull_enabled:
+            return r  # read-only tracking only; the write has its gate
+        credit_key = derive_key(key, "credit")
+        r = self.store.update(key, dwolla_credit_idempotency_key=credit_key)
+        self.store.audit("dwolla_credit_submitting", key, credit_key)
+        try:
+            res = dwolla.credit_to_mercury(amount_cents=r["amount_cents"],
+                                           idempotency_key=credit_key)
+        except ProviderDefinite as e:
+            r = self.store.update(key, state="REJECTED", error=str(e)[:300])
+            self.store.audit("dwolla_credit_rejected", key, str(e)[:200]); return r
+        except ProviderAmbiguous as e:
+            r = self.store.update(key, state="UNKNOWN", unknown_stage="dwolla_credit",
+                                  error=str(e)[:300])
+            self.store.audit("unknown", key, f"dwolla_credit: {str(e)[:200]}"); return r
+        fields = {"dwolla_credit_id": res["credit_id"],
+                  "dwolla_credit_status": res["credit_status"]}
+        if res["credit_status"] in CREDIT_DONE:
+            fields["sweep_reference"] = res["credit_id"]
+        r = self.store.update(key, **fields)
+        self.store.audit("dwolla_credit_initiated", key, res["credit_id"])
+        return r
+
     def _seed(self, r, now):
         """Create the justified seed, or hold. Returns the record."""
         if not self.cfg.seeder_enabled:
             return r  # seeder gate off
-        if self.cfg.ledger_orchestration_enabled:
+        if r.get("pull_provider") == "dwolla":
+            r = self._dwolla_stage(r, now)
+            if r["state"] != "PULL_SETTLED":
+                return r  # UNKNOWN / REJECTED decided inside the stage
+            if not (r.get("dwolla_credit_id")
+                    and r.get("dwolla_credit_status") in CREDIT_DONE
+                    and r.get("sweep_reference")):
+                return r  # Dwolla credit still in flight: no seed yet
+        elif self.cfg.ledger_orchestration_enabled:
             r = self._ledger_stage(r, now)
             if r["state"] != "PULL_SETTLED":
                 return r  # UNKNOWN / REJECTED decided inside the stage
@@ -187,6 +266,10 @@ class SeederWorker:
                 "ledger_observed_at": r.get("ledger_observed_at"),
                 "ledger_sweep_id": r.get("ledger_sweep_id"),
                 "ledger_sweep_status": r.get("ledger_sweep_status"),
+                "dwolla_balance_cents": r.get("dwolla_balance_cents"),
+                "dwolla_observed_at": r.get("dwolla_observed_at"),
+                "dwolla_credit_id": r.get("dwolla_credit_id"),
+                "dwolla_credit_status": r.get("dwolla_credit_status"),
                 "created_at": now.isoformat()}
         seed["justification_hash"] = justification_hash(seed)
         seed, created = self.store.insert_seed(seed)

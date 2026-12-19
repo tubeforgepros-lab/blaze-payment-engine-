@@ -38,6 +38,21 @@ class Config:
                                         # with the Ledger (Dashboard-configured);
                                         # the intended destination is Mercury
     plaid_ledger_withdraw_network: str="ach"  # ach | same-day-ach (docs)
+    # Pull-provider selection: "plaid" (Plaid Transfer, default) or
+    # "dwolla" (Plaid Auth + Dwolla alternative rail). Host-only.
+    pull_provider: str="plaid"
+    # Dwolla pull rail (Plaid Auth + Dwolla), host-only
+    dwolla_enabled: bool=False          # Dwolla rail master gate
+    dwolla_pull_enabled: bool=False     # Dwolla rail may write (debit + credit legs)
+    dwolla_key: str=""
+    dwolla_secret: str=""
+    dwolla_env: str="sandbox"           # sandbox | production
+    dwolla_customer_id: str=""          # Meg's Business Verified Customer
+    dwolla_funding_source_id: str=""    # her bank funding source (enrollment)
+    dwolla_plaid_processor_token: str=""  # ...or create that source from this
+                                        # Plaid Auth processor token instead
+    dwolla_balance_funding_source_id: str=""  # blank = resolved from the Customer
+    dwolla_mercury_funding_source_id: str=""  # external source w/ Mercury details
     operator_api_token: str=""
     database_url: str=""
     allow_inmemory_store: bool=False
@@ -75,6 +90,17 @@ class Config:
             plaid_ledger_id=os.getenv("PLAID_LEDGER_ID",""),
             plaid_sweep_funding_account_id=os.getenv("PLAID_SWEEP_FUNDING_ACCOUNT_ID",""),
             plaid_ledger_withdraw_network=os.getenv("PLAID_LEDGER_WITHDRAW_NETWORK","ach").strip().lower(),
+            pull_provider=os.getenv("PULL_PROVIDER","plaid").strip().lower(),
+            dwolla_enabled=_bool(os.getenv("DWOLLA_ENABLED","false")),
+            dwolla_pull_enabled=_bool(os.getenv("DWOLLA_PULL_ENABLED","false")),
+            dwolla_key=os.getenv("DWOLLA_KEY",""),
+            dwolla_secret=os.getenv("DWOLLA_SECRET",""),
+            dwolla_env=os.getenv("DWOLLA_ENV","sandbox").strip().lower(),
+            dwolla_customer_id=os.getenv("DWOLLA_CUSTOMER_ID",""),
+            dwolla_funding_source_id=os.getenv("DWOLLA_FUNDING_SOURCE_ID",""),
+            dwolla_plaid_processor_token=os.getenv("DWOLLA_PLAID_PROCESSOR_TOKEN",""),
+            dwolla_balance_funding_source_id=os.getenv("DWOLLA_BALANCE_FUNDING_SOURCE_ID",""),
+            dwolla_mercury_funding_source_id=os.getenv("DWOLLA_MERCURY_FUNDING_SOURCE_ID",""),
             operator_api_token=os.getenv("OPERATOR_API_TOKEN",""),
             database_url=os.getenv("DATABASE_URL",""),
             allow_inmemory_store=_bool(os.getenv("ALLOW_INMEMORY_STORE","false")),

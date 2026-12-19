@@ -24,14 +24,20 @@ FIELDS = ("idempotency_key", "request_hash", "amount_cents", "method", "state",
           "next_attempt_at", "attempts",
           "ledger_available_cents", "ledger_observed_at",
           "ledger_sweep_id", "ledger_sweep_status",
-          "ledger_sweep_idempotency_key")
+          "ledger_sweep_idempotency_key",
+          "pull_provider",
+          "dwolla_balance_cents", "dwolla_observed_at",
+          "dwolla_credit_id", "dwolla_credit_status",
+          "dwolla_credit_idempotency_key")
 SEED_FIELDS = ("master_key", "pull_idempotency_key", "push_idempotency_key",
                "pull_transaction_id", "amount_cents", "settled_status",
                "settled_observed_at", "sweep_reference",
                "mercury_available_cents", "balance_observed_at",
                "reason_code", "justification_hash", "created_at",
                "ledger_available_cents", "ledger_observed_at",
-               "ledger_sweep_id", "ledger_sweep_status")
+               "ledger_sweep_id", "ledger_sweep_status",
+               "dwolla_balance_cents", "dwolla_observed_at",
+               "dwolla_credit_id", "dwolla_credit_status")
 
 
 def _check_insert(records, record, daily_cap):
@@ -150,10 +156,14 @@ class PostgresStore:
                         "unknown_stage", "settled_observed_at", "claim_owner",
                         "claim_expires_at", "next_attempt_at",
                         "ledger_observed_at", "ledger_sweep_id",
-                        "ledger_sweep_status", "ledger_sweep_idempotency_key"):
+                        "ledger_sweep_status", "ledger_sweep_idempotency_key",
+                        "pull_provider", "dwolla_observed_at",
+                        "dwolla_credit_id", "dwolla_credit_status",
+                        "dwolla_credit_idempotency_key"):
                 c.execute(f"ALTER TABLE injections ADD COLUMN IF NOT EXISTS {col} TEXT")
             c.execute("ALTER TABLE injections ADD COLUMN IF NOT EXISTS attempts BIGINT NOT NULL DEFAULT 0")
             c.execute("ALTER TABLE injections ADD COLUMN IF NOT EXISTS ledger_available_cents BIGINT")
+            c.execute("ALTER TABLE injections ADD COLUMN IF NOT EXISTS dwolla_balance_cents BIGINT")
             c.execute("""CREATE TABLE IF NOT EXISTS injection_audit(
               id BIGSERIAL PRIMARY KEY, event TEXT NOT NULL, idempotency_key TEXT,
               detail TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now())""")
@@ -168,7 +178,11 @@ class PostgresStore:
             for col, typ in (("ledger_available_cents", "BIGINT"),
                              ("ledger_observed_at", "TEXT"),
                              ("ledger_sweep_id", "TEXT"),
-                             ("ledger_sweep_status", "TEXT")):
+                             ("ledger_sweep_status", "TEXT"),
+                             ("dwolla_balance_cents", "BIGINT"),
+                             ("dwolla_observed_at", "TEXT"),
+                             ("dwolla_credit_id", "TEXT"),
+                             ("dwolla_credit_status", "TEXT")):
                 c.execute(f"ALTER TABLE justified_seeds ADD COLUMN IF NOT EXISTS {col} {typ}")
 
     @staticmethod

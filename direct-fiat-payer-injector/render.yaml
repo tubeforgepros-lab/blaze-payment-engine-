@@ -61,6 +61,28 @@ services:
         sync: false
       - key: ACH_AUTHORIZATION_REF
         sync: false
+      - key: PULL_PROVIDER
+        sync: false
+      - key: DWOLLA_ENABLED
+        value: "false"
+      - key: DWOLLA_PULL_ENABLED
+        value: "false"
+      - key: DWOLLA_KEY
+        sync: false
+      - key: DWOLLA_SECRET
+        sync: false
+      - key: DWOLLA_ENV
+        sync: false
+      - key: DWOLLA_CUSTOMER_ID
+        sync: false
+      - key: DWOLLA_FUNDING_SOURCE_ID
+        sync: false
+      - key: DWOLLA_PLAID_PROCESSOR_TOKEN
+        sync: false
+      - key: DWOLLA_BALANCE_FUNDING_SOURCE_ID
+        sync: false
+      - key: DWOLLA_MERCURY_FUNDING_SOURCE_ID
+        sync: false
 databases:
   - name: one-push-and-go-db
     plan: basic-256mb
