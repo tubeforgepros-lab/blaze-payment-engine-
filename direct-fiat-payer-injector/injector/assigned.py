@@ -7,10 +7,12 @@ bound to that assigned account is what pushes the money.
     only (provider, provider customer/account id, funding-source id,
     status, timestamps). For Dwolla it is the TubeForge Digital
     Verified Customer plus its funding source; for Plaid it is the
-    authorized linked account slot.
+    authorized linked account slot; for Straddle it is Meg's own
+    Straddle Customer plus her paykey (the store holds the paykey id).
   - The rail token itself lives ONLY in private host config: Dwolla's
     key/secret (the client fetches, caches and refreshes the OAuth
-    access token) or Plaid's access token for the linked account.
+    access token), Plaid's access token for the linked account, or
+    Straddle's API key plus the paykey token value.
     Token values are never hardcoded, logged, stored in the database
     or returned; status surfaces answer only whether a binding is
     configured (bool).
@@ -38,7 +40,7 @@ from datetime import datetime, timezone
 from .errors import ProviderAmbiguous, ProviderDefinite, Refusal
 
 ACTIVE_STATUSES = {"active", "verified"}
-PROVIDERS = ("dwolla", "plaid")
+PROVIDERS = ("dwolla", "plaid", "straddle")
 
 
 def _now():
@@ -46,9 +48,9 @@ def _now():
 
 
 class AssignedAccountPusher:
-    def __init__(self, cfg, store, dwolla=None, plaid=None):
+    def __init__(self, cfg, store, dwolla=None, plaid=None, straddle=None):
         self.cfg = cfg; self.store = store
-        self._clients = {"dwolla": dwolla, "plaid": plaid}
+        self._clients = {"dwolla": dwolla, "plaid": plaid, "straddle": straddle}
 
     # -- binding / account state (booleans and identifiers only) ----------
     def client_for(self, provider):
@@ -66,6 +68,8 @@ class AssignedAccountPusher:
         if provider == "plaid":
             return bool(self.cfg.plaid_client_id and self.cfg.plaid_secret
                         and self.cfg.plaid_access_token)
+        if provider == "straddle":
+            return bool(self.cfg.straddle_api_key)
         return False
 
     def get_account(self, provider):
@@ -84,7 +88,7 @@ class AssignedAccountPusher:
                                 idempotency_key):
         if provider not in PROVIDERS:
             raise Refusal("invalid_provider",
-                          "Assigned account provider must be 'dwolla' or 'plaid'", 500)
+                          "Assigned account provider must be 'dwolla', 'plaid' or 'straddle'", 500)
         if not self.cfg.assigned_account_enabled:
             raise Refusal("assigned_account_disabled",
                           "Assigned account gate is OFF", 403)
@@ -126,8 +130,9 @@ class AssignedAccountPusher:
             raise Refusal("not_seeded",
                           "Push requires a justified seed from settled funds", 409)
         provider = record.get("pull_provider") or "plaid"
-        master_on = (self.cfg.dwolla_enabled if provider == "dwolla"
-                     else self.cfg.enabled)
+        master_on = {"dwolla": self.cfg.dwolla_enabled,
+                     "straddle": self.cfg.straddle_enabled}.get(
+                         provider, self.cfg.enabled)
         if not master_on:
             raise Refusal("disabled", "1 Push and Go gate is OFF", 403)
         if not self.cfg.assigned_account_enabled:

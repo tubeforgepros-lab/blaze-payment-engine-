@@ -51,6 +51,19 @@ gates the seed, exactly as on every rail. A failed/cancelled credit
 never seeds or pushes; an ambiguous credit outcome blocks the worker
 in UNKNOWN (stage "dwolla_credit") and is never blindly resent.
 
+STRADDLE RAIL (pull provider "straddle", gates STRADDLE_ENABLED and
+STRADDLE_PULL_ENABLED, both default OFF): for a record pulled through
+Straddle, the sweep stage is the Straddle funding-event stage
+(injector/straddle.py) -- read-only, because Straddle generates the
+funding event itself: the paid charge settles to Meg's Mercury
+account (Straddle's linked funding account) through a charge_deposit
+funding event, so the worker reads that event (reconciled: the charge
+must be inside the event's payment list), tracks it to "paid", and
+uses the funding event id as the seed's sweep reference -- then the
+same real-Mercury-balance recheck gates the seed, exactly as on every
+rail. A failed/reversed funding event, or a charge reversed before
+funding, never seeds or pushes.
+
 The justification record carries the master and derived keys, provider
 transfer id, amount, settled status and timestamp (provider's if it
 exposes one, otherwise when settlement was observed), sweep reference,
@@ -78,6 +91,7 @@ from .dwolla import CREDIT_DONE, CREDIT_FAILED
 from .errors import ProviderAmbiguous, ProviderDefinite, Refusal
 from .ledger import SWEEP_DONE, SWEEP_FAILED
 from .mercury import balance_cents
+from .straddle import FUNDING_DONE, FUNDING_FAILED
 
 REASON = "SETTLED_ACH_PULL_SWEEP_AND_BALANCE_CONFIRMED"
 
@@ -107,6 +121,8 @@ class SeederWorker:
                 "pull_provider": self.cfg.pull_provider,
                 "dwolla_enabled": self.cfg.dwolla_enabled,
                 "dwolla_pull_enabled": self.cfg.dwolla_pull_enabled,
+                "straddle_enabled": self.cfg.straddle_enabled,
+                "straddle_pull_enabled": self.cfg.straddle_pull_enabled,
                 "owner": self.owner, "stopped": self.stop_event.is_set(),
                 **self._status}
 
@@ -225,11 +241,56 @@ class SeederWorker:
         self.store.audit("dwolla_credit_initiated", key, res["credit_id"])
         return r
 
+    def _straddle_stage(self, r, now):
+        """Straddle funding-event stage for one PULL_SETTLED Straddle
+        record: the charge is paid, and Straddle settles it to Meg's
+        Mercury account through a charge_deposit funding event.
+        Read-only -- Straddle generates the funding event itself, so
+        there is no stage write and no stage gate beyond the rail's.
+        Returns the record; seeding is allowed only when this leaves a
+        completed funding event (straddle_funding_event_id + paid
+        status, its id recorded as the sweep reference) on it. Read
+        failures raise Refusal (the cycle holds and backs off)."""
+        straddle = self.inj.straddle
+        key = r["idempotency_key"]
+        if straddle is None:
+            return r  # Straddle rail selected but no client configured: hold
+        ev = straddle.funding_evidence(r["pull_transaction_id"])  # read-only
+        fields = {"straddle_funding_observed_at": now.isoformat()}
+        if ev.get("funding_event_id"):
+            fields["straddle_funding_event_id"] = ev["funding_event_id"]
+            fields["straddle_funding_status"] = ev["funding_status"]
+        r = self.store.update(key, **fields)
+        status = ev.get("funding_status")
+        if status in FUNDING_FAILED:
+            self.store.audit("straddle_funding_failed", key, status)
+            r = self.store.update(
+                key, error=f"Straddle funding event {status}; never seeded or pushed")
+        elif status in FUNDING_DONE and not r.get("sweep_reference"):
+            r = self.store.update(key, sweep_reference=r["straddle_funding_event_id"])
+            self.store.audit("straddle_funding_paid", key,
+                             r["straddle_funding_event_id"])
+        elif (not ev.get("funding_event_id")
+                and ev.get("charge_status") in FUNDING_FAILED):
+            self.store.audit("straddle_charge_unfunded_failed", key,
+                             ev["charge_status"])
+            r = self.store.update(
+                key, error=f"Straddle charge {ev['charge_status']} before funding; never seeded or pushed")
+        return r
+
     def _seed(self, r, now):
         """Create the justified seed, or hold. Returns the record."""
         if not self.cfg.seeder_enabled:
             return r  # seeder gate off
-        if r.get("pull_provider") == "dwolla":
+        if r.get("pull_provider") == "straddle":
+            r = self._straddle_stage(r, now)
+            if r["state"] != "PULL_SETTLED":
+                return r  # (the stage itself never changes state)
+            if not (r.get("straddle_funding_event_id")
+                    and r.get("straddle_funding_status") in FUNDING_DONE
+                    and r.get("sweep_reference")):
+                return r  # funding event still in flight: no seed yet
+        elif r.get("pull_provider") == "dwolla":
             r = self._dwolla_stage(r, now)
             if r["state"] != "PULL_SETTLED":
                 return r  # UNKNOWN / REJECTED decided inside the stage
@@ -270,6 +331,9 @@ class SeederWorker:
                 "dwolla_observed_at": r.get("dwolla_observed_at"),
                 "dwolla_credit_id": r.get("dwolla_credit_id"),
                 "dwolla_credit_status": r.get("dwolla_credit_status"),
+                "straddle_funding_event_id": r.get("straddle_funding_event_id"),
+                "straddle_funding_status": r.get("straddle_funding_status"),
+                "straddle_funding_observed_at": r.get("straddle_funding_observed_at"),
                 "created_at": now.isoformat()}
         seed["justification_hash"] = justification_hash(seed)
         seed, created = self.store.insert_seed(seed)

@@ -87,6 +87,22 @@ services:
         value: "false"
       - key: DWOLLA_PUSH_DESTINATION_FUNDING_SOURCE_ID
         sync: false
+      - key: STRADDLE_ENABLED
+        value: "false"
+      - key: STRADDLE_PULL_ENABLED
+        value: "false"
+      - key: STRADDLE_API_KEY
+        sync: false
+      - key: STRADDLE_ENV
+        sync: false
+      - key: STRADDLE_CUSTOMER_ID
+        sync: false
+      - key: STRADDLE_PAYKEY
+        sync: false
+      - key: STRADDLE_CONSENT_TYPE
+        sync: false
+      - key: STRADDLE_DEVICE_IP
+        sync: false
 databases:
   - name: one-push-and-go-db
     plan: basic-256mb

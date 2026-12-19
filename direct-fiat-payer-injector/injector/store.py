@@ -28,7 +28,9 @@ FIELDS = ("idempotency_key", "request_hash", "amount_cents", "method", "state",
           "pull_provider",
           "dwolla_balance_cents", "dwolla_observed_at",
           "dwolla_credit_id", "dwolla_credit_status",
-          "dwolla_credit_idempotency_key")
+          "dwolla_credit_idempotency_key",
+          "straddle_funding_event_id", "straddle_funding_status",
+          "straddle_funding_observed_at")
 ASSIGNED_FIELDS = ("provider", "provider_customer_id", "funding_source_id",
                    "status", "created_at", "updated_at")
 SEED_FIELDS = ("master_key", "pull_idempotency_key", "push_idempotency_key",
@@ -39,7 +41,9 @@ SEED_FIELDS = ("master_key", "pull_idempotency_key", "push_idempotency_key",
                "ledger_available_cents", "ledger_observed_at",
                "ledger_sweep_id", "ledger_sweep_status",
                "dwolla_balance_cents", "dwolla_observed_at",
-               "dwolla_credit_id", "dwolla_credit_status")
+               "dwolla_credit_id", "dwolla_credit_status",
+               "straddle_funding_event_id", "straddle_funding_status",
+               "straddle_funding_observed_at")
 
 
 def _check_insert(records, record, daily_cap):
@@ -174,7 +178,9 @@ class PostgresStore:
                         "ledger_sweep_status", "ledger_sweep_idempotency_key",
                         "pull_provider", "dwolla_observed_at",
                         "dwolla_credit_id", "dwolla_credit_status",
-                        "dwolla_credit_idempotency_key"):
+                        "dwolla_credit_idempotency_key",
+                        "straddle_funding_event_id", "straddle_funding_status",
+                        "straddle_funding_observed_at"):
                 c.execute(f"ALTER TABLE injections ADD COLUMN IF NOT EXISTS {col} TEXT")
             c.execute("ALTER TABLE injections ADD COLUMN IF NOT EXISTS attempts BIGINT NOT NULL DEFAULT 0")
             c.execute("ALTER TABLE injections ADD COLUMN IF NOT EXISTS ledger_available_cents BIGINT")
@@ -201,7 +207,10 @@ class PostgresStore:
                              ("dwolla_balance_cents", "BIGINT"),
                              ("dwolla_observed_at", "TEXT"),
                              ("dwolla_credit_id", "TEXT"),
-                             ("dwolla_credit_status", "TEXT")):
+                             ("dwolla_credit_status", "TEXT"),
+                             ("straddle_funding_event_id", "TEXT"),
+                             ("straddle_funding_status", "TEXT"),
+                             ("straddle_funding_observed_at", "TEXT")):
                 c.execute(f"ALTER TABLE justified_seeds ADD COLUMN IF NOT EXISTS {col} {typ}")
 
     @staticmethod

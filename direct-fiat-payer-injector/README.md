@@ -10,6 +10,7 @@ Defaults shipped: **all gates OFF** (`DIRECT_INJECTOR_ENABLED`,
 `ACH_PULL_ENABLED`, `PUSH_ENABLED`, `WORKER_ENABLED`,
 `SEEDER_ENABLED`, `LEDGER_ORCHESTRATION_ENABLED`,
 `LEDGER_SWEEP_ENABLED`, `DWOLLA_ENABLED`, `DWOLLA_PULL_ENABLED`,
+`STRADDLE_ENABLED`, `STRADDLE_PULL_ENABLED`,
 `ASSIGNED_ACCOUNT_ENABLED` all false), $1 (100 cents)
 per-transfer and daily caps. Mock-tested only; no provider call,
 deployment, enablement or money movement has happened with this build.
@@ -249,6 +250,91 @@ Honest limits:
   the sandbox dashboard's "Process bank transfers" control advances
   them to `processed` during the proof.
 
+## Straddle alternative pull rail (default OFF)
+
+A third selectable pull provider: **Quiltt + Straddle**
+(`PULL_PROVIDER=straddle`, client in `injector/straddle.py`).
+Quiltt links and verifies Meg's bank account and issues a Straddle
+processor token; Straddle's Bridge API turns that token into a
+PAYKEY -- the reusable token binding her verified identity to her
+bank account -- and Straddle originates both charges (pull) and
+payouts (push) on that paykey. Straddle expressly supports sole
+proprietors, needs no prefunding or minimum balance, and its sandbox
+is self-serve. Everything downstream of the pull -- the authoritative
+worker, the justified seed, the push to Chase ••9804 -- is unchanged.
+Only the pull stage and its settlement evidence differ:
+
+    POST /v1/1-push-and-go     (same command, same master key)
+      -> gates: STRADDLE_ENABLED + STRADDLE_PULL_ENABLED (both
+         default false) instead of the Plaid Transfer gates; same
+         $1 caps, recorded ACH consent, Chase ••9804 binding check
+      -> NO pre-pull balance check: Straddle cannot read the bank
+         account's balance before a charge (see honest limits)
+      -> ONE Straddle charge (pull key as Straddle's Idempotency-Key
+         header AND as the charge's external_id) on Meg's own
+         host-configured paykey. Straddle ORIGINATES the ACH debit
+         itself; Meg never deposits or prefunds anything
+         = PULL_PENDING
+      -> status tracked read-only: created -> scheduled -> pending
+         -> paid = the debit funded; failed / reversed / cancelled
+         = PULL_RETURNED, never seeded or pushed
+
+    Background worker, Straddle stage (replaces the Ledger/Dwolla
+    stage for Straddle records; READ-ONLY -- Straddle generates the
+    funding event itself, so the stage has no write):
+      -> funding-event evidence: the charge_deposit funding event
+         the charge itself references (funding_ids), reconciled by
+         listing the event's payments and confirming this charge is
+         inside it; a bundled deposit for other charges is never
+         accepted as evidence
+      -> the funding event id becomes the seed's sweep reference;
+         the justification also carries the funding event id/status
+      -> real Mercury available balance recheck (Straddle settles
+         charges to Mercury, its linked funding account) -> ONE
+         justified seed -> the existing push, unchanged -- or, with
+         ASSIGNED_ACCOUNT_ENABLED on, the assigned-account push: ONE
+         Straddle payout on the same paykey token binding
+
+Failure semantics are identical to the other legs: definite 4xx =
+`REJECTED`; timeout/409/429/5xx/malformed success on a write =
+blocking `UNKNOWN` (stage `pull` or `push`), never blindly resent --
+the derived Idempotency-Key plus external_id make even a manual
+recovery replay the same Straddle operation. Host-only settings:
+`STRADDLE_API_KEY`, `STRADDLE_ENV` (default `sandbox`),
+`STRADDLE_CUSTOMER_ID` (Meg's own Straddle Customer),
+`STRADDLE_PAYKEY` (the paykey TOKEN value -- a host-only secret; the
+store holds only the paykey id), `STRADDLE_CONSENT_TYPE` (default
+`internet`), `STRADDLE_DEVICE_IP` (blank = not sent).
+
+What is automated vs what remains Meg's / enrollment:
+- Automated here: customer creation, Bridge sessions, paykey
+  creation from a Quiltt (or Plaid) processor token, the charge,
+  status tracking, funding-event reconciliation, and all worker
+  stages.
+- Meg's steps, outside this code: the Straddle account signup and
+  production business verification (she enters EIN/identity details
+  herself on Straddle's page), enabling the Straddle integration in
+  her Quiltt account, linking her Chase account through Quiltt
+  Connector so a processor token can be minted, setting Mercury as
+  Straddle's linked funding account, and placing the sandbox/
+  production API key and the paykey token in host settings herself.
+
+Honest limits:
+- No pre-pull balance check exists on this rail, so an underfunded
+  debit is only known when the charge fails -- the operation then
+  ends PULL_RETURNED and nothing seeds or pushes. The seed still
+  requires the paid funding event plus a real Mercury balance, as
+  on every rail.
+- A Straddle "paid" charge can still reverse afterwards (a return
+  after funding); that is exactly why the charge status alone never
+  seeds -- the funding event plus the Mercury balance recheck gate
+  every seed.
+- Funding events bundle a day's payments into one ACH transfer to
+  Mercury; the reconciliation step (this charge must be inside the
+  event's payment list) is what ties the deposit to this operation.
+- Production requires Straddle's business verification and
+  approval; the sandbox account and keys prove the integration only.
+
 ## Assigned account push (default OFF)
 
 Meg's settled push design, in her terms: **an assigned account is
@@ -337,7 +423,20 @@ no assigned account / no token binding / gates off / over cap (zero
 provider writes), replay with no second push, ambiguous push ->
 UNKNOWN never resent, definite 4xx -> REJECTED, gate off = the
 Mercury push path unchanged, and a Dwolla end-to-end mock cycle
-(debit -> credit -> seed -> assigned push). 60 tests.
+(debit -> credit -> seed -> assigned push). The Straddle rail adds:
+new gates default off and the command refused while they are off,
+cap refusal before any write, charge creation carrying the derived
+pull Idempotency-Key (header and external_id) with integer-cent
+amounts, replay with no second charge, pull UNKNOWN blocking and
+never resent, definite 4xx = REJECTED, a failed/reversed/cancelled
+charge never seeding or pushing, no funding event yet = no seed, a
+failed funding event never seeding or pushing, funding-evidence
+reconciliation (a deposit event not containing this charge is not
+evidence), customer/Bridge-session/paykey-from-Quiltt-token client
+calls, the assigned-account payout through the paykey binding with
+the Mercury push untouched, and one end-to-end mock worker cycle
+(charge paid -> funding event paid -> justified seed carrying the
+Straddle evidence, hash verified -> one push). 76 tests.
 
 ## Go-live inputs (each its own exact approval)
 Plaid Transfer production ACH-debit approval and sandbox proof, Link
@@ -349,6 +448,11 @@ instead: Meg's own Dwolla sandbox signup and sandbox proof, the
 sales-led Dwolla production agreement, Plaid Auth production approval
 (already in the submitted request), the Dwolla integration enabled in
 the Plaid Dashboard, host-only Dwolla credentials/IDs, then the same
-exact go-live approval. Intended later transfer
+exact go-live approval. For the Straddle rail instead: Meg's Straddle
+sandbox proof, Straddle production business verification (Meg enters
+her details herself), the Straddle integration enabled in her Quiltt
+account, Mercury set as Straddle's linked funding account, host-only
+Straddle API key / Customer id / paykey token, then the same exact
+go-live approval. Intended later transfer
 remains $2,000 exact to Chase ••9804 with a $2,500 cap only by that
 later approval; confirm received-amount vs total debit first.

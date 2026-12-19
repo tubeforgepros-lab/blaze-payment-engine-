@@ -57,6 +57,17 @@ class Config:
     dwolla_mercury_funding_source_id: str=""  # external source w/ Mercury details
     dwolla_push_destination_funding_source_id: str=""  # assigned-account push
                                         # destination (Chase ••9804 source)
+    # Straddle pull rail (Quiltt + Straddle), host-only
+    straddle_enabled: bool=False        # Straddle rail master gate
+    straddle_pull_enabled: bool=False   # Straddle rail may write (charge leg)
+    straddle_api_key: str=""
+    straddle_env: str="sandbox"         # sandbox | production
+    straddle_customer_id: str=""        # Meg's own Straddle Customer (herself)
+    straddle_paykey: str=""             # her paykey TOKEN, bound to Chase
+                                        # ••9804; a host-only secret -- the
+                                        # store holds only the paykey id
+    straddle_consent_type: str="internet"  # recorded consent channel (Nacha)
+    straddle_device_ip: str=""          # device IP recorded at consent, if any
     operator_api_token: str=""
     database_url: str=""
     allow_inmemory_store: bool=False
@@ -107,6 +118,14 @@ class Config:
             dwolla_balance_funding_source_id=os.getenv("DWOLLA_BALANCE_FUNDING_SOURCE_ID",""),
             dwolla_mercury_funding_source_id=os.getenv("DWOLLA_MERCURY_FUNDING_SOURCE_ID",""),
             dwolla_push_destination_funding_source_id=os.getenv("DWOLLA_PUSH_DESTINATION_FUNDING_SOURCE_ID",""),
+            straddle_enabled=_bool(os.getenv("STRADDLE_ENABLED","false")),
+            straddle_pull_enabled=_bool(os.getenv("STRADDLE_PULL_ENABLED","false")),
+            straddle_api_key=os.getenv("STRADDLE_API_KEY",""),
+            straddle_env=os.getenv("STRADDLE_ENV","sandbox").strip().lower(),
+            straddle_customer_id=os.getenv("STRADDLE_CUSTOMER_ID",""),
+            straddle_paykey=os.getenv("STRADDLE_PAYKEY",""),
+            straddle_consent_type=os.getenv("STRADDLE_CONSENT_TYPE","internet").strip().lower(),
+            straddle_device_ip=os.getenv("STRADDLE_DEVICE_IP",""),
             operator_api_token=os.getenv("OPERATOR_API_TOKEN",""),
             database_url=os.getenv("DATABASE_URL",""),
             allow_inmemory_store=_bool(os.getenv("ALLOW_INMEMORY_STORE","false")),

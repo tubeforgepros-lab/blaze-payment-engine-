@@ -10,13 +10,14 @@ from injector.ledger import PlaidLedgerClient
 from injector.mercury import MercuryClient
 from injector.plaid import PlaidAchPullClient
 from injector.store import InMemoryStore, PostgresStore
+from injector.straddle import StraddleClient
 from injector.worker import SeederWorker
 
 cfg=Config.from_env()
 if cfg.database_url: store=PostgresStore(cfg.database_url)
 elif cfg.allow_inmemory_store: store=InMemoryStore()
 else: raise SystemExit("DATABASE_URL required (or ALLOW_INMEMORY_STORE=true for local dev only)")
-injector=Injector(cfg,store,MercuryClient(cfg),PlaidAchPullClient(cfg),PlaidLedgerClient(cfg),dwolla=DwollaPullClient(cfg))
+injector=Injector(cfg,store,MercuryClient(cfg),PlaidAchPullClient(cfg),PlaidLedgerClient(cfg),dwolla=DwollaPullClient(cfg),straddle=StraddleClient(cfg))
 worker=SeederWorker(injector)  # authoritative seeder; gates default OFF
 _hits=defaultdict(deque)
 def rate_ok(ip,limit=10,window=60):
@@ -43,6 +44,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200,{"ok":True,"structure":"1 Push and Go","account":"Chase ••9804","enabled":cfg.enabled,"ach_pull_enabled":cfg.ach_pull_enabled,"push_enabled":cfg.push_enabled,"worker_enabled":cfg.worker_enabled,"seeder_enabled":cfg.seeder_enabled,
                   "ledger_orchestration_enabled":cfg.ledger_orchestration_enabled,"ledger_sweep_enabled":cfg.ledger_sweep_enabled,
                   "pull_provider":cfg.pull_provider,"dwolla_enabled":cfg.dwolla_enabled,"dwolla_pull_enabled":cfg.dwolla_pull_enabled,
+                  "straddle_enabled":cfg.straddle_enabled,"straddle_pull_enabled":cfg.straddle_pull_enabled,"straddle_configured":injector.straddle_configured(),
                   "assigned_account_configured":injector.assigned_account_configured(),"assigned_account_enabled":cfg.assigned_account_enabled,
                   "per_transfer_cap_cents":cfg.per_transfer_cap_cents,"daily_cap_cents":cfg.daily_cap_cents})
             if not self._auth(): return self._send(401,{"error":"unauthorized"})
