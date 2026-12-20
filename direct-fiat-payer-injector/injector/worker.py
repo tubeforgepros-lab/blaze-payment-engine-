@@ -51,6 +51,16 @@ gates the seed, exactly as on every rail. A failed/cancelled credit
 never seeds or pushes; an ambiguous credit outcome blocks the worker
 in UNKNOWN (stage "dwolla_credit") and is never blindly resent.
 
+DWOLLA SANDBOX MODE (DWOLLA_SANDBOX_MODE, default OFF, sandbox env
+only): for a Dwolla record in sandbox mode, the seed's destination
+recheck and balance evidence resolve against the Dwolla sandbox
+stand-ins instead of production Mercury (the processed credit
+transfer's amount at the verified stand-in destination is the
+evidence), and the push leg runs as a Dwolla transfer between the
+stand-ins (Injector.push_seeded). Production Mercury is never read
+or called. With the flag off, or in the production environment,
+behavior is exactly the Mercury path above.
+
 STRADDLE RAIL (pull provider "straddle", gates STRADDLE_ENABLED and
 STRADDLE_PULL_ENABLED, both default OFF): for a record pulled through
 Straddle, the sweep stage is the Straddle funding-event stage
@@ -308,10 +318,20 @@ class SeederWorker:
                 return r  # Ledger stage still in progress: no seed yet
         elif not r.get("sweep_reference"):
             return r  # Ledger money not swept yet (manual reference path)
-        account = self.inj._check_destination()  # bound Chase ••9804, again
-        available = balance_cents(account)
-        if available < r["amount_cents"]:
-            return r  # sweep not really in Mercury; an unbacked seed is refused
+        if r.get("pull_provider") == "dwolla" and self.inj.dwolla_sandbox_mode():
+            # Sandbox mode: the destination recheck and the balance
+            # evidence resolve against the Dwolla sandbox stand-ins
+            # (the processed credit transfer's amount at the verified
+            # stand-in destination); production Mercury is never read.
+            self.inj._check_destination_sandbox()
+            available = self.inj.sandbox_destination_evidence(r)
+            if available is None or available < r["amount_cents"]:
+                return r  # credit not confirmed at the destination yet
+        else:
+            account = self.inj._check_destination()  # bound Chase ••9804, again
+            available = balance_cents(account)
+            if available < r["amount_cents"]:
+                return r  # sweep not really in Mercury; an unbacked seed is refused
         seed = {"master_key": r["idempotency_key"],
                 "pull_idempotency_key": r["pull_idempotency_key"],
                 "push_idempotency_key": r["push_idempotency_key"],

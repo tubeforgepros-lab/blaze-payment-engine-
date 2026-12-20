@@ -49,6 +49,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200,{"ok":True,"structure":"1 Push and Go","account":"Chase ••9804","enabled":cfg.enabled,"ach_pull_enabled":cfg.ach_pull_enabled,"push_enabled":cfg.push_enabled,"worker_enabled":cfg.worker_enabled,"seeder_enabled":cfg.seeder_enabled,
                   "ledger_orchestration_enabled":cfg.ledger_orchestration_enabled,"ledger_sweep_enabled":cfg.ledger_sweep_enabled,
                   "pull_provider":cfg.pull_provider,"dwolla_enabled":cfg.dwolla_enabled,"dwolla_pull_enabled":cfg.dwolla_pull_enabled,
+                  "dwolla_sandbox_mode":cfg.dwolla_sandbox_mode and cfg.dwolla_env!="production",
                   "straddle_enabled":cfg.straddle_enabled,"straddle_pull_enabled":cfg.straddle_pull_enabled,"straddle_configured":injector.straddle_configured(),
                   "straddle_webhook_enabled":cfg.straddle_webhook_enabled,"straddle_webhook_configured":bool(cfg.straddle_webhook_secret),
                   "assigned_account_configured":injector.assigned_account_configured(),"assigned_account_enabled":cfg.assigned_account_enabled,

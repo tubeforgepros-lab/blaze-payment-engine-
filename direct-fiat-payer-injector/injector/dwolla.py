@@ -50,6 +50,17 @@ the same Dwolla operation). Reads fail as Refusal before any write.
 Dwolla creates answer 201 with an empty body and the new resource URL
 in the Location header; a 201 without one is malformed success.
 Secrets/IDs are host-only env; none appear in code, logs or responses.
+
+SANDBOX MODE (DWOLLA_SANDBOX_MODE, default OFF, sandbox env only):
+for a test-only end-to-end run, a second sandbox Customer and its bank
+funding source stand in for the external Mercury account (wired into
+DWOLLA_MERCURY_FUNDING_SOURCE_ID by the enrollment tool,
+tools/dwolla_sandbox_enroll.py). The destination check and the seed's
+balance evidence then resolve against these Dwolla sandbox objects,
+and sandbox_push() performs the push leg as a Dwolla transfer between
+them -- production Mercury is never called. With the flag off, or in
+the production environment, none of this exists and the Mercury
+binding requirements apply exactly as before.
 """
 import base64, json, socket, time, urllib.error, urllib.parse, urllib.request
 from decimal import Decimal, InvalidOperation
@@ -280,6 +291,110 @@ class DwollaPullClient:
         """Read-only credit evidence for a balance -> Mercury transfer."""
         data = self._transfer(credit_id)
         return {"credit_id": credit_id, "credit_status": data["status"]}
+    def credit_evidence(self, credit_id):
+        """Read-only credit evidence including the amount: status plus
+        the transfer's USD amount in cents (None if unparseable)."""
+        data = self._transfer(credit_id)
+        return {"credit_id": credit_id, "credit_status": data["status"],
+                "amount_cents": _cents((data.get("amount") or {}).get("value"))}
+    # -- read-only resource lookups (enrollment + sandbox mode) -----------
+    def customer(self, customer_id):
+        """Read-only Customer lookup: identifiers + status only."""
+        v = str(customer_id)
+        url = v if v.startswith("http") else f"{self.base}/customers/{v}"
+        data = self._read_json(url)
+        if not isinstance(data, dict) or not data.get("status"):
+            raise Refusal("provider_read_failed",
+                          "Malformed Dwolla customer read", 502)
+        return {"id": _resource_id(
+                    (data.get("_links") or {}).get("self", {}).get("href") or v),
+                "status": data.get("status"), "type": data.get("type")}
+    def funding_source(self, fs_id):
+        """Read-only funding-source lookup: id, status, type, name."""
+        data = self._read_json(self._fs_url(fs_id))
+        if (not isinstance(data, dict) or not data.get("status")
+                or not data.get("type")):
+            raise Refusal("provider_read_failed",
+                          "Malformed Dwolla funding source read", 502)
+        return {"id": _resource_id(
+                    (data.get("_links") or {}).get("self", {}).get("href")
+                    or str(fs_id)),
+                "status": data.get("status"), "type": data.get("type"),
+                "name": data.get("name")}
+    def funding_sources(self, customer_id):
+        """Read-only list of a Customer's funding sources (id/status/
+        type only)."""
+        v = str(customer_id)
+        url = v if v.startswith("http") else f"{self.base}/customers/{v}"
+        data = self._read_json(url + "/funding-sources")
+        items = (data.get("_embedded") or {}).get("funding-sources") or []
+        out = []
+        for fs in items:
+            if isinstance(fs, dict):
+                out.append({"id": _resource_id(
+                                (fs.get("_links") or {}).get("self", {}).get("href")
+                                or fs.get("id")),
+                            "status": fs.get("status"), "type": fs.get("type")})
+        return out
+    def balance_funding_source_id(self, customer_id):
+        """The verified balance funding source id of any Customer
+        (read-only resolution; see _balance_fs_id_for)."""
+        v = str(customer_id)
+        url = v if v.startswith("http") else f"{self.base}/customers/{v}"
+        return self._balance_fs_id_for(url, "")
+    # -- enrollment creates (used by tools/dwolla_sandbox_enroll.py) ------
+    def create_customer(self, payload, *, idempotency_key):
+        """ONE Customer create write. The payload is caller-supplied
+        (enrollment data lives with the operator / the enrollment
+        tool, never in this client). Returns the new Customer id."""
+        return self._created_id(self.base + "/customers", payload,
+                                idempotency_key)
+    def create_bank_funding_source(self, customer_id, *, routing_number,
+                                   account_number, name,
+                                   bank_account_type="checking",
+                                   idempotency_key):
+        """ONE bank funding-source create write on a Customer from raw
+        routing/account numbers. Used ONLY by the sandbox enrollment
+        tool with Dwolla's published sandbox test numbers; the
+        production path creates sources from Plaid processor tokens
+        (create_funding_source) so raw numbers never pass through the
+        service. Returns the new funding source id."""
+        v = str(customer_id)
+        url = v if v.startswith("http") else f"{self.base}/customers/{v}"
+        return self._created_id(url + "/funding-sources", {
+            "routingNumber": routing_number, "accountNumber": account_number,
+            "bankAccountType": bank_account_type, "name": name},
+            idempotency_key)
+    # -- sandbox-mode push leg (test-only end-to-end runs) -----------------
+    def sandbox_push(self, *, amount_cents, idempotency_key):
+        """Sandbox mode ONLY: ONE Dwolla transfer that stands in for
+        the production Mercury -> Chase push. Source = the stand-in
+        external funding source (DWOLLA_MERCURY_FUNDING_SOURCE_ID,
+        which holds the credited funds after the credit leg),
+        destination = Meg's bank funding source
+        (DWOLLA_FUNDING_SOURCE_ID) -- the me-to-me round trip,
+        mirroring production, where the pull source and the Chase
+        destination are both Meg's own accounts. Refuses unless
+        sandbox mode is on AND the environment is sandbox, so it can
+        never fire against production Dwolla or real Mercury."""
+        if self.cfg.dwolla_env == "production" or not self.cfg.dwolla_sandbox_mode:
+            raise Refusal("dwolla_sandbox_mode_off",
+                          "Sandbox push requires DWOLLA_SANDBOX_MODE with a sandbox Dwolla environment", 500)
+        if not self.cfg.dwolla_mercury_funding_source_id:
+            raise Refusal("dwolla_mercury_source_missing",
+                          "Configure DWOLLA_MERCURY_FUNDING_SOURCE_ID", 500)
+        if not self.cfg.dwolla_funding_source_id:
+            raise Refusal("dwolla_source_missing",
+                          "Configure DWOLLA_FUNDING_SOURCE_ID", 500)
+        tid = self._created_id(self.base + "/transfers", {
+            "_links": {"source": {"href": self._fs_url(
+                           self.cfg.dwolla_mercury_funding_source_id)},
+                       "destination": {"href": self._fs_url(
+                           self.cfg.dwolla_funding_source_id)}},
+            "amount": {"currency": "USD",
+                       "value": f"{amount_cents // 100}.{amount_cents % 100:02d}"}},
+            idempotency_key)
+        return {"provider_transaction_id": tid, "provider_status": "pending"}
     # -- assigned account + token-bound push (Meg's settled design) --------
     def create_assigned_account(self, enrollment, *, idempotency_key):
         """Create the ASSIGNED ACCOUNT on this rail: the TubeForge

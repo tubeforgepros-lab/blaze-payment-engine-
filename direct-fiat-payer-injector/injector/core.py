@@ -26,6 +26,7 @@ seed and only if the existing gates allow it.
 import hashlib, json
 from datetime import datetime, timezone
 from .assigned import AssignedAccountPusher
+from .dwolla import CREDIT_DONE
 from .errors import ProviderAmbiguous, ProviderDefinite, Refusal
 from .mercury import balance_cents, exposed_last4
 
@@ -108,6 +109,44 @@ class Injector:
         if existing["request_hash"] != request_hash:
             raise Refusal("idempotency_hash_mismatch", "Idempotency key was used with a different request", 409)
         return self.public(existing)  # original record; never a second write
+    def dwolla_sandbox_mode(self):
+        """Test-only Dwolla sandbox mode: the host flag is on AND the
+        Dwolla environment is sandbox. In production this is always
+        False, whatever the flag says, and every behavior below falls
+        back to the production Mercury binding exactly as before."""
+        return bool(self.cfg.dwolla_sandbox_mode
+                    and self.cfg.dwolla_env != "production")
+    def _check_destination_sandbox(self):
+        """Sandbox-mode destination check (Dwolla reads only, never
+        Mercury): the stand-in external funding source wired into
+        DWOLLA_MERCURY_FUNDING_SOURCE_ID exists, is a verified bank
+        funding source, and -- when the stand-in Customer is
+        configured -- belongs to that Customer. Returns a marker dict;
+        sandbox callers never pass it to the Mercury balance helpers."""
+        if self.dwolla is None:
+            raise Refusal("binding_missing", "No Dwolla client configured", 500)
+        fs = self.dwolla.funding_source(self.cfg.dwolla_mercury_funding_source_id)
+        if fs.get("type") != "bank" or fs.get("status") != "verified":
+            raise Refusal("sandbox_destination_ineligible",
+                          "Sandbox stand-in destination is not a verified bank funding source")
+        customer_id = self.cfg.dwolla_sandbox_destination_customer_id
+        if customer_id:
+            ids = {item.get("id") for item in self.dwolla.funding_sources(customer_id)}
+            if fs.get("id") not in ids:
+                raise Refusal("sandbox_destination_ineligible",
+                              "Sandbox stand-in destination does not belong to the stand-in Customer")
+        return {"id": "dwolla-sandbox-destination", "sandbox": True}
+    def sandbox_destination_evidence(self, record):
+        """Sandbox-mode seed evidence (Dwolla reads only): the amount
+        of the PROCESSED credit transfer to the stand-in destination,
+        in cents -- the sandbox analog of the real-Mercury-balance
+        recheck. None until the credit reads processed with a legible
+        amount; the worker holds the seed meanwhile."""
+        credit_id = (record or {}).get("dwolla_credit_id")
+        if not credit_id or self.dwolla is None: return None
+        ev = self.dwolla.credit_evidence(credit_id)
+        if ev.get("credit_status") not in CREDIT_DONE: return None
+        return ev.get("amount_cents")
     def _check_destination(self):
         """Pre-write Mercury reads: bound own Chase ••9804, active, eligible."""
         account = self.mercury.source_account(); recipient = self.mercury.recipient()
@@ -155,7 +194,21 @@ class Injector:
         if amount_cents > self.cfg.daily_cap_cents:
             raise Refusal("daily_cap_exceeded", "Daily cap exceeded")
         if provider_name == "dwolla":
-            if not (self.cfg.mercury_api_token and self.cfg.mercury_source_account_id
+            if self.dwolla_sandbox_mode():
+                # Sandbox mode: the Mercury binding and the recorded
+                # consent reference are satisfied by the Dwolla
+                # sandbox stand-ins (test fixtures only; no real
+                # account is debited, so no real consent exists to
+                # record). The Dwolla binding itself is still required
+                # in full.
+                if not (self.cfg.dwolla_key and self.cfg.dwolla_secret
+                        and self.cfg.dwolla_customer_id
+                        and (self.cfg.dwolla_funding_source_id
+                             or self.cfg.dwolla_plaid_processor_token)
+                        and self.cfg.dwolla_mercury_funding_source_id
+                        and self.dwolla is not None):
+                    raise Refusal("binding_missing", "Host Dwolla sandbox binding is not configured", 500)
+            elif not (self.cfg.mercury_api_token and self.cfg.mercury_source_account_id
                     and self.cfg.mercury_own_recipient_id and self.cfg.dwolla_key
                     and self.cfg.dwolla_secret and self.cfg.dwolla_customer_id
                     and (self.cfg.dwolla_funding_source_id
@@ -175,7 +228,10 @@ class Injector:
                 and self.cfg.plaid_account_id and self.cfg.plaid_legal_name
                 and self.cfg.ach_authorization_ref and self.plaid is not None):
             raise Refusal("binding_missing", "Host pull/push binding or recorded ACH consent is not configured", 500)
-        self._check_destination()  # never pull toward a wrong/ineligible destination
+        if provider_name == "dwolla" and self.dwolla_sandbox_mode():
+            self._check_destination_sandbox()  # Dwolla reads only; never Mercury
+        else:
+            self._check_destination()  # never pull toward a wrong/ineligible destination
         provider = self._provider_for()
         if provider_name == "plaid":
             available = provider.available_cents()
@@ -270,6 +326,29 @@ class Injector:
             return r  # no justified seed, no push -- ever
         if not (self._master_on(r.get("pull_provider")) and self.cfg.push_enabled):
             return r
+        if r.get("pull_provider") == "dwolla" and self.dwolla_sandbox_mode():
+            # Sandbox mode: the push leg is a Dwolla transfer between
+            # the sandbox stand-ins (see DwollaPullClient.sandbox_push);
+            # production Mercury is never called. Destination is
+            # rechecked against Dwolla first, exactly like the Mercury
+            # path rechecks its recipient before writing.
+            self._check_destination_sandbox()
+            r = self.store.update(key, state="PUSH_SUBMITTING")
+            self.store.audit("push_submitting", key, r["push_idempotency_key"])
+            try:
+                result = self.dwolla.sandbox_push(
+                    amount_cents=r["amount_cents"],
+                    idempotency_key=r["push_idempotency_key"])
+            except ProviderDefinite as e:
+                r = self.store.update(key, state="REJECTED", error=str(e)[:300])
+                self.store.audit("push_rejected", key, str(e)[:200]); return r
+            except ProviderAmbiguous as e:
+                r = self.store.update(key, state="UNKNOWN", unknown_stage="push", error=str(e)[:300])
+                self.store.audit("unknown", key, f"push: {str(e)[:200]}"); return r
+            r = self.store.update(key, state="SUBMITTED", error=None,
+                                  provider_transaction_id=result["provider_transaction_id"],
+                                  provider_status=result["provider_status"])
+            self.store.audit("submitted", key, "dwolla-sandbox"); return r
         if self.cfg.assigned_account_enabled:
             # Meg's settled push design: the push runs ONLY through the
             # assigned account's rail-token binding. The executor

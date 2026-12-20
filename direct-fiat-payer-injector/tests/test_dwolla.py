@@ -73,10 +73,13 @@ class DwollaWorkerTests(unittest.TestCase):
                           cfg.dwolla_balance_funding_source_id,
                           cfg.dwolla_mercury_funding_source_id),
                          ("sandbox", "", "", "", "", "", "", ""))
+        self.assertFalse(cfg.dwolla_sandbox_mode)
+        self.assertEqual(cfg.dwolla_sandbox_destination_customer_id, "")
         self.assertEqual((cfg.per_transfer_cap_cents, cfg.daily_cap_cents), (100, 100))
         app = (ROOT / "app.py").read_text()
         self.assertIn('"dwolla_enabled"', app)  # /health exposes the gates
         self.assertIn('"dwolla_pull_enabled"', app)
+        self.assertIn('"dwolla_sandbox_mode"', app)
 
     def test_dwolla_gates_block_the_command(self):
         for over, code in [(dict(dwolla_enabled=False), "disabled"),

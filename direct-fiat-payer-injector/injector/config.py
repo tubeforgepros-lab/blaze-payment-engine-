@@ -57,6 +57,18 @@ class Config:
     dwolla_mercury_funding_source_id: str=""  # external source w/ Mercury details
     dwolla_push_destination_funding_source_id: str=""  # assigned-account push
                                         # destination (Chase ••9804 source)
+    dwolla_sandbox_mode: bool=False     # test-only end-to-end mode: ONLY
+                                        # meaningful with DWOLLA_ENV=sandbox;
+                                        # the Mercury binding/destination/
+                                        # balance checks and the push leg
+                                        # resolve against Dwolla sandbox
+                                        # stand-in objects instead of
+                                        # production Mercury. Never active
+                                        # in production (see core).
+    dwolla_sandbox_destination_customer_id: str=""  # the sandbox stand-in
+                                        # external customer (enrollment);
+                                        # its bank funding source is wired
+                                        # into DWOLLA_MERCURY_FUNDING_SOURCE_ID
     # Straddle pull rail (Quiltt + Straddle), host-only
     straddle_enabled: bool=False        # Straddle rail master gate
     straddle_pull_enabled: bool=False   # Straddle rail may write (charge leg)
@@ -111,8 +123,8 @@ class Config:
             pull_provider=os.getenv("PULL_PROVIDER","plaid").strip().lower(),
             dwolla_enabled=_bool(os.getenv("DWOLLA_ENABLED","false")),
             dwolla_pull_enabled=_bool(os.getenv("DWOLLA_PULL_ENABLED","false")),
-            dwolla_key=os.getenv("DWOLLA_KEY",""),
-            dwolla_secret=os.getenv("DWOLLA_SECRET",""),
+            dwolla_key=os.getenv("DWOLLA_KEY","") or os.getenv("DWOLA_API_KEY",""),
+            dwolla_secret=os.getenv("DWOLLA_SECRET","") or os.getenv("DWOLA_SECRET_KEY",""),
             dwolla_env=os.getenv("DWOLLA_ENV","sandbox").strip().lower(),
             dwolla_customer_id=os.getenv("DWOLLA_CUSTOMER_ID",""),
             dwolla_funding_source_id=os.getenv("DWOLLA_FUNDING_SOURCE_ID",""),
@@ -120,6 +132,8 @@ class Config:
             dwolla_balance_funding_source_id=os.getenv("DWOLLA_BALANCE_FUNDING_SOURCE_ID",""),
             dwolla_mercury_funding_source_id=os.getenv("DWOLLA_MERCURY_FUNDING_SOURCE_ID",""),
             dwolla_push_destination_funding_source_id=os.getenv("DWOLLA_PUSH_DESTINATION_FUNDING_SOURCE_ID",""),
+            dwolla_sandbox_mode=_bool(os.getenv("DWOLLA_SANDBOX_MODE","false")),
+            dwolla_sandbox_destination_customer_id=os.getenv("DWOLLA_SANDBOX_DESTINATION_CUSTOMER_ID",""),
             straddle_enabled=_bool(os.getenv("STRADDLE_ENABLED","false")),
             straddle_pull_enabled=_bool(os.getenv("STRADDLE_PULL_ENABLED","false")),
             straddle_api_key=os.getenv("STRADDLE_API_KEY",""),
