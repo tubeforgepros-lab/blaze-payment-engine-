@@ -58,9 +58,24 @@ SAFETY:
     rejection says exactly WHICH call in the sequence failed.
   - Creates sandbox objects only: no transfers, no gates, no service
     env changes.
+  - Two-theory diagnostic for the live funding-source refusal
+    (Dwolla answers a bank funding-source create on a `verified`
+    fixture Customer with 403 InvalidResourceState "Resource cannot
+    be modified."):
+      TIMING -- the create is retried exactly ONCE after a 20-second
+      wait when (and only when) it fails with that definite 403 (a
+      definite rejection created nothing, so the retry -- same
+      Idempotency-Key -- cannot duplicate). The result records which
+      attempt created each funding source.
+      ISOLATION -- if the PRIMARY Customer's create still fails after
+      the retry, the same enroll call also creates an UNVERIFIED-type
+      Customer and attempts the same funding-source create on it,
+      recording the outcome as diagnostic_unverified_funding_source.
+      The diagnostic Customer is never wired into any env key.
 """
 import json
 import sys
+import time
 import uuid
 from pathlib import Path
 
@@ -89,6 +104,12 @@ from injector.errors import (ProviderAmbiguous, ProviderDefinite,
 TEST_ROUTING_NUMBER = "222222226"
 PRIMARY_ACCOUNT_NUMBER = "123456789"
 DESTINATION_ACCOUNT_NUMBER = "987654321"
+
+# TIMING TEST: seconds to wait before the single funding-source
+# retry (see the module docstring). _sleep is a module global so
+# tests can patch it out instead of really waiting.
+RETRY_DELAY_SECONDS = 20
+_sleep = time.sleep
 
 
 def _customer_payload(role, tag, first_name, last_name):
@@ -156,11 +177,105 @@ def _with_customer_status(e, status, label="customer_status"):
     return err
 
 
+def _is_invalid_resource_state(err):
+    """True when a step failure is Dwolla's definite 403
+    InvalidResourceState rejection -- the one refusal the TIMING
+    retry applies to. The step error's HTTP status and message
+    (which carries Dwolla's parsed code/message) are both ours, so
+    this match is exact."""
+    return (getattr(err, "status", None) == 403
+            and "InvalidResourceState" in str(err))
+
+
+def _attempt_detail(err):
+    """The underlying provider error's message (Dwolla's parsed
+    code/message), without the step wrapper's prefix."""
+    cause = getattr(err, "__cause__", None)
+    return str(cause) if cause is not None else str(err)
+
+
+def _create_funding_source_with_retry(client, tag, role, customer_id,
+                                      account_number, fs_name):
+    """ONE bank funding-source create, plus the TIMING retry: when
+    the create fails with Dwolla's definite 403 InvalidResourceState,
+    wait RETRY_DELAY_SECONDS and retry that ONE create exactly once
+    (same Idempotency-Key; a definite 403 created nothing, so the
+    retry cannot duplicate -- this is sandbox enrollment, not a
+    transfer). Returns (funding_source_id, attempt) with attempt 1
+    or 2. When both attempts fail, the raised ProviderStepError
+    carries BOTH attempts' exact Dwolla errors and is marked
+    attempts_exhausted for the ISOLATION diagnostic."""
+    step = f"create_{role}_funding_source"
+    path = f"/customers/{customer_id}/funding-sources"
+
+    def attempt_create():
+        return client.create_bank_funding_source(
+            customer_id, routing_number=TEST_ROUTING_NUMBER,
+            account_number=account_number, name=fs_name,
+            idempotency_key=f"sandbox-enroll-{tag}-{role}-funding-source")
+
+    try:
+        return _step(step, "POST", path, attempt_create), 1
+    except ProviderStepError as first:
+        if not _is_invalid_resource_state(first):
+            raise
+        _sleep(RETRY_DELAY_SECONDS)
+        try:
+            return _step(step, "POST", path, attempt_create), 2
+        except ProviderStepError as second:
+            err = ProviderStepError(
+                step, "POST", path,
+                f"step={step} POST {path} failed after 2 attempts: "
+                f"attempt 1: {_attempt_detail(first)}; "
+                f"attempt 2: {_attempt_detail(second)}",
+                second.status)
+            err.attempts_exhausted = True
+            raise err from second
+
+
+def _diagnose_unverified_funding_source(client, tag):
+    """ISOLATION TEST: create an UNVERIFIED-type Customer (minimal
+    fields only) and attempt the SAME bank funding-source create on
+    it. Returns the outcome as data -- success ids, or Dwolla's
+    exact error -- and never raises: a diagnostic failure is a
+    result, not a new failure. The diagnostic Customer is never
+    wired into any env key."""
+    payload = {
+        "firstName": "Diag",
+        "lastName": "Unverified",
+        "email": f"tubeforge-sandbox-diagnostic-{tag}@example.com",
+        "type": "unverified",
+    }
+    try:
+        customer_id = client.create_customer(
+            payload,
+            idempotency_key=f"sandbox-enroll-{tag}-diagnostic-customer")
+    except (ProviderDefinite, ProviderAmbiguous, Refusal) as e:
+        return {"customer_created": False, "error": str(e),
+                "status": getattr(e, "status", None)}
+    try:
+        fs_id = client.create_bank_funding_source(
+            customer_id, routing_number=TEST_ROUTING_NUMBER,
+            account_number=PRIMARY_ACCOUNT_NUMBER,
+            name="TubeForge Sandbox Diagnostic",
+            idempotency_key=(
+                f"sandbox-enroll-{tag}-diagnostic-funding-source"))
+    except (ProviderDefinite, ProviderAmbiguous, Refusal) as e:
+        return {"customer_id": customer_id, "customer_created": True,
+                "funding_source_created": False, "error": str(e),
+                "status": getattr(e, "status", None)}
+    return {"customer_id": customer_id, "customer_created": True,
+            "funding_source_created": True, "funding_source_id": fs_id}
+
+
 def _enroll_one(client, tag, role, first_name, last_name, account_number,
                 fs_name):
     """One fixture Customer + its bank funding source, reusing an
     existing email match and its existing bank source when present.
-    Returns (customer_id, funding_source_id, status, reused).
+    Returns (customer_id, funding_source_id, status, reused,
+    fs_attempt) where fs_attempt is 1 or 2 when this call created
+    the funding source (see the TIMING retry) and None when an
+    existing source was reused.
 
     The Customer's status is read IMMEDIATELY after the Customer is
     created/found -- before any funding-source call -- and any later
@@ -182,21 +297,26 @@ def _enroll_one(client, tag, role, first_name, last_name, account_number,
     status = _step(f"read_{role}_customer_status", "GET",
                    f"/customers/{customer_id}",
                    lambda: client.customer(customer_id))["status"]
+    fs_attempt = None
     try:
         fs_id = _find_bank_funding_source(
             client, f"find_{role}_funding_source", customer_id)
         if not fs_id:
-            fs_id = _step(
-                f"create_{role}_funding_source", "POST",
-                f"/customers/{customer_id}/funding-sources",
-                lambda: client.create_bank_funding_source(
-                    customer_id, routing_number=TEST_ROUTING_NUMBER,
-                    account_number=account_number, name=fs_name,
-                    idempotency_key=(
-                        f"sandbox-enroll-{tag}-{role}-funding-source")))
+            fs_id, fs_attempt = _create_funding_source_with_retry(
+                client, tag, role, customer_id, account_number, fs_name)
     except ProviderStepError as e:
-        raise _with_customer_status(e, status) from e
-    return customer_id, fs_id, status, reused
+        err = _with_customer_status(e, status)
+        if (role == "primary"
+                and e.step == "create_primary_funding_source"
+                and getattr(e, "attempts_exhausted", False)):
+            # ISOLATION TEST: the primary create failed even after
+            # the TIMING retry -- probe an unverified Customer in the
+            # same enroll call and record the outcome on the error,
+            # so the route response carries it.
+            err.diagnostic_unverified_funding_source = \
+                _diagnose_unverified_funding_source(client, tag)
+        raise err from e
+    return customer_id, fs_id, status, reused, fs_attempt
 
 
 def enroll(client, tag):
@@ -210,16 +330,17 @@ def enroll(client, tag):
     # Dwolla refuses their funding sources. primary_status is read
     # inside _enroll_one immediately after creation; every failure
     # from this point on carries it in its report.
-    primary_id, primary_fs_id, primary_status, primary_reused = _enroll_one(
-        client, tag, "primary", "verified", "Doe", PRIMARY_ACCOUNT_NUMBER,
-        "TubeForge Sandbox Primary")
+    primary_id, primary_fs_id, primary_status, primary_reused, \
+        primary_fs_attempt = _enroll_one(
+            client, tag, "primary", "verified", "Doe", PRIMARY_ACCOUNT_NUMBER,
+            "TubeForge Sandbox Primary")
     try:
         primary_balance_id = _step(
             "resolve_primary_balance_funding_source", "GET",
             f"/customers/{primary_id}/funding-sources",
             lambda: client.balance_funding_source_id(primary_id))
         destination_id, destination_fs_id, destination_status, \
-            destination_reused = _enroll_one(
+            destination_reused, destination_fs_attempt = _enroll_one(
                 client, tag, "destination", "verified", "Doe",
                 DESTINATION_ACCOUNT_NUMBER, "TubeForge Sandbox Destination")
     except ProviderStepError as e:
@@ -239,6 +360,8 @@ def enroll(client, tag):
         "destination_funding_source_id": destination_fs_id,
         "reused": {"primary_customer": primary_reused,
                    "destination_customer": destination_reused},
+        "funding_source_attempts": {"primary": primary_fs_attempt,
+                                    "destination": destination_fs_attempt},
         "suggested_env": {
             "DWOLLA_CUSTOMER_ID": primary_id,
             "DWOLLA_FUNDING_SOURCE_ID": primary_fs_id,
@@ -273,6 +396,9 @@ def main():
                    "message": str(e)}
         if getattr(e, "customer_status", None):
             failure["customer_status"] = e.customer_status
+        if getattr(e, "diagnostic_unverified_funding_source", None):
+            failure["diagnostic_unverified_funding_source"] = \
+                e.diagnostic_unverified_funding_source
         print(json.dumps(failure), file=sys.stderr)
         return 1
     print(json.dumps(result, indent=2, sort_keys=True))

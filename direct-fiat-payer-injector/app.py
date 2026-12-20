@@ -134,6 +134,7 @@ class Handler(BaseHTTPRequestHandler):
                     # flow had already read it.
                     failure={"error":"dwolla_step_failed","step":e.step,"method":e.method,"path":e.path,"message":str(e)}
                     if getattr(e,"customer_status",None): failure["customer_status"]=e.customer_status
+                    if getattr(e,"diagnostic_unverified_funding_source",None): failure["diagnostic_unverified_funding_source"]=e.diagnostic_unverified_funding_source
                     return self._send(e.status or 502,failure)
                 except ProviderDefinite as e:
                     return self._send(e.status or 502,{"error":"dwolla_rejected","message":str(e)})
