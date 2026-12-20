@@ -23,7 +23,7 @@ from unittest.mock import patch
 from injector.config import Config
 from injector.core import derive_key
 from injector.dwolla import DwollaPullClient
-from injector.errors import Refusal
+from injector.errors import ProviderStepError, Refusal
 from tests.test_injector import cycle, make
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -283,6 +283,8 @@ def _enroll_transport(calls):
                       "form": form, "headers": headers or {}})
         if url.endswith("/token"):
             return 200, '{"access_token":"tok-1","expires_in":3600}', {}
+        if method == "GET" and "/customers?" in url:
+            return 200, '{"_embedded":{"customers":[]}}', {}
         if method == "POST" and url.endswith("/customers"):
             cid = ("cust-primary" if "primary" in (body or {}).get("email", "")
                    else "cust-destination")
@@ -358,6 +360,85 @@ class EnrollmentToolTests(unittest.TestCase):
         self.assertNotIn("sekret-value", blob)
         self.assertNotIn("key-xyz", blob)
         self.assertNotIn("tok-1", blob)
+
+    def test_enroll_reuses_existing_primary_customer(self):
+        # A previous partial run already created the primary fixture:
+        # the search finds it by email and its bank source is reused --
+        # only the destination pair is created fresh.
+        def transport(calls):
+            def fake(method, url, body=None, form=None, headers=None):
+                calls.append({"method": method, "url": url, "body": body,
+                              "form": form, "headers": headers or {}})
+                if url.endswith("/token"):
+                    return 200, '{"access_token":"tok-1","expires_in":3600}', {}
+                if method == "GET" and "/customers?" in url:
+                    if "primary" in url:
+                        return 200, ('{"_embedded":{"customers":[{"email":'
+                                     '"tubeforge-sandbox-primary-reusetag@example.com",'
+                                     '"firstName":"Jane","lastName":"Doe",'
+                                     '"status":"verified","type":"personal",'
+                                     '"_links":{"self":{"href":"https://api-sandbox.dwolla.com/customers/cust-existing"}}}]}}'), {}
+                    return 200, '{"_embedded":{"customers":[]}}', {}
+                if method == "POST" and url.endswith("/customers"):
+                    return 201, "", {"Location": "https://api-sandbox.dwolla.com/customers/cust-destination"}
+                if method == "POST" and url.endswith("/funding-sources"):
+                    return 201, "", {"Location": "https://api-sandbox.dwolla.com/funding-sources/fs-destination"}
+                if method == "GET" and url.endswith("/funding-sources"):
+                    if "cust-existing" in url:
+                        return 200, ('{"_embedded":{"funding-sources":['
+                                     '{"status":"verified","type":"bank","name":"TubeForge Sandbox Primary",'
+                                     '"_links":{"self":{"href":"https://api-sandbox.dwolla.com/funding-sources/fs-existing"}}},'
+                                     '{"status":"verified","type":"balance",'
+                                     '"_links":{"self":{"href":"https://api-sandbox.dwolla.com/funding-sources/fs-balance"}}}]}}'), {}
+                    return 200, ('{"_embedded":{"funding-sources":['
+                                 '{"status":"verified","type":"balance",'
+                                 '"_links":{"self":{"href":"https://api-sandbox.dwolla.com/funding-sources/fs-dest-bal"}}}]}}'), {}
+                if method == "GET" and "/customers/" in url:
+                    return 200, ('{"status":"verified","type":"personal",'
+                                 '"_links":{"self":{"href":"%s"}}}' % url), {}
+                raise AssertionError(f"unexpected Dwolla call: {method} {url}")
+            return fake
+        calls = []
+        cfg = Config(dwolla_key="key-xyz", dwolla_secret="sekret-value",
+                     dwolla_env="sandbox")
+        client = DwollaPullClient(cfg)
+        client._request = transport(calls)
+        out = self.enroll.enroll(client, "reusetag")
+        self.assertEqual(out["primary_customer_id"], "cust-existing")
+        self.assertEqual(out["primary_funding_source_id"], "fs-existing")
+        self.assertEqual(out["primary_balance_funding_source_id"], "fs-balance")
+        self.assertEqual(out["reused"], {"primary_customer": True,
+                                         "destination_customer": False})
+        self.assertEqual(out["destination_customer_id"], "cust-destination")
+        creates = [c for c in calls if c["method"] == "POST"
+                   and c["url"].endswith("/customers")]
+        self.assertEqual(len(creates), 1)  # destination only
+        fs_creates = [c for c in calls if c["method"] == "POST"
+                      and c["url"].endswith("/funding-sources")]
+        self.assertEqual(len(fs_creates), 1)  # destination only
+
+    def test_enroll_step_failure_pinpoints_the_call(self):
+        def fake(method, url, body=None, form=None, headers=None):
+            if url.endswith("/token"):
+                return 200, '{"access_token":"tok-1","expires_in":3600}', {}
+            if method == "GET" and "/customers?" in url:
+                return 200, '{"_embedded":{"customers":[]}}', {}
+            if method == "POST" and url.endswith("/customers"):
+                return 403, ('{"code":"InvalidResourceState",'
+                             '"message":"Resource cannot be modified."}'), {}
+            raise AssertionError(f"unexpected Dwolla call: {method} {url}")
+        cfg = Config(dwolla_key="key-xyz", dwolla_secret="sekret-value",
+                     dwolla_env="sandbox")
+        client = DwollaPullClient(cfg)
+        client._request = fake
+        with self.assertRaises(ProviderStepError) as ctx:
+            self.enroll.enroll(client, "failtag")
+        e = ctx.exception
+        self.assertEqual(e.step, "create_primary_customer")
+        self.assertEqual((e.method, e.path), ("POST", "/customers"))
+        self.assertEqual(e.status, 403)
+        self.assertIn("InvalidResourceState", str(e))
+        self.assertIn("Resource cannot be modified.", str(e))
 
     def test_enroll_main_refuses_production(self):
         env = {"DWOLLA_ENV": "production", "DWOLLA_KEY": "k",

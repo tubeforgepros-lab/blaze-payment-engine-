@@ -116,6 +116,29 @@ class EnrollRouteTests(unittest.TestCase):
         self.assertEqual((status, body["error"]),
                          (503, "dwolla_not_configured"))
 
+    def test_step_failure_names_the_failing_call(self):
+        self._open_cfg()
+
+        def failing(self_, method, url, body=None, form=None, headers=None):
+            if url.endswith("/token"):
+                return 200, '{"access_token":"tok-1","expires_in":3600}', {}
+            if method == "GET" and "/customers?" in url:
+                return 200, '{"_embedded":{"customers":[]}}', {}
+            if method == "POST" and url.endswith("/customers"):
+                return 403, ('{"code":"InvalidResourceState",'
+                             '"message":"Resource cannot be modified."}'), {}
+            raise AssertionError(f"unexpected Dwolla call: {method} {url}")
+
+        with patch.object(DwollaPullClient, "_request", failing):
+            status, body = self._post(nonce=NONCE)
+        self.assertEqual(status, 403)
+        self.assertEqual(body["error"], "dwolla_step_failed")
+        self.assertEqual(body["step"], "create_primary_customer")
+        self.assertEqual((body["method"], body["path"]),
+                         ("POST", "/customers"))
+        self.assertIn("InvalidResourceState", body["message"])
+        self.assertNotIn(NONCE, json.dumps(body))
+
     # -- success shape ----------------------------------------------------
     def test_success_runs_enrollment_ids_only(self):
         self._open_cfg()

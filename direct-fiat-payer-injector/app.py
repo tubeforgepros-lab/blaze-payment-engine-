@@ -5,7 +5,7 @@ from urllib.parse import unquote, urlparse
 from injector.config import Config
 from injector.core import Injector
 from injector.dwolla import DwollaPullClient
-from injector.errors import ProviderAmbiguous, ProviderDefinite, Refusal
+from injector.errors import ProviderAmbiguous, ProviderDefinite, ProviderStepError, Refusal
 from injector.ledger import PlaidLedgerClient
 from injector.mercury import MercuryClient
 from injector.plaid import PlaidAchPullClient
@@ -126,6 +126,11 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(503,{"error":"dwolla_not_configured"})
                 try:
                     return self._send(200,_run_dwolla_enroll())
+                except ProviderStepError as e:
+                    # Pinpoints WHICH enroll step/call Dwolla rejected:
+                    # step name + HTTP method + path only (no bodies,
+                    # no secrets), plus Dwolla's parsed code/message.
+                    return self._send(e.status or 502,{"error":"dwolla_step_failed","step":e.step,"method":e.method,"path":e.path,"message":str(e)})
                 except ProviderDefinite as e:
                     return self._send(e.status or 502,{"error":"dwolla_rejected","message":str(e)})
                 except ProviderAmbiguous as e:

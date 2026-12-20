@@ -368,7 +368,7 @@ class DwollaPullClient:
                 "name": data.get("name")}
     def funding_sources(self, customer_id):
         """Read-only list of a Customer's funding sources (id/status/
-        type only)."""
+        type/name only)."""
         v = str(customer_id)
         url = v if v.startswith("http") else f"{self.base}/customers/{v}"
         data = self._read_json(url + "/funding-sources")
@@ -379,7 +379,27 @@ class DwollaPullClient:
                 out.append({"id": _resource_id(
                                 (fs.get("_links") or {}).get("self", {}).get("href")
                                 or fs.get("id")),
-                            "status": fs.get("status"), "type": fs.get("type")})
+                            "status": fs.get("status"), "type": fs.get("type"),
+                            "name": fs.get("name")})
+        return out
+    def search_customers(self, search):
+        """Read-only Customer list search (GET /customers?search=):
+        identifiers, email, name and status only. Used by the sandbox
+        enrollment tool to REUSE fixture Customers a previous run
+        already created instead of duplicating them."""
+        url = self.base + "/customers?search=" + urllib.parse.quote(str(search))
+        data = self._read_json(url)
+        items = (data.get("_embedded") or {}).get("customers") or []
+        out = []
+        for c in items:
+            if isinstance(c, dict):
+                out.append({"id": _resource_id(
+                                (c.get("_links") or {}).get("self", {}).get("href")
+                                or c.get("id")),
+                            "email": c.get("email"),
+                            "first_name": c.get("firstName"),
+                            "last_name": c.get("lastName"),
+                            "status": c.get("status"), "type": c.get("type")})
         return out
     def balance_funding_source_id(self, customer_id):
         """The verified balance funding source id of any Customer

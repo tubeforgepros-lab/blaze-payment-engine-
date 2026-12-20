@@ -43,10 +43,19 @@ SAFETY:
 
   - Refuses to run when DWOLLA_ENV=production, and when the Dwolla
     key/secret are not configured. Sandbox API hosts only.
-  - NOT idempotent by design: each run creates a fresh pair of
-    sandbox Customers (duplicates in the sandbox are harmless test
-    fixtures). The printed note field says so, and only the IDs from
-    the run you actually wire into env are ever used.
+  - Reuse-if-exists: before creating, each fixture Customer is looked
+    up by its (tag-scoped) email and an existing match -- plus its
+    existing bank funding source -- is REUSED, so re-running after a
+    partial earlier run does not duplicate the objects that already
+    exist. A NEW random tag still creates a fresh pair; only re-runs
+    with the SAME tag reuse. (The in-service route passes a fresh tag
+    per call, so route re-runs create fresh fixtures; reuse protects
+    the standalone tool and any same-tag replay.)
+  - Step pinpointing: every Dwolla call runs inside a named step; a
+    failure raises ProviderStepError carrying step=<name> plus the
+    HTTP method and PATH of the failed call (path only -- never
+    request bodies, credentials, tokens, or account numbers), so a
+    rejection says exactly WHICH call in the sequence failed.
   - Creates sandbox objects only: no transfers, no gates, no service
     env changes.
 """
@@ -59,6 +68,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from injector.config import Config
 from injector.dwolla import DwollaPullClient
+from injector.errors import (ProviderAmbiguous, ProviderDefinite,
+                             ProviderStepError, Refusal)
 
 # Dwolla sandbox test fixtures (Dwolla's published sandbox examples:
 # developers.dwolla.com sandbox testing uses routing number
@@ -85,29 +96,93 @@ def _customer_payload(role, tag, first_name, last_name):
     }
 
 
+def _step(step, method, path, fn):
+    """Run ONE Dwolla call as a named step. Any provider failure is
+    re-raised as ProviderStepError naming the step and the call's
+    HTTP method + path (path only -- no bodies or secrets), wrapping
+    the original error's message, which already carries Dwolla's
+    parsed error code/message."""
+    try:
+        return fn()
+    except ProviderStepError:
+        raise
+    except (ProviderDefinite, ProviderAmbiguous, Refusal) as e:
+        raise ProviderStepError(
+            step, method, path, f"step={step} {method} {path} failed: {e}",
+            getattr(e, "status", None)) from e
+
+
+def _find_customer(client, step, email):
+    """Reuse lookup: the fixture Customer with this exact email, or
+    None. Read-only (GET /customers)."""
+    matches = _step(step, "GET", "/customers",
+                    lambda: client.search_customers(email))
+    for c in matches:
+        if c.get("email") == email:
+            return c
+    return None
+
+
+def _find_bank_funding_source(client, step, customer_id):
+    """Reuse lookup: the customer's existing bank funding source id,
+    or None. Read-only (GET /customers/{id}/funding-sources)."""
+    sources = _step(step, "GET", f"/customers/{customer_id}/funding-sources",
+                    lambda: client.funding_sources(customer_id))
+    for fs in sources:
+        if fs.get("type") == "bank":
+            return fs.get("id")
+    return None
+
+
+def _enroll_one(client, tag, role, first_name, last_name, account_number,
+                fs_name):
+    """One fixture Customer + its bank funding source, reusing an
+    existing email match and its existing bank source when present.
+    Returns (customer_id, funding_source_id, status, reused)."""
+    payload = _customer_payload(role, tag, first_name, last_name)
+    email = payload["email"]
+    existing = _find_customer(client, f"find_{role}_customer", email)
+    reused = existing is not None
+    if reused:
+        customer_id = existing["id"]
+    else:
+        customer_id = _step(
+            f"create_{role}_customer", "POST", "/customers",
+            lambda: client.create_customer(
+                payload,
+                idempotency_key=f"sandbox-enroll-{tag}-{role}-customer"))
+    fs_id = _find_bank_funding_source(
+        client, f"find_{role}_funding_source", customer_id)
+    if not fs_id:
+        fs_id = _step(
+            f"create_{role}_funding_source", "POST",
+            f"/customers/{customer_id}/funding-sources",
+            lambda: client.create_bank_funding_source(
+                customer_id, routing_number=TEST_ROUTING_NUMBER,
+                account_number=account_number, name=fs_name,
+                idempotency_key=f"sandbox-enroll-{tag}-{role}-funding-source"))
+    status = _step(f"read_{role}_customer_status", "GET",
+                   f"/customers/{customer_id}",
+                   lambda: client.customer(customer_id))["status"]
+    return customer_id, fs_id, status, reused
+
+
 def enroll(client, tag):
     """Run the enrollment against a Dwolla client (transport is the
     client's own; in tests a mocked _request). Returns the printed
-    result dict: non-secret IDs and statuses only."""
-    primary_id = client.create_customer(
-        _customer_payload("primary", tag, "Jane", "Doe"),
-        idempotency_key=f"sandbox-enroll-{tag}-primary-customer")
-    primary_fs_id = client.create_bank_funding_source(
-        primary_id, routing_number=TEST_ROUTING_NUMBER,
-        account_number=PRIMARY_ACCOUNT_NUMBER,
-        name="TubeForge Sandbox Primary",
-        idempotency_key=f"sandbox-enroll-{tag}-primary-funding-source")
-    primary_balance_id = client.balance_funding_source_id(primary_id)
-    primary_status = client.customer(primary_id)["status"]
-    destination_id = client.create_customer(
-        _customer_payload("destination", tag, "John", "Doe"),
-        idempotency_key=f"sandbox-enroll-{tag}-destination-customer")
-    destination_fs_id = client.create_bank_funding_source(
-        destination_id, routing_number=TEST_ROUTING_NUMBER,
-        account_number=DESTINATION_ACCOUNT_NUMBER,
-        name="TubeForge Sandbox Destination",
-        idempotency_key=f"sandbox-enroll-{tag}-destination-funding-source")
-    destination_status = client.customer(destination_id)["status"]
+    result dict: non-secret IDs and statuses only. On failure raises
+    ProviderStepError naming the exact step + method + path."""
+    primary_id, primary_fs_id, primary_status, primary_reused = _enroll_one(
+        client, tag, "primary", "Jane", "Doe", PRIMARY_ACCOUNT_NUMBER,
+        "TubeForge Sandbox Primary")
+    primary_balance_id = _step(
+        "resolve_primary_balance_funding_source", "GET",
+        f"/customers/{primary_id}/funding-sources",
+        lambda: client.balance_funding_source_id(primary_id))
+    destination_id, destination_fs_id, destination_status, \
+        destination_reused = _enroll_one(
+            client, tag, "destination", "John", "Doe",
+            DESTINATION_ACCOUNT_NUMBER, "TubeForge Sandbox Destination")
     return {
         "environment": "sandbox",
         "primary_customer_id": primary_id,
@@ -117,6 +192,8 @@ def enroll(client, tag):
         "destination_customer_id": destination_id,
         "destination_customer_status": destination_status,
         "destination_funding_source_id": destination_fs_id,
+        "reused": {"primary_customer": primary_reused,
+                   "destination_customer": destination_reused},
         "suggested_env": {
             "DWOLLA_CUSTOMER_ID": primary_id,
             "DWOLLA_FUNDING_SOURCE_ID": primary_fs_id,
@@ -126,9 +203,10 @@ def enroll(client, tag):
             "DWOLLA_SANDBOX_MODE": "true",
             "PULL_PROVIDER": "dwolla",
         },
-        "note": ("Sandbox test objects only. Re-running this tool "
-                 "creates duplicate sandbox Customers; only the IDs "
-                 "from the run wired into the service env are used."),
+        "note": ("Sandbox test objects only. Re-running with the same "
+                 "tag reuses the fixture Customers found by email; a "
+                 "new tag creates a fresh pair. Only the IDs from the "
+                 "run wired into the service env are used."),
     }
 
 
@@ -142,7 +220,13 @@ def main():
         print(json.dumps({"error": "DWOLLA_KEY/DWOLLA_SECRET are not configured"}),
               file=sys.stderr)
         return 2
-    result = enroll(DwollaPullClient(cfg), uuid.uuid4().hex[:12])
+    try:
+        result = enroll(DwollaPullClient(cfg), uuid.uuid4().hex[:12])
+    except ProviderStepError as e:
+        print(json.dumps({"error": "enroll_step_failed", "step": e.step,
+                          "method": e.method, "path": e.path,
+                          "message": str(e)}), file=sys.stderr)
+        return 1
     print(json.dumps(result, indent=2, sort_keys=True))
     return 0
 
