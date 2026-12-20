@@ -1,25 +1,130 @@
 services:
   - type: web
-    name: blaze-jpm-injector
-    runtime: python
+    name: one-push-and-go
+    runtime: docker
     plan: starter
-    buildCommand: pip install -r requirements.txt
-    startCommand: uvicorn server:app --host 0.0.0.0 --port $PORT
-    healthCheckPath: /healthz
+    region: oregon
+    autoDeployTrigger: off
+    healthCheckPath: /health
     envVars:
+      - key: DIRECT_INJECTOR_ENABLED
+        value: "false"
+      - key: PER_TRANSFER_CAP_CENTS
+        value: "100"
+      - key: DAILY_CAP_CENTS
+        value: "100"
+      - key: EXPECTED_DESTINATION_LAST4
+        value: "9804"
+      - key: PRIVATE_PUSH_METHOD
+        sync: false
       - key: DATABASE_URL
+        fromDatabase: {name: one-push-and-go-db, property: connectionString}
+      - key: MERCURY_API_TOKEN
         sync: false
-      - key: INJECTOR_API_KEY
-        generateValue: true
-      - key: JPM_WEBHOOK_SECRET
-        generateValue: true
-      - key: MAX_SINGLE_PAYOUT_USD
-        value: "1000.00"
-      - key: JPM_CLIENT_ID
+      - key: MERCURY_SOURCE_ACCOUNT_ID
         sync: false
-      - key: JPM_CLIENT_SECRET
+      - key: MERCURY_OWN_RECIPIENT_ID
         sync: false
-      - key: JPM_CERT_PATH
-        value: /etc/secrets/jpm_client.crt
-      - key: JPM_KEY_PATH
-        value: /etc/secrets/jpm_client.key
+      - key: OPERATOR_API_TOKEN
+        sync: false
+      - key: ACH_PULL_ENABLED
+        value: "false"
+      - key: PUSH_ENABLED
+        value: "false"
+      - key: WORKER_ENABLED
+        value: "false"
+      - key: SEEDER_ENABLED
+        value: "false"
+      - key: LEDGER_ORCHESTRATION_ENABLED
+        value: "false"
+      - key: LEDGER_SWEEP_ENABLED
+        value: "false"
+      - key: PLAID_LEDGER_ID
+        sync: false
+      - key: PLAID_SWEEP_FUNDING_ACCOUNT_ID
+        sync: false
+      - key: PLAID_LEDGER_WITHDRAW_NETWORK
+        sync: false
+      - key: PLAID_CLIENT_ID
+        sync: false
+      - key: PLAID_SECRET
+        sync: false
+      - key: PLAID_ACCESS_TOKEN
+        sync: false
+      - key: PLAID_ACCOUNT_ID
+        sync: false
+      - key: PLAID_LEGAL_NAME
+        sync: false
+      - key: PLAID_DEBIT_ACH_CLASS
+        sync: false
+      - key: PLAID_ENV
+        sync: false
+      - key: ACH_AUTHORIZATION_REF
+        sync: false
+      - key: PULL_PROVIDER
+        sync: false
+      - key: DWOLLA_ENABLED
+        value: "false"
+      - key: DWOLLA_PULL_ENABLED
+        value: "false"
+      - key: DWOLLA_KEY
+        sync: false
+      - key: DWOLLA_SECRET
+        sync: false
+      - key: DWOLLA_ENV
+        sync: false
+      - key: DWOLLA_CUSTOMER_ID
+        sync: false
+      - key: DWOLLA_FUNDING_SOURCE_ID
+        sync: false
+      - key: DWOLLA_PLAID_PROCESSOR_TOKEN
+        sync: false
+      - key: DWOLLA_BALANCE_FUNDING_SOURCE_ID
+        sync: false
+      - key: DWOLLA_MERCURY_FUNDING_SOURCE_ID
+        sync: false
+      - key: DWOLLA_SANDBOX_MODE
+        value: "false"
+      - key: DWOLLA_SANDBOX_DESTINATION_CUSTOMER_ID
+        sync: false
+      - key: ASSIGNED_ACCOUNT_ENABLED
+        value: "false"
+      - key: DWOLLA_PUSH_DESTINATION_FUNDING_SOURCE_ID
+        sync: false
+      - key: STRADDLE_ENABLED
+        value: "false"
+      - key: STRADDLE_PULL_ENABLED
+        value: "false"
+      - key: STRADDLE_API_KEY
+        sync: false
+      - key: STRADDLE_ENV
+        sync: false
+      - key: STRADDLE_CUSTOMER_ID
+        sync: false
+      - key: STRADDLE_PAYKEY
+        sync: false
+      - key: STRADDLE_CONSENT_TYPE
+        sync: false
+      - key: STRADDLE_DEVICE_IP
+        sync: false
+databases:
+  - name: one-push-and-go-db
+    plan: basic-256mb
+    region: oregon
+    diskSizeGB: 5
+    databaseName: direct_injector
+    user: direct_injector
+
+# OPTIONAL separate worker -- TEMPLATE ONLY, commented out on purpose.
+# The web service runs the same authoritative seeder in-process
+# (WORKER_ENABLED), so this is not needed. A separate Render background
+# worker is an ADDITIONAL PAID service (not free; confirm current plan
+# price first) and needs Meg's own cost approval before uncommenting.
+#  - type: worker
+#    name: one-push-and-go-worker
+#    runtime: docker
+#    plan: starter
+#    region: oregon
+#    autoDeployTrigger: off
+#    dockerCommand: python worker_main.py
+#    envVars: []  # same host-only env as the web service, gates false
