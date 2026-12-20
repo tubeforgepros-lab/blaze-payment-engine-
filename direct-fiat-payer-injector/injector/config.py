@@ -69,6 +69,16 @@ class Config:
                                         # external customer (enrollment);
                                         # its bank funding source is wired
                                         # into DWOLLA_MERCURY_FUNDING_SOURCE_ID
+    dwolla_enroll_enabled: bool=False   # TEMPORARY sandbox-enrollment
+                                        # door (POST /v1/dwolla/enroll-
+                                        # sandbox): enabled only for
+                                        # minutes, only in the sandbox
+                                        # env, and only together with
+                                        # the one-shot nonce below.
+    dwolla_enroll_nonce: str=""         # one-shot shared secret for that
+                                        # door; empty = the door can
+                                        # never open. Never logged or
+                                        # returned.
     # Straddle pull rail (Quiltt + Straddle), host-only
     straddle_enabled: bool=False        # Straddle rail master gate
     straddle_pull_enabled: bool=False   # Straddle rail may write (charge leg)
@@ -134,6 +144,8 @@ class Config:
             dwolla_push_destination_funding_source_id=os.getenv("DWOLLA_PUSH_DESTINATION_FUNDING_SOURCE_ID",""),
             dwolla_sandbox_mode=_bool(os.getenv("DWOLLA_SANDBOX_MODE","false")),
             dwolla_sandbox_destination_customer_id=os.getenv("DWOLLA_SANDBOX_DESTINATION_CUSTOMER_ID",""),
+            dwolla_enroll_enabled=_bool(os.getenv("DWOLLA_ENROLL_ENABLED","false")),
+            dwolla_enroll_nonce=os.getenv("DWOLLA_ENROLL_NONCE",""),
             straddle_enabled=_bool(os.getenv("STRADDLE_ENABLED","false")),
             straddle_pull_enabled=_bool(os.getenv("STRADDLE_PULL_ENABLED","false")),
             straddle_api_key=os.getenv("STRADDLE_API_KEY",""),

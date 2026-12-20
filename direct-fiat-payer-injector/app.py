@@ -1,11 +1,11 @@
-import hmac, json, threading, time
+import hmac, importlib.util, json, pathlib, threading, time, uuid
 from collections import defaultdict, deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote, urlparse
 from injector.config import Config
 from injector.core import Injector
 from injector.dwolla import DwollaPullClient
-from injector.errors import Refusal
+from injector.errors import ProviderAmbiguous, ProviderDefinite, Refusal
 from injector.ledger import PlaidLedgerClient
 from injector.mercury import MercuryClient
 from injector.plaid import PlaidAchPullClient
@@ -20,6 +20,35 @@ elif cfg.allow_inmemory_store: store=InMemoryStore()
 else: raise SystemExit("DATABASE_URL required (or ALLOW_INMEMORY_STORE=true for local dev only)")
 injector=Injector(cfg,store,MercuryClient(cfg),PlaidAchPullClient(cfg),PlaidLedgerClient(cfg),dwolla=DwollaPullClient(cfg),straddle=StraddleClient(cfg))
 worker=SeederWorker(injector)  # authoritative seeder; gates default OFF
+_enroll_fn=None
+def _enroll_gate(config,nonce_header):
+    """The temporary Dwolla sandbox-enrollment door. Returns None when
+    a call may proceed, else (status, error_code). ALL must hold: the
+    Dwolla env is sandbox (never production), the door is enabled
+    (DWOLLA_ENROLL_ENABLED=true), a nonce is configured
+    (DWOLLA_ENROLL_NONCE; empty can never open), and the X-Enroll-Nonce
+    header matches it in constant time. The nonce is the credential --
+    this door exists only while OPERATOR_API_TOKEN is not yet set."""
+    if config.dwolla_env=="production" or not config.dwolla_enroll_enabled \
+            or not config.dwolla_enroll_nonce:
+        return (403,"enroll_unavailable")
+    if not nonce_header or not hmac.compare_digest(nonce_header,config.dwolla_enroll_nonce):
+        return (401,"invalid_enroll_nonce")
+    return None
+def _run_dwolla_enroll():
+    """Run the enrollment tool's logic in-process (temporary route
+    only), reusing tools/dwolla_sandbox_enroll.py. The Dwolla client
+    reads DWOLLA_KEY/DWOLLA_SECRET from the service env; neither they
+    nor the OAuth token are returned or logged -- the result carries
+    non-secret resource IDs only."""
+    global _enroll_fn
+    if _enroll_fn is None:
+        spec=importlib.util.spec_from_file_location(
+            "dwolla_sandbox_enroll",
+            pathlib.Path(__file__).resolve().parent/"tools"/"dwolla_sandbox_enroll.py")
+        mod=importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+        _enroll_fn=mod.enroll
+    return _enroll_fn(DwollaPullClient(cfg),uuid.uuid4().hex[:12])
 _hits=defaultdict(deque)
 def rate_ok(ip,limit=10,window=60):
     now=time.time(); q=_hits[ip]
@@ -82,6 +111,25 @@ class Handler(BaseHTTPRequestHandler):
                 fresh=store.record_webhook("straddle",webhook_id,event_type,entity_id)
                 if fresh: store.audit("straddle_webhook",entity_id or webhook_id,event_type)
                 return self._send(200,{"received":True,"duplicate":not fresh})
+            if path=="/v1/dwolla/enroll-sandbox":
+                # TEMPORARY sandbox-enrollment door: carries no operator
+                # token (not yet set); the one-shot nonce is the
+                # credential, and the door exists only in the sandbox
+                # env while DWOLLA_ENROLL_ENABLED=true. Creates Dwolla
+                # sandbox test objects ONLY (no transfers, no gates);
+                # the result is resource IDs, never secrets.
+                if not rate_ok("enroll:"+self.client_address[0],limit=5,window=300):
+                    return self._send(429,{"error":"rate_limited"})
+                gate=_enroll_gate(cfg,self.headers.get("X-Enroll-Nonce",""))
+                if gate: return self._send(gate[0],{"error":gate[1]})
+                if not (cfg.dwolla_key and cfg.dwolla_secret):
+                    return self._send(503,{"error":"dwolla_not_configured"})
+                try:
+                    return self._send(200,_run_dwolla_enroll())
+                except ProviderDefinite as e:
+                    return self._send(e.status or 502,{"error":"dwolla_rejected","message":str(e)})
+                except ProviderAmbiguous as e:
+                    return self._send(502,{"error":"dwolla_ambiguous","message":str(e)})
             if not self._auth(): return self._send(401,{"error":"unauthorized"})
             if not rate_ok(self.client_address[0]): return self._send(429,{"error":"rate_limited"})
             body=self._body(); parts=path.split("/")
