@@ -123,6 +123,7 @@ class Handler(BaseHTTPRequestHandler):
                   "pull_provider":cfg.pull_provider,"dwolla_enabled":cfg.dwolla_enabled,"dwolla_pull_enabled":cfg.dwolla_pull_enabled,
                   "dwolla_sandbox_mode":cfg.dwolla_sandbox_mode and cfg.dwolla_env!="production",
                   "straddle_enabled":cfg.straddle_enabled,"straddle_pull_enabled":cfg.straddle_pull_enabled,"straddle_configured":injector.straddle_configured(),
+                  "straddle_sandbox_mode":cfg.straddle_sandbox_mode and cfg.straddle_env!="production",
                   "straddle_webhook_enabled":cfg.straddle_webhook_enabled,"straddle_webhook_configured":bool(cfg.straddle_webhook_secret),
                   "assigned_account_configured":injector.assigned_account_configured(),"assigned_account_enabled":cfg.assigned_account_enabled,
                   "per_transfer_cap_cents":cfg.per_transfer_cap_cents,"daily_cap_cents":cfg.daily_cap_cents})

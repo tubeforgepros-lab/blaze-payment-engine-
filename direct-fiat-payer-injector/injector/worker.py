@@ -74,6 +74,16 @@ same real-Mercury-balance recheck gates the seed, exactly as on every
 rail. A failed/reversed funding event, or a charge reversed before
 funding, never seeds or pushes.
 
+STRADDLE SANDBOX MODE (STRADDLE_SANDBOX_MODE, default OFF,
+non-production env only): for a Straddle record in sandbox mode, the
+seed's destination recheck and balance evidence resolve against the
+Straddle sandbox stand-ins instead of production Mercury (the paid
+funding event's amount for the record's charge is the evidence), and
+the push leg runs as ONE Straddle payout to the configured paykey
+(Injector.push_seeded). Production Mercury is never read or called.
+With the flag off, or in the production environment, behavior is
+exactly the Mercury path above.
+
 The justification record carries the master and derived keys, provider
 transfer id, amount, settled status and timestamp (provider's if it
 exposes one, otherwise when settlement was observed), sweep reference,
@@ -327,6 +337,17 @@ class SeederWorker:
             available = self.inj.sandbox_destination_evidence(r)
             if available is None or available < r["amount_cents"]:
                 return r  # credit not confirmed at the destination yet
+        elif r.get("pull_provider") == "straddle" and self.inj.straddle_sandbox_mode():
+            # Sandbox mode: the destination recheck and the balance
+            # evidence resolve against the Straddle sandbox stand-ins
+            # (the paid funding event's amount for this charge);
+            # production Mercury is never read. The seed's
+            # justification still rests on the funding-event evidence
+            # gathered by _straddle_stage above.
+            self.inj._check_destination_straddle_sandbox()
+            available = self.inj.straddle_sandbox_evidence(r)
+            if available is None or available < r["amount_cents"]:
+                return r  # funding amount not confirmed for this charge yet
         else:
             account = self.inj._check_destination()  # bound Chase ••9804, again
             available = balance_cents(account)

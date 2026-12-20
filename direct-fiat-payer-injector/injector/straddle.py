@@ -39,6 +39,14 @@ Flow of funds on this rail, in Straddle's own model:
      account's paykey, executed through the host-configured paykey
      token binding.
 
+SANDBOX MODE (STRADDLE_SANDBOX_MODE, default OFF, non-production
+env only): for a test-only end-to-end run, the core's Mercury
+binding, destination check and balance evidence resolve against
+Straddle sandbox stand-ins (the configured Customer read and the
+paid funding event's amount), and sandbox_push() below performs
+the push leg as ONE Straddle payout to the configured paykey.
+Production Mercury is never read or called. See injector/core.py.
+
 What has NO API, honestly: Straddle cannot read the balance of Meg's
 bank account before a charge (a paykey balance exists only when the
 linking provider supplies one, so this rail makes NO pre-pull balance
@@ -293,6 +301,26 @@ class StraddleClient:
             self._payment_body(paykey, amount_cents, idempotency_key),
             idempotency_key)
         return self._payment(data, amount_cents, write=True)
+    # -- sandbox-mode push leg (test-only end-to-end runs) -----------------
+    def sandbox_push(self, *, amount_cents, idempotency_key):
+        """Sandbox mode ONLY: ONE Straddle payout to Meg's own
+        host-configured paykey, standing in for the production
+        Mercury -> Chase push -- the me-to-me round trip, mirroring
+        production, where the pull source and the Chase destination
+        are both Meg's own accounts. Refuses unless sandbox mode is
+        on AND the environment is not production, so it can never
+        fire against production Straddle or real Mercury."""
+        if self.cfg.straddle_env == "production" or not self.cfg.straddle_sandbox_mode:
+            raise Refusal("straddle_sandbox_mode_off",
+                          "Sandbox push requires STRADDLE_SANDBOX_MODE with a non-production Straddle environment", 500)
+        if not self.cfg.straddle_paykey:
+            raise Refusal("straddle_paykey_missing",
+                          "Configure STRADDLE_PAYKEY (her paykey token) in host settings", 500)
+        payout = self.create_payout(paykey=self.cfg.straddle_paykey,
+                                    amount_cents=amount_cents,
+                                    idempotency_key=idempotency_key)
+        return {"provider_transaction_id": payout["id"],
+                "provider_status": payout["status"]}
     def create_assigned_account(self, enrollment=None, *, idempotency_key):
         """Create the ASSIGNED ACCOUNT on this rail: Meg's own Straddle
         Customer, plus her paykey when an external processor token is

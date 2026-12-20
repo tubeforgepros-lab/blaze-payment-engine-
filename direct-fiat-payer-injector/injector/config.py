@@ -84,6 +84,15 @@ class Config:
     straddle_pull_enabled: bool=False   # Straddle rail may write (charge leg)
     straddle_api_key: str=""
     straddle_env: str="sandbox"         # sandbox | production
+    straddle_sandbox_mode: bool=False   # test-only end-to-end mode: ONLY
+                                        # meaningful with STRADDLE_ENV !=
+                                        # production; the Mercury binding/
+                                        # destination/balance checks and
+                                        # the push leg resolve against
+                                        # Straddle sandbox stand-ins
+                                        # instead of production Mercury.
+                                        # Never active in production
+                                        # (see core).
     straddle_customer_id: str=""        # Meg's own Straddle Customer (herself)
     straddle_paykey: str=""             # her paykey TOKEN, bound to Chase
                                         # ••9804; a host-only secret -- the
@@ -150,6 +159,7 @@ class Config:
             straddle_pull_enabled=_bool(os.getenv("STRADDLE_PULL_ENABLED","false")),
             straddle_api_key=os.getenv("STRADDLE_API_KEY",""),
             straddle_env=os.getenv("STRADDLE_ENV","sandbox").strip().lower(),
+            straddle_sandbox_mode=_bool(os.getenv("STRADDLE_SANDBOX_MODE","false")),
             straddle_customer_id=os.getenv("STRADDLE_CUSTOMER_ID",""),
             straddle_paykey=os.getenv("STRADDLE_PAYKEY",""),
             straddle_consent_type=os.getenv("STRADDLE_CONSENT_TYPE","internet").strip().lower(),

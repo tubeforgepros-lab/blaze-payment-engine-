@@ -29,6 +29,7 @@ from .assigned import AssignedAccountPusher
 from .dwolla import CREDIT_DONE
 from .errors import ProviderAmbiguous, ProviderDefinite, Refusal
 from .mercury import balance_cents, exposed_last4
+from .straddle import FUNDING_DONE
 
 SETTLED = {"settled", "funds_available", "processed", "paid"}
 # "processed" = Dwolla's settled; "paid" = Straddle's funded charge
@@ -116,6 +117,14 @@ class Injector:
         back to the production Mercury binding exactly as before."""
         return bool(self.cfg.dwolla_sandbox_mode
                     and self.cfg.dwolla_env != "production")
+    def straddle_sandbox_mode(self):
+        """Test-only Straddle sandbox mode: the host flag is on AND
+        the Straddle environment is not production. In production
+        this is always False, whatever the flag says, and every
+        behavior below falls back to the production Mercury binding
+        exactly as before."""
+        return bool(self.cfg.straddle_sandbox_mode
+                    and self.cfg.straddle_env != "production")
     def _check_destination_sandbox(self):
         """Sandbox-mode destination check (Dwolla reads only, never
         Mercury): the stand-in external funding source wired into
@@ -147,6 +156,29 @@ class Injector:
         ev = self.dwolla.credit_evidence(credit_id)
         if ev.get("credit_status") not in CREDIT_DONE: return None
         return ev.get("amount_cents")
+    def _check_destination_straddle_sandbox(self):
+        """Sandbox-mode destination check (Straddle reads only, never
+        Mercury): Meg's configured Straddle Customer reads back with
+        the configured id and a legible status (get_customer enforces
+        both). Returns a marker dict; sandbox callers never pass it
+        to the Mercury balance helpers."""
+        if self.straddle is None:
+            raise Refusal("binding_missing", "No Straddle client configured", 500)
+        customer = self.straddle.get_customer(self.cfg.straddle_customer_id)
+        return {"id": "straddle-sandbox-destination", "sandbox": True,
+                "customer_status": customer.get("status")}
+    def straddle_sandbox_evidence(self, record):
+        """Sandbox-mode seed evidence (Straddle reads only): the
+        amount of the PAID charge_deposit funding event for this
+        record's charge, in cents -- the sandbox analog of the
+        real-Mercury-balance recheck. None until the funding event
+        reads paid with a legible amount; the worker holds the seed
+        meanwhile."""
+        charge_id = (record or {}).get("pull_transaction_id")
+        if not charge_id or self.straddle is None: return None
+        ev = self.straddle.funding_evidence(charge_id)
+        if ev.get("funding_status") not in FUNDING_DONE: return None
+        return ev.get("funding_amount_cents")
     def _check_destination(self):
         """Pre-write Mercury reads: bound own Chase ••9804, active, eligible."""
         account = self.mercury.source_account(); recipient = self.mercury.recipient()
@@ -217,7 +249,19 @@ class Injector:
                     and self.cfg.ach_authorization_ref and self.dwolla is not None):
                 raise Refusal("binding_missing", "Host Dwolla pull/push binding or recorded ACH consent is not configured", 500)
         elif provider_name == "straddle":
-            if not (self.cfg.mercury_api_token and self.cfg.mercury_source_account_id
+            if self.straddle_sandbox_mode():
+                # Sandbox mode: the Mercury binding and the recorded
+                # consent reference are satisfied by the Straddle
+                # sandbox stand-ins (test fixtures only; no real
+                # account is debited, so no real consent exists to
+                # record). The Straddle binding itself is still
+                # required in full.
+                if not (self.cfg.straddle_api_key
+                        and self.cfg.straddle_customer_id
+                        and self.cfg.straddle_paykey
+                        and self.straddle is not None):
+                    raise Refusal("binding_missing", "Host Straddle sandbox binding is not configured", 500)
+            elif not (self.cfg.mercury_api_token and self.cfg.mercury_source_account_id
                     and self.cfg.mercury_own_recipient_id and self.cfg.straddle_api_key
                     and self.cfg.straddle_customer_id and self.cfg.straddle_paykey
                     and self.cfg.ach_authorization_ref and self.straddle is not None):
@@ -230,6 +274,8 @@ class Injector:
             raise Refusal("binding_missing", "Host pull/push binding or recorded ACH consent is not configured", 500)
         if provider_name == "dwolla" and self.dwolla_sandbox_mode():
             self._check_destination_sandbox()  # Dwolla reads only; never Mercury
+        elif provider_name == "straddle" and self.straddle_sandbox_mode():
+            self._check_destination_straddle_sandbox()  # Straddle reads only; never Mercury
         else:
             self._check_destination()  # never pull toward a wrong/ineligible destination
         provider = self._provider_for()
@@ -349,6 +395,29 @@ class Injector:
                                   provider_transaction_id=result["provider_transaction_id"],
                                   provider_status=result["provider_status"])
             self.store.audit("submitted", key, "dwolla-sandbox"); return r
+        if r.get("pull_provider") == "straddle" and self.straddle_sandbox_mode():
+            # Sandbox mode: the push leg is ONE Straddle payout to
+            # the configured paykey (see StraddleClient.sandbox_push);
+            # production Mercury is never called. Destination is
+            # rechecked against Straddle first, exactly like the
+            # Mercury path rechecks its recipient before writing.
+            self._check_destination_straddle_sandbox()
+            r = self.store.update(key, state="PUSH_SUBMITTING")
+            self.store.audit("push_submitting", key, r["push_idempotency_key"])
+            try:
+                result = self.straddle.sandbox_push(
+                    amount_cents=r["amount_cents"],
+                    idempotency_key=r["push_idempotency_key"])
+            except ProviderDefinite as e:
+                r = self.store.update(key, state="REJECTED", error=str(e)[:300])
+                self.store.audit("push_rejected", key, str(e)[:200]); return r
+            except ProviderAmbiguous as e:
+                r = self.store.update(key, state="UNKNOWN", unknown_stage="push", error=str(e)[:300])
+                self.store.audit("unknown", key, f"push: {str(e)[:200]}"); return r
+            r = self.store.update(key, state="SUBMITTED", error=None,
+                                  provider_transaction_id=result["provider_transaction_id"],
+                                  provider_status=result["provider_status"])
+            self.store.audit("submitted", key, "straddle-sandbox"); return r
         if self.cfg.assigned_account_enabled:
             # Meg's settled push design: the push runs ONLY through the
             # assigned account's rail-token binding. The executor
