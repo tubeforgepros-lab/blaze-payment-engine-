@@ -338,5 +338,88 @@ class DwollaClientTests(unittest.TestCase):
             c.balance()
 
 
+class _FakeHTTPResponse:
+    """Minimal stand-in for the object urllib.request.urlopen returns."""
+    def __init__(self, status, body=b"", headers=None):
+        self.status = status
+        self._body = body if isinstance(body, bytes) else body.encode()
+        self.headers = headers or {}
+    def read(self): return self._body
+    def __enter__(self): return self
+    def __exit__(self, *exc): return False
+
+
+class DwollaTokenWireTests(unittest.TestCase):
+    """Wire-shape tests: the REAL _request transport runs, with
+    urllib.request.urlopen patched to capture the exact requests.
+    The token endpoint must see a plain-JSON Accept + form body;
+    API resource calls must keep the HAL Accept."""
+
+    def setUp(self):
+        self.guard = patch.object(socket, "socket",
+                                  side_effect=AssertionError("network escaped"))
+        self.guard.start()
+
+    def tearDown(self):
+        self.guard.stop()
+
+    def client(self, urlopen):
+        base = dict(dwolla_key="k", dwolla_secret="s", dwolla_env="sandbox",
+                    dwolla_customer_id="cust-1", dwolla_funding_source_id="fs-bank",
+                    dwolla_balance_funding_source_id="fs-balance",
+                    dwolla_mercury_funding_source_id="fs-mercury")
+        return DwollaPullClient(Config(**base))
+
+    def test_token_request_shape_and_api_calls_keep_hal_accept(self):
+        requests = []
+        def fake_urlopen(req, timeout=None):
+            requests.append(req)
+            if req.full_url.endswith("/token"):
+                return _FakeHTTPResponse(
+                    200, '{"access_token":"tok-1","expires_in":3600}')
+            if req.full_url.endswith("/transfers"):
+                return _FakeHTTPResponse(201, "", {
+                    "Location": "https://api-sandbox.dwolla.com/transfers/debit-1"})
+            raise AssertionError(f"unexpected URL: {req.full_url}")
+        c = self.client(fake_urlopen)
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            out = c.pull(amount_cents=100, idempotency_key="wire-0001-pull")
+        self.assertEqual(out["pull_transaction_id"], "debit-1")
+        self.assertEqual(len(requests), 2)
+        token_req, transfer_req = requests
+        # -- the token request: form body, plain-JSON Accept ----------
+        self.assertEqual(token_req.get_method(), "POST")
+        self.assertTrue(token_req.full_url.startswith(
+            "https://accounts-sandbox.dwolla.com"))
+        self.assertTrue(token_req.full_url.endswith("/token"))
+        self.assertEqual(token_req.get_header("Content-type"),
+                         "application/x-www-form-urlencoded")
+        self.assertEqual(token_req.get_header("Accept"), "application/json")
+        self.assertEqual(token_req.data, b"grant_type=client_credentials")
+        self.assertTrue(token_req.get_header("Authorization").startswith("Basic "))
+        # -- the API resource call: HAL Accept unchanged ----------------
+        self.assertEqual(transfer_req.get_header("Accept"),
+                         "application/vnd.dwolla.v1.hal+json")
+        self.assertEqual(transfer_req.get_header("Content-type"),
+                         "application/vnd.dwolla.v1.hal+json")
+        self.assertEqual(transfer_req.get_header("Authorization"), "Bearer tok-1")
+
+    def test_token_failure_surfaces_dwolla_error_body(self):
+        import io
+        def fake_urlopen(req, timeout=None):
+            raise urllib.error.HTTPError(
+                req.full_url, 401, "Unauthorized", {},
+                io.BytesIO(b'{"error":"invalid_client",'
+                           b'"error_description":"Client authentication failed"}'))
+        c = self.client(fake_urlopen)
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            with self.assertRaises(Refusal) as ctx:
+                c.pull(amount_cents=100, idempotency_key="wire-0002-pull")
+        self.assertIn("401", ctx.exception.message)
+        self.assertIn("invalid_client", ctx.exception.message)
+        self.assertIn("Client authentication failed", ctx.exception.message)
+        self.assertNotIn("azpz", ctx.exception.message)  # base64("k:s") never leaks
+
+
 if __name__ == "__main__":
     unittest.main()

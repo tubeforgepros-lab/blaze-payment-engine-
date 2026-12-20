@@ -123,18 +123,35 @@ class DwollaPullClient:
         basic = base64.b64encode(
             f"{self.cfg.dwolla_key}:{self.cfg.dwolla_secret}".encode()).decode()
         try:
+            # The OAuth token endpoint is NOT a HAL API resource: it
+            # answers only application/json and rejects the HAL Accept
+            # header with 406, so this request overrides Accept (the
+            # transport merges caller headers over its HAL default).
+            # Content-Type is the form type, set by the transport for
+            # form bodies. API resource calls keep the HAL Accept.
             status, text, _ = self._request(
                 "POST", self.accounts + "/token",
                 form={"grant_type": "client_credentials"},
-                headers={"Authorization": f"Basic {basic}"})
+                headers={"Authorization": f"Basic {basic}",
+                         "Accept": "application/json"})
         except (TimeoutError, socket.timeout, urllib.error.URLError, OSError) as e:
             raise Refusal("provider_read_failed",
                           f"Dwolla token fetch failed before any write: {type(e).__name__}", 502)
         try: data = json.loads(text)
         except Exception: data = None
         if status != 200 or not isinstance(data, dict) or not data.get("access_token"):
+            # Surface Dwolla's own error code/message (never the
+            # credentials) so a rejection is diagnosable: the token
+            # endpoint answers OAuth-style {"error", "error_description"}
+            # or API-style {"code", "message"} bodies.
+            detail = ""
+            if isinstance(data, dict):
+                code = data.get("code") or data.get("error")
+                message = data.get("message") or data.get("error_description")
+                if code and message: detail = f" ({code}: {message})"
+                elif code or message: detail = f" ({code or message})"
             raise Refusal("provider_read_failed",
-                          f"Dwolla token fetch returned {status} before any write", 502)
+                          f"Dwolla token fetch returned {status} before any write{detail}", 502)
         self._token = data["access_token"]
         try: expires_in = int(data.get("expires_in") or 3600)
         except (TypeError, ValueError): expires_in = 3600
