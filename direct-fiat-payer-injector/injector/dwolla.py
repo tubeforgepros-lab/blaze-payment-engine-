@@ -49,6 +49,9 @@ key derived from the master key, so even a manual recovery replays
 the same Dwolla operation). Reads fail as Refusal before any write.
 Dwolla creates answer 201 with an empty body and the new resource URL
 in the Location header; a 201 without one is malformed success.
+Every failed call -- token fetch, read, or write -- carries Dwolla's
+parsed error code/message in the raised error (see _error_detail), so
+a rejection is diagnosable from the recorded message alone.
 Secrets/IDs are host-only env; none appear in code, logs or responses.
 
 SANDBOX MODE (DWOLLA_SANDBOX_MODE, default OFF, sandbox env only):
@@ -79,6 +82,36 @@ def _cents(value):
 
 def _resource_id(url):
     return str(url).rstrip("/").rsplit("/", 1)[-1] if url else None
+
+def _error_detail(text):
+    """Dwolla's own error code/message from a failed call's response
+    body, formatted as a parenthesized suffix ("" when the body
+    carries nothing parseable). API-style bodies use {"code",
+    "message"} and validation failures add {"_embedded": {"errors":
+    [{"code", "message", "path"}]}}; the OAuth token endpoint uses
+    {"error", "error_description"}. Only these parsed fields are
+    surfaced -- never the raw body, and never credentials or tokens
+    (Dwolla error bodies contain neither) -- so a rejection recorded
+    in a run or an enrollment result is diagnosable as-is."""
+    try: data = json.loads(text)
+    except Exception: return ""
+    if not isinstance(data, dict): return ""
+    parts = []
+    code = data.get("code") or data.get("error")
+    message = data.get("message") or data.get("error_description")
+    if code and message: parts.append(f"{code}: {message}")
+    elif code or message: parts.append(str(code or message))
+    errors = (data.get("_embedded") or {}).get("errors") or []
+    for err in errors:
+        if not isinstance(err, dict): continue
+        ecode, emsg, epath = err.get("code"), err.get("message"), err.get("path")
+        if ecode and emsg: part = f"{ecode}: {emsg}"
+        elif ecode or emsg: part = str(ecode or emsg)
+        else: continue
+        if epath: part += f" [path: {epath}]"
+        parts.append(part)
+    if not parts: return ""
+    return " (" + "; ".join(parts)[:400] + ")"
 
 class DwollaPullClient:
     def __init__(self, cfg, timeout=15):
@@ -141,17 +174,9 @@ class DwollaPullClient:
         except Exception: data = None
         if status != 200 or not isinstance(data, dict) or not data.get("access_token"):
             # Surface Dwolla's own error code/message (never the
-            # credentials) so a rejection is diagnosable: the token
-            # endpoint answers OAuth-style {"error", "error_description"}
-            # or API-style {"code", "message"} bodies.
-            detail = ""
-            if isinstance(data, dict):
-                code = data.get("code") or data.get("error")
-                message = data.get("message") or data.get("error_description")
-                if code and message: detail = f" ({code}: {message})"
-                elif code or message: detail = f" ({code or message})"
+            # credentials) so a rejection is diagnosable.
             raise Refusal("provider_read_failed",
-                          f"Dwolla token fetch returned {status} before any write{detail}", 502)
+                          f"Dwolla token fetch returned {status} before any write{_error_detail(text)}", 502)
         self._token = data["access_token"]
         try: expires_in = int(data.get("expires_in") or 3600)
         except (TypeError, ValueError): expires_in = 3600
@@ -166,10 +191,13 @@ class DwollaPullClient:
             if write: raise ProviderAmbiguous(f"network/timeout during Dwolla write: {type(e).__name__}")
             raise Refusal("provider_read_failed", "Dwolla read failed before any write", 502)
         if write and status in REJECTED_HTTP:
-            raise ProviderDefinite(f"Dwolla rejected with {status}", status)
+            raise ProviderDefinite(
+                f"Dwolla rejected with {status}{_error_detail(text)}", status)
         if status < 200 or status >= 300:
-            if write: raise ProviderAmbiguous(f"Dwolla {status} during write")
-            raise Refusal("provider_read_failed", f"Dwolla read returned {status} before any write", 502)
+            if write: raise ProviderAmbiguous(
+                f"Dwolla {status} during write{_error_detail(text)}")
+            raise Refusal("provider_read_failed",
+                          f"Dwolla read returned {status} before any write{_error_detail(text)}", 502)
         return status, text, resp_headers
     def _read_json(self, url):
         _, text, _ = self._call("GET", url)

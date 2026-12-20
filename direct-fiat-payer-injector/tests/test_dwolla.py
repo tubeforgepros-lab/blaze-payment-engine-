@@ -337,6 +337,67 @@ class DwollaClientTests(unittest.TestCase):
         with self.assertRaises(Refusal):
             c.balance()
 
+    @staticmethod
+    def _failing_transport(status, body_text):
+        def fake(method, url, body=None, form=None, headers=None):
+            if url.endswith("/token"):
+                return 200, '{"access_token":"tok-1"}', {}
+            return status, body_text, {}
+        return fake
+
+    def test_write_403_surfaces_dwolla_error_body(self):
+        import json as _json
+        body = _json.dumps({"code": "Forbidden",
+                            "message": "The application is not authorized "
+                                       "to perform this action"})
+        c = self.client(self._failing_transport(403, body))
+        with self.assertRaises(ProviderDefinite) as ctx:
+            c.create_customer({"firstName": "Jane"},
+                              idempotency_key="enroll-surf-1")
+        msg = str(ctx.exception)
+        self.assertEqual(ctx.exception.status, 403)
+        self.assertIn("403", msg)
+        self.assertIn("Forbidden", msg)
+        self.assertIn("not authorized", msg)
+        self.assertNotIn("tok-1", msg)  # the bearer token never leaks
+
+    def test_write_403_surfaces_embedded_validation_errors(self):
+        import json as _json
+        body = _json.dumps({
+            "code": "ValidationError", "message": "Validation failed",
+            "_embedded": {"errors": [
+                {"code": "InvalidFormat", "message": "Invalid value",
+                 "path": "/ssn"},
+                {"code": "Required", "message": "Field is required",
+                 "path": "/address1"}]}})
+        c = self.client(self._failing_transport(403, body))
+        with self.assertRaises(ProviderDefinite) as ctx:
+            c.create_customer({"firstName": "Jane"},
+                              idempotency_key="enroll-surf-2")
+        msg = str(ctx.exception)
+        self.assertIn("ValidationError", msg)
+        self.assertIn("InvalidFormat", msg)
+        self.assertIn("/ssn", msg)
+        self.assertIn("Required", msg)
+        self.assertIn("/address1", msg)
+
+    def test_read_failure_surfaces_dwolla_error_body(self):
+        import json as _json
+        body = _json.dumps({"error": "access_denied",
+                            "error_description": "Read access denied"})
+        c = self.client(self._failing_transport(403, body))
+        with self.assertRaises(Refusal) as ctx:
+            c.balance()
+        self.assertIn("access_denied", ctx.exception.message)
+        self.assertIn("Read access denied", ctx.exception.message)
+
+    def test_unparseable_error_body_keeps_plain_message(self):
+        c = self.client(self._failing_transport(403, "not json at all"))
+        with self.assertRaises(ProviderDefinite) as ctx:
+            c.create_customer({"firstName": "Jane"},
+                              idempotency_key="enroll-surf-3")
+        self.assertEqual(str(ctx.exception), "Dwolla rejected with 403")
+
 
 class _FakeHTTPResponse:
     """Minimal stand-in for the object urllib.request.urlopen returns."""
