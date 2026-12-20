@@ -76,6 +76,18 @@ class DwollaWorkerTests(unittest.TestCase):
         self.assertFalse(cfg.dwolla_sandbox_mode)
         self.assertEqual(cfg.dwolla_sandbox_destination_customer_id, "")
         self.assertEqual((cfg.per_transfer_cap_cents, cfg.daily_cap_cents), (100, 100))
+
+    def test_config_accepts_dwola_single_l_aliases(self):
+        # Meg saved the sandbox credentials under the one-L spellings
+        # DWOLA_KEY / DWOLA_SECRET; each alone must populate the config.
+        env = {"DWOLLA_KEY": "", "DWOLA_API_KEY": "",
+               "DWOLA_KEY": "alias-key-1",
+               "DWOLLA_SECRET": "", "DWOLA_SECRET_KEY": "",
+               "DWOLA_SECRET": "alias-secret-1"}
+        with patch.dict("os.environ", env, clear=False):
+            cfg = Config.from_env()
+        self.assertEqual(cfg.dwolla_key, "alias-key-1")
+        self.assertEqual(cfg.dwolla_secret, "alias-secret-1")
         app = (ROOT / "app.py").read_text()
         self.assertIn('"dwolla_enabled"', app)  # /health exposes the gates
         self.assertIn('"dwolla_pull_enabled"', app)
