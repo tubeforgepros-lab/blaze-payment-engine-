@@ -49,6 +49,32 @@ def _run_dwolla_enroll():
         mod=importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
         _enroll_fn=mod.enroll
     return _enroll_fn(DwollaPullClient(cfg),uuid.uuid4().hex[:12])
+_fresh_test_mod=None
+def _fresh_test_module():
+    """Load (once) the fresh-identity test tool module. Kept as a
+    module global so tests can patch its _sleep instead of really
+    waiting out the delayed-status check."""
+    global _fresh_test_mod
+    if _fresh_test_mod is None:
+        spec=importlib.util.spec_from_file_location(
+            "dwolla_sandbox_fresh_test",
+            pathlib.Path(__file__).resolve().parent/"tools"/"dwolla_sandbox_fresh_test.py")
+        _fresh_test_mod=importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(_fresh_test_mod)
+    return _fresh_test_mod
+def _run_dwolla_fresh_test():
+    """FRESH-IDENTITY sandbox probe (temporary route only): creates
+    TWO sandbox Customers with fully unique test identities (one
+    unverified-type, one personal Verified with firstName `verified`
+    but a unique SSN/DOB/address/account number), attempts the bank
+    funding-source create on each, and reads each Customer's status
+    immediately and again after a wait -- testing whether Dwolla
+    suspends EVERY API-created Customer under this account or only
+    the repeated enrollment-fixture identity. The ONLY Dwolla writes
+    are those two Customer creates and two funding-source creates;
+    the result carries ids/types/statuses and Dwolla's exact errors
+    only -- never the generated identity values or any secret."""
+    return _fresh_test_module().fresh_test(DwollaPullClient(cfg),uuid.uuid4().hex[:12])
 def _run_dwolla_inspect():
     """READ-ONLY Dwolla sandbox inspection (temporary route only):
     GETs only -- root link relations, the Account resource, the
@@ -171,6 +197,28 @@ class Handler(BaseHTTPRequestHandler):
                 if not (cfg.dwolla_key and cfg.dwolla_secret):
                     return self._send(503,{"error":"dwolla_not_configured"})
                 return self._send(200,_run_dwolla_inspect())
+            if path=="/v1/dwolla/fresh-test-sandbox":
+                # TEMPORARY fresh-identity probe door: SAME gating as
+                # the enroll/inspect doors (sandbox env +
+                # DWOLLA_ENROLL_ENABLED + one-shot nonce). Creates
+                # TWO sandbox Customers with fully unique test
+                # identities and ONE bank funding source on each
+                # (the only writes it is allowed), then reads their
+                # statuses immediately and after a wait. The result
+                # is ids/types/statuses and Dwolla's exact errors
+                # only -- never identity values or secrets.
+                if not rate_ok("fresh-test:"+self.client_address[0],limit=5,window=300):
+                    return self._send(429,{"error":"rate_limited"})
+                gate=_enroll_gate(cfg,self.headers.get("X-Enroll-Nonce",""))
+                if gate: return self._send(gate[0],{"error":gate[1]})
+                if not (cfg.dwolla_key and cfg.dwolla_secret):
+                    return self._send(503,{"error":"dwolla_not_configured"})
+                try:
+                    return self._send(200,_run_dwolla_fresh_test())
+                except ProviderDefinite as e:
+                    return self._send(e.status or 502,{"error":"dwolla_rejected","message":str(e)})
+                except ProviderAmbiguous as e:
+                    return self._send(502,{"error":"dwolla_ambiguous","message":str(e)})
             if not self._auth(): return self._send(401,{"error":"unauthorized"})
             if not rate_ok(self.client_address[0]): return self._send(429,{"error":"rate_limited"})
             body=self._body(); parts=path.split("/")
