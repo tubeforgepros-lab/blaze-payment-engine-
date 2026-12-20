@@ -1,0 +1,138 @@
+import os
+from dataclasses import dataclass
+def _bool(v): return str(v).strip().lower() in {"1","true","yes","on"}
+@dataclass(frozen=True)
+class Config:
+    # Every gate defaults OFF. Preparing/deploying code never enables money.
+    enabled: bool=False                 # master 1 Push and Go gate
+    ach_pull_enabled: bool=False        # authorized ACH pull leg
+    push_enabled: bool=False            # direct push leg
+    worker_enabled: bool=False          # background worker (separate gate)
+    seeder_enabled: bool=False          # worker may create justified seeds
+    ledger_orchestration_enabled: bool=False  # worker runs the Ledger stage
+    ledger_sweep_enabled: bool=False    # Ledger stage may initiate the withdrawal (separate gate)
+    assigned_account_enabled: bool=False  # push leg runs through the assigned
+                                        # account's rail-token binding (separate gate)
+    worker_interval_seconds: int=60
+    worker_lease_seconds: int=300
+    worker_backoff_base_seconds: int=60
+    worker_backoff_max_seconds: int=3600
+    per_transfer_cap_cents: int=100
+    daily_cap_cents: int=100
+    # Push leg (Mercury), host-only
+    mercury_api_token: str=""
+    mercury_source_account_id: str=""
+    mercury_own_recipient_id: str=""
+    expected_destination_last4: str="9804"
+    private_push_method: str="ach"
+    # Pull leg (Plaid Transfer ACH debit of Meg's own authorized account), host-only
+    plaid_client_id: str=""
+    plaid_secret: str=""
+    plaid_access_token: str=""
+    plaid_account_id: str=""
+    plaid_legal_name: str=""
+    plaid_debit_ach_class: str=""       # explicit SEC class, never defaulted
+    plaid_env: str="production"
+    ach_authorization_ref: str=""       # recorded Nacha consent reference
+    # Ledger orchestration (Plaid Ledger stage), host-only
+    plaid_ledger_id: str=""             # blank = Plaid default ledger
+    plaid_sweep_funding_account_id: str=""  # blank = funding account associated
+                                        # with the Ledger (Dashboard-configured);
+                                        # the intended destination is Mercury
+    plaid_ledger_withdraw_network: str="ach"  # ach | same-day-ach (docs)
+    # Pull-provider selection: "plaid" (Plaid Transfer, default) or
+    # "dwolla" (Plaid Auth + Dwolla alternative rail). Host-only.
+    pull_provider: str="plaid"
+    # Dwolla pull rail (Plaid Auth + Dwolla), host-only
+    dwolla_enabled: bool=False          # Dwolla rail master gate
+    dwolla_pull_enabled: bool=False     # Dwolla rail may write (debit + credit legs)
+    dwolla_key: str=""
+    dwolla_secret: str=""
+    dwolla_env: str="sandbox"           # sandbox | production
+    dwolla_customer_id: str=""          # Meg's Business Verified Customer
+    dwolla_funding_source_id: str=""    # her bank funding source (enrollment)
+    dwolla_plaid_processor_token: str=""  # ...or create that source from this
+                                        # Plaid Auth processor token instead
+    dwolla_balance_funding_source_id: str=""  # blank = resolved from the Customer
+    dwolla_mercury_funding_source_id: str=""  # external source w/ Mercury details
+    dwolla_push_destination_funding_source_id: str=""  # assigned-account push
+                                        # destination (Chase ••9804 source)
+    # Straddle pull rail (Quiltt + Straddle), host-only
+    straddle_enabled: bool=False        # Straddle rail master gate
+    straddle_pull_enabled: bool=False   # Straddle rail may write (charge leg)
+    straddle_api_key: str=""
+    straddle_env: str="sandbox"         # sandbox | production
+    straddle_customer_id: str=""        # Meg's own Straddle Customer (herself)
+    straddle_paykey: str=""             # her paykey TOKEN, bound to Chase
+                                        # ••9804; a host-only secret -- the
+                                        # store holds only the paykey id
+    straddle_consent_type: str="internet"  # recorded consent channel (Nacha)
+    straddle_device_ip: str=""          # device IP recorded at consent, if any
+    straddle_webhook_enabled: bool=False  # webhook receiver gate (notification only)
+    straddle_webhook_secret: str=""     # whsec_ signing secret from the dashboard
+    operator_api_token: str=""
+    database_url: str=""
+    allow_inmemory_store: bool=False
+    port: int=8080
+    mercury_base_url: str="https://api.mercury.com/api/v1"
+    @classmethod
+    def from_env(cls):
+        return cls(
+            enabled=_bool(os.getenv("DIRECT_INJECTOR_ENABLED","false")),
+            ach_pull_enabled=_bool(os.getenv("ACH_PULL_ENABLED","false")),
+            push_enabled=_bool(os.getenv("PUSH_ENABLED","false")),
+            worker_enabled=_bool(os.getenv("WORKER_ENABLED","false")),
+            seeder_enabled=_bool(os.getenv("SEEDER_ENABLED","false")),
+            ledger_orchestration_enabled=_bool(os.getenv("LEDGER_ORCHESTRATION_ENABLED","false")),
+            ledger_sweep_enabled=_bool(os.getenv("LEDGER_SWEEP_ENABLED","false")),
+            assigned_account_enabled=_bool(os.getenv("ASSIGNED_ACCOUNT_ENABLED","false")),
+            worker_interval_seconds=int(os.getenv("WORKER_INTERVAL_SECONDS","60")),
+            worker_lease_seconds=int(os.getenv("WORKER_LEASE_SECONDS","300")),
+            worker_backoff_base_seconds=int(os.getenv("WORKER_BACKOFF_BASE_SECONDS","60")),
+            worker_backoff_max_seconds=int(os.getenv("WORKER_BACKOFF_MAX_SECONDS","3600")),
+            per_transfer_cap_cents=int(os.getenv("PER_TRANSFER_CAP_CENTS","100")),
+            daily_cap_cents=int(os.getenv("DAILY_CAP_CENTS","100")),
+            mercury_api_token=os.getenv("MERCURY_API_TOKEN",""),
+            mercury_source_account_id=os.getenv("MERCURY_SOURCE_ACCOUNT_ID",""),
+            mercury_own_recipient_id=os.getenv("MERCURY_OWN_RECIPIENT_ID",""),
+            expected_destination_last4=os.getenv("EXPECTED_DESTINATION_LAST4","9804"),
+            private_push_method=os.getenv("PRIVATE_PUSH_METHOD","ach").strip().lower(),
+            plaid_client_id=os.getenv("PLAID_CLIENT_ID",""),
+            plaid_secret=os.getenv("PLAID_SECRET",""),
+            plaid_access_token=os.getenv("PLAID_ACCESS_TOKEN",""),
+            plaid_account_id=os.getenv("PLAID_ACCOUNT_ID",""),
+            plaid_legal_name=os.getenv("PLAID_LEGAL_NAME",""),
+            plaid_debit_ach_class=os.getenv("PLAID_DEBIT_ACH_CLASS","").strip().lower(),
+            plaid_env=os.getenv("PLAID_ENV","production").strip().lower(),
+            ach_authorization_ref=os.getenv("ACH_AUTHORIZATION_REF",""),
+            plaid_ledger_id=os.getenv("PLAID_LEDGER_ID",""),
+            plaid_sweep_funding_account_id=os.getenv("PLAID_SWEEP_FUNDING_ACCOUNT_ID",""),
+            plaid_ledger_withdraw_network=os.getenv("PLAID_LEDGER_WITHDRAW_NETWORK","ach").strip().lower(),
+            pull_provider=os.getenv("PULL_PROVIDER","plaid").strip().lower(),
+            dwolla_enabled=_bool(os.getenv("DWOLLA_ENABLED","false")),
+            dwolla_pull_enabled=_bool(os.getenv("DWOLLA_PULL_ENABLED","false")),
+            dwolla_key=os.getenv("DWOLLA_KEY","") or os.getenv("DWOLA_API_KEY",""),
+            dwolla_secret=os.getenv("DWOLLA_SECRET","") or os.getenv("DWOLA_SECRET_KEY",""),
+            dwolla_env=os.getenv("DWOLLA_ENV","sandbox").strip().lower(),
+            dwolla_customer_id=os.getenv("DWOLLA_CUSTOMER_ID",""),
+            dwolla_funding_source_id=os.getenv("DWOLLA_FUNDING_SOURCE_ID",""),
+            dwolla_plaid_processor_token=os.getenv("DWOLLA_PLAID_PROCESSOR_TOKEN",""),
+            dwolla_balance_funding_source_id=os.getenv("DWOLLA_BALANCE_FUNDING_SOURCE_ID",""),
+            dwolla_mercury_funding_source_id=os.getenv("DWOLLA_MERCURY_FUNDING_SOURCE_ID",""),
+            dwolla_push_destination_funding_source_id=os.getenv("DWOLLA_PUSH_DESTINATION_FUNDING_SOURCE_ID",""),
+            straddle_enabled=_bool(os.getenv("STRADDLE_ENABLED","false")),
+            straddle_pull_enabled=_bool(os.getenv("STRADDLE_PULL_ENABLED","false")),
+            straddle_api_key=os.getenv("STRADDLE_API_KEY",""),
+            straddle_env=os.getenv("STRADDLE_ENV","sandbox").strip().lower(),
+            straddle_customer_id=os.getenv("STRADDLE_CUSTOMER_ID",""),
+            straddle_paykey=os.getenv("STRADDLE_PAYKEY",""),
+            straddle_consent_type=os.getenv("STRADDLE_CONSENT_TYPE","internet").strip().lower(),
+            straddle_device_ip=os.getenv("STRADDLE_DEVICE_IP",""),
+            straddle_webhook_enabled=_bool(os.getenv("STRADDLE_WEBHOOK_ENABLED","false")),
+            straddle_webhook_secret=os.getenv("STRADDLE_WEBHOOK_SECRET",""),
+            operator_api_token=os.getenv("OPERATOR_API_TOKEN",""),
+            database_url=os.getenv("DATABASE_URL",""),
+            allow_inmemory_store=_bool(os.getenv("ALLOW_INMEMORY_STORE","false")),
+            port=int(os.getenv("PORT","8080")),
+            mercury_base_url=os.getenv("MERCURY_BASE_URL","https://api.mercury.com/api/v1").rstrip("/"),
+        )
