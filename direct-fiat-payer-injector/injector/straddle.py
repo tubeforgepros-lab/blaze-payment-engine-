@@ -88,7 +88,14 @@ class StraddleClient:
     # -- transport ------------------------------------------------------
     def _request(self, method, url, body=None, headers=None):
         data = None
-        hdrs = {"Accept": "application/json"}
+        # Straddle sits behind Cloudflare, which rejects the default
+        # Python urllib user agent with a 403 (error 1010). A standard
+        # browser UA passes -- the same fix the Straddle connector
+        # helper has carried since Dec 19.
+        hdrs = {"Accept": "application/json",
+                "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/126.0 Safari/537.36"}
         if body is not None:
             data = json.dumps(body).encode()
             hdrs["Content-Type"] = "application/json"
