@@ -407,6 +407,72 @@ class DwollaPullClient:
         v = str(customer_id)
         url = v if v.startswith("http") else f"{self.base}/customers/{v}"
         return self._balance_fs_id_for(url, "")
+    # -- account inspection (read-only; sandbox diagnosis) ----------------
+    def root_links(self):
+        """Read-only API root (GET /): the link RELATION NAMES present
+        and the account id from the `account` link. Relation names
+        only -- no hrefs beyond the account id are returned, so the
+        shape of the account/application is visible without exposing
+        anything else."""
+        data = self._read_json(self.base + "/")
+        links = data.get("_links") if isinstance(data, dict) else None
+        if not isinstance(links, dict) or not links:
+            raise Refusal("provider_read_failed",
+                          "Malformed Dwolla root read", 502)
+        account_href = (links.get("account") or {}).get("href")
+        return {"links": sorted(links.keys()),
+                "account_id": _resource_id(account_href)}
+    def account(self, account_id):
+        """Read-only Account resource: id, display name, any
+        status/type fields present, and its link relation names.
+        Nothing else on the resource is surfaced."""
+        v = str(account_id)
+        url = v if v.startswith("http") else f"{self.base}/accounts/{v}"
+        data = self._read_json(url)
+        if not isinstance(data, dict):
+            raise Refusal("provider_read_failed",
+                          "Malformed Dwolla account read", 502)
+        out = {"id": _resource_id(
+                   (data.get("_links") or {}).get("self", {}).get("href")
+                   or data.get("id") or v),
+               "name": data.get("name"),
+               "links": sorted((data.get("_links") or {}).keys())}
+        for field in ("status", "type"):
+            if data.get(field) is not None: out[field] = data.get(field)
+        return out
+    def account_funding_sources(self, account_id):
+        """Read-only list of the Account's own funding sources:
+        id/name/type/status plus is_balance (type == "balance").
+        Account/routing numbers are never read or returned."""
+        v = str(account_id)
+        url = v if v.startswith("http") else f"{self.base}/accounts/{v}"
+        data = self._read_json(url + "/funding-sources")
+        items = (data.get("_embedded") or {}).get("funding-sources") or []
+        out = []
+        for fs in items:
+            if isinstance(fs, dict):
+                out.append({"id": _resource_id(
+                                (fs.get("_links") or {}).get("self", {}).get("href")
+                                or fs.get("id")),
+                            "name": fs.get("name"), "type": fs.get("type"),
+                            "status": fs.get("status"),
+                            "is_balance": fs.get("type") == "balance"})
+        return out
+    def recent_customers(self, limit=5):
+        """Read-only most-recent Customers (GET /customers?limit=N):
+        id/type/status ONLY -- no emails, names or other personal
+        data (unlike search_customers, which the enrollment tool uses
+        to match its own fixtures)."""
+        data = self._read_json(f"{self.base}/customers?limit={int(limit)}")
+        items = (data.get("_embedded") or {}).get("customers") or []
+        out = []
+        for c in items:
+            if isinstance(c, dict):
+                out.append({"id": _resource_id(
+                                (c.get("_links") or {}).get("self", {}).get("href")
+                                or c.get("id")),
+                            "type": c.get("type"), "status": c.get("status")})
+        return out
     # -- enrollment creates (used by tools/dwolla_sandbox_enroll.py) ------
     def create_customer(self, payload, *, idempotency_key):
         """ONE Customer create write. The payload is caller-supplied

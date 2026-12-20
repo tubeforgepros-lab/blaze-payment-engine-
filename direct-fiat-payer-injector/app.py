@@ -49,6 +49,23 @@ def _run_dwolla_enroll():
         mod=importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
         _enroll_fn=mod.enroll
     return _enroll_fn(DwollaPullClient(cfg),uuid.uuid4().hex[:12])
+def _run_dwolla_inspect():
+    """READ-ONLY Dwolla sandbox inspection (temporary route only):
+    GETs only -- root link relations, the Account resource, the
+    Account's funding sources, the most recent Customers. Returns
+    ids, names, types, statuses and link relation names ONLY --
+    never emails, account/routing numbers, credentials or tokens.
+    Exists to diagnose why funding-source creation is refused at
+    the application/account level; it performs ZERO Dwolla writes."""
+    client=DwollaPullClient(cfg)
+    root=client.root_links()
+    report={"root_links":root["links"],"account_id":root["account_id"],
+            "account":None,"account_funding_sources":[],
+            "recent_customers":client.recent_customers(limit=5)}
+    if root["account_id"]:
+        report["account"]=client.account(root["account_id"])
+        report["account_funding_sources"]=client.account_funding_sources(root["account_id"])
+    return report
 _hits=defaultdict(deque)
 def rate_ok(ip,limit=10,window=60):
     now=time.time(); q=_hits[ip]
@@ -140,6 +157,20 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(e.status or 502,{"error":"dwolla_rejected","message":str(e)})
                 except ProviderAmbiguous as e:
                     return self._send(502,{"error":"dwolla_ambiguous","message":str(e)})
+            if path=="/v1/dwolla/inspect-sandbox":
+                # TEMPORARY sandbox-inspection door: READ-ONLY sibling
+                # of the enrollment door, with the SAME gating (sandbox
+                # env + DWOLLA_ENROLL_ENABLED + one-shot nonce). It
+                # performs ZERO Dwolla writes (GETs only) and returns
+                # ids/names/types/statuses/link relation names only --
+                # never emails, account/routing numbers or secrets.
+                if not rate_ok("inspect:"+self.client_address[0],limit=5,window=300):
+                    return self._send(429,{"error":"rate_limited"})
+                gate=_enroll_gate(cfg,self.headers.get("X-Enroll-Nonce",""))
+                if gate: return self._send(gate[0],{"error":gate[1]})
+                if not (cfg.dwolla_key and cfg.dwolla_secret):
+                    return self._send(503,{"error":"dwolla_not_configured"})
+                return self._send(200,_run_dwolla_inspect())
             if not self._auth(): return self._send(401,{"error":"unauthorized"})
             if not rate_ok(self.client_address[0]): return self._send(429,{"error":"rate_limited"})
             body=self._body(); parts=path.split("/")
