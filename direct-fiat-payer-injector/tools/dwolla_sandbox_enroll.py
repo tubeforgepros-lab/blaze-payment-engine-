@@ -76,6 +76,16 @@ from injector.errors import (ProviderAmbiguous, ProviderDefinite,
 # 222222226 and placeholder personal data / test SSN 123-45-6789).
 # These are test values for the sandbox environment only -- they are
 # not any real person's data and must never be used in production.
+#
+# SANDBOX STATUS RULE (developers.dwolla.com, "Testing in the
+# Sandbox"): a Verified Customer's resulting status is SIMULATED by
+# the firstName value -- supplying `verified` as firstName makes the
+# created Customer land in `verified` status (other trigger values:
+# retry, kba, document, suspended). Both fixture Customers below are
+# personal Verified Customers, so both use firstName `verified`; with
+# any ordinary first name the Customer lands in a non-verified status
+# and Dwolla refuses funding-source creation on it with
+# 403 InvalidResourceState "Resource cannot be modified."
 TEST_ROUTING_NUMBER = "222222226"
 PRIMARY_ACCOUNT_NUMBER = "123456789"
 DESTINATION_ACCOUNT_NUMBER = "987654321"
@@ -134,11 +144,29 @@ def _find_bank_funding_source(client, step, customer_id):
     return None
 
 
+def _with_customer_status(e, status, label="customer_status"):
+    """Rebuild a step failure so its report also carries the fixture
+    Customer's status (read immediately after that Customer was
+    created/found): appended to the message and set as the
+    customer_status attribute. Step/method/path/HTTP status are
+    preserved, so the pinpointed call stays exact."""
+    err = ProviderStepError(
+        e.step, e.method, e.path, f"{e} ({label}={status})", e.status)
+    err.customer_status = getattr(e, "customer_status", None) or status
+    return err
+
+
 def _enroll_one(client, tag, role, first_name, last_name, account_number,
                 fs_name):
     """One fixture Customer + its bank funding source, reusing an
     existing email match and its existing bank source when present.
-    Returns (customer_id, funding_source_id, status, reused)."""
+    Returns (customer_id, funding_source_id, status, reused).
+
+    The Customer's status is read IMMEDIATELY after the Customer is
+    created/found -- before any funding-source call -- and any later
+    step failure carries that status, so a rejection (e.g. Dwolla
+    refusing a funding source on a non-verified Customer) shows the
+    exact status the Customer was in when it was refused."""
     payload = _customer_payload(role, tag, first_name, last_name)
     email = payload["email"]
     existing = _find_customer(client, f"find_{role}_customer", email)
@@ -151,19 +179,23 @@ def _enroll_one(client, tag, role, first_name, last_name, account_number,
             lambda: client.create_customer(
                 payload,
                 idempotency_key=f"sandbox-enroll-{tag}-{role}-customer"))
-    fs_id = _find_bank_funding_source(
-        client, f"find_{role}_funding_source", customer_id)
-    if not fs_id:
-        fs_id = _step(
-            f"create_{role}_funding_source", "POST",
-            f"/customers/{customer_id}/funding-sources",
-            lambda: client.create_bank_funding_source(
-                customer_id, routing_number=TEST_ROUTING_NUMBER,
-                account_number=account_number, name=fs_name,
-                idempotency_key=f"sandbox-enroll-{tag}-{role}-funding-source"))
     status = _step(f"read_{role}_customer_status", "GET",
                    f"/customers/{customer_id}",
                    lambda: client.customer(customer_id))["status"]
+    try:
+        fs_id = _find_bank_funding_source(
+            client, f"find_{role}_funding_source", customer_id)
+        if not fs_id:
+            fs_id = _step(
+                f"create_{role}_funding_source", "POST",
+                f"/customers/{customer_id}/funding-sources",
+                lambda: client.create_bank_funding_source(
+                    customer_id, routing_number=TEST_ROUTING_NUMBER,
+                    account_number=account_number, name=fs_name,
+                    idempotency_key=(
+                        f"sandbox-enroll-{tag}-{role}-funding-source")))
+    except ProviderStepError as e:
+        raise _with_customer_status(e, status) from e
     return customer_id, fs_id, status, reused
 
 
@@ -172,17 +204,30 @@ def enroll(client, tag):
     client's own; in tests a mocked _request). Returns the printed
     result dict: non-secret IDs and statuses only. On failure raises
     ProviderStepError naming the exact step + method + path."""
+    # firstName `verified` is Dwolla's sandbox status trigger (see the
+    # fixture note above): both fixture Customers are personal
+    # Verified Customers and must land in `verified` status, or
+    # Dwolla refuses their funding sources. primary_status is read
+    # inside _enroll_one immediately after creation; every failure
+    # from this point on carries it in its report.
     primary_id, primary_fs_id, primary_status, primary_reused = _enroll_one(
-        client, tag, "primary", "Jane", "Doe", PRIMARY_ACCOUNT_NUMBER,
+        client, tag, "primary", "verified", "Doe", PRIMARY_ACCOUNT_NUMBER,
         "TubeForge Sandbox Primary")
-    primary_balance_id = _step(
-        "resolve_primary_balance_funding_source", "GET",
-        f"/customers/{primary_id}/funding-sources",
-        lambda: client.balance_funding_source_id(primary_id))
-    destination_id, destination_fs_id, destination_status, \
-        destination_reused = _enroll_one(
-            client, tag, "destination", "John", "Doe",
-            DESTINATION_ACCOUNT_NUMBER, "TubeForge Sandbox Destination")
+    try:
+        primary_balance_id = _step(
+            "resolve_primary_balance_funding_source", "GET",
+            f"/customers/{primary_id}/funding-sources",
+            lambda: client.balance_funding_source_id(primary_id))
+        destination_id, destination_fs_id, destination_status, \
+            destination_reused = _enroll_one(
+                client, tag, "destination", "verified", "Doe",
+                DESTINATION_ACCOUNT_NUMBER, "TubeForge Sandbox Destination")
+    except ProviderStepError as e:
+        if "primary_customer_status=" not in str(e):
+            raise _with_customer_status(
+                e, primary_status,
+                label="primary_customer_status") from e
+        raise
     return {
         "environment": "sandbox",
         "primary_customer_id": primary_id,
@@ -223,9 +268,12 @@ def main():
     try:
         result = enroll(DwollaPullClient(cfg), uuid.uuid4().hex[:12])
     except ProviderStepError as e:
-        print(json.dumps({"error": "enroll_step_failed", "step": e.step,
-                          "method": e.method, "path": e.path,
-                          "message": str(e)}), file=sys.stderr)
+        failure = {"error": "enroll_step_failed", "step": e.step,
+                   "method": e.method, "path": e.path,
+                   "message": str(e)}
+        if getattr(e, "customer_status", None):
+            failure["customer_status"] = e.customer_status
+        print(json.dumps(failure), file=sys.stderr)
         return 1
     print(json.dumps(result, indent=2, sort_keys=True))
     return 0

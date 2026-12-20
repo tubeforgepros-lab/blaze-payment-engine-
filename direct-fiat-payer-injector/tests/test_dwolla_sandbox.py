@@ -333,6 +333,18 @@ class EnrollmentToolTests(unittest.TestCase):
             self.assertEqual(c["body"]["type"], "personal")
             self.assertEqual(c["body"]["ssn"], "123-45-6789")
             self.assertTrue(c["body"]["email"].endswith("@example.com"))
+            # Dwolla sandbox status rule: firstName `verified` is what
+            # makes a Verified Customer land in `verified` status.
+            self.assertEqual(c["body"]["firstName"], "verified")
+        # the primary Customer's status is read immediately after its
+        # creation -- before its funding source is created
+        status_read = next(i for i, c in enumerate(calls)
+                           if c["method"] == "GET"
+                           and c["url"].endswith("/customers/cust-primary"))
+        fs_create = next(i for i, c in enumerate(calls)
+                         if c["method"] == "POST"
+                         and c["url"].endswith("/funding-sources"))
+        self.assertLess(status_read, fs_create)
         # two bank funding sources with the sandbox test routing number
         sources = [c for c in calls
                    if c["method"] == "POST" and c["url"].endswith("/funding-sources")]
@@ -375,7 +387,7 @@ class EnrollmentToolTests(unittest.TestCase):
                     if "primary" in url:
                         return 200, ('{"_embedded":{"customers":[{"email":'
                                      '"tubeforge-sandbox-primary-reusetag@example.com",'
-                                     '"firstName":"Jane","lastName":"Doe",'
+                                     '"firstName":"verified","lastName":"Doe",'
                                      '"status":"verified","type":"personal",'
                                      '"_links":{"self":{"href":"https://api-sandbox.dwolla.com/customers/cust-existing"}}}]}}'), {}
                     return 200, '{"_embedded":{"customers":[]}}', {}
@@ -439,6 +451,39 @@ class EnrollmentToolTests(unittest.TestCase):
         self.assertEqual(e.status, 403)
         self.assertIn("InvalidResourceState", str(e))
         self.assertIn("Resource cannot be modified.", str(e))
+
+    def test_enroll_funding_source_failure_carries_customer_status(self):
+        # The pinpointed live failure shape: the primary Customer is
+        # created, its status is read, and Dwolla then refuses the
+        # funding-source create. The failure report must carry the
+        # Customer's status read just before the refused call.
+        def fake(method, url, body=None, form=None, headers=None):
+            if url.endswith("/token"):
+                return 200, '{"access_token":"tok-1","expires_in":3600}', {}
+            if method == "GET" and "/customers?" in url:
+                return 200, '{"_embedded":{"customers":[]}}', {}
+            if method == "POST" and url.endswith("/customers"):
+                return 201, "", {"Location": "https://api-sandbox.dwolla.com/customers/cust-primary"}
+            if method == "GET" and url.endswith("/customers/cust-primary"):
+                return 200, '{"status":"verified","type":"personal"}', {}
+            if method == "GET" and url.endswith("/funding-sources"):
+                return 200, '{"_embedded":{"funding-sources":[]}}', {}
+            if method == "POST" and url.endswith("/funding-sources"):
+                return 403, ('{"code":"InvalidResourceState",'
+                             '"message":"Resource cannot be modified."}'), {}
+            raise AssertionError(f"unexpected Dwolla call: {method} {url}")
+        cfg = Config(dwolla_key="key-xyz", dwolla_secret="sekret-value",
+                     dwolla_env="sandbox")
+        client = DwollaPullClient(cfg)
+        client._request = fake
+        with self.assertRaises(ProviderStepError) as ctx:
+            self.enroll.enroll(client, "fsfailtag")
+        e = ctx.exception
+        self.assertEqual(e.step, "create_primary_funding_source")
+        self.assertEqual(e.status, 403)
+        self.assertEqual(e.customer_status, "verified")
+        self.assertIn("InvalidResourceState", str(e))
+        self.assertIn("customer_status=verified", str(e))
 
     def test_enroll_main_refuses_production(self):
         env = {"DWOLLA_ENV": "production", "DWOLLA_KEY": "k",

@@ -129,8 +129,12 @@ class Handler(BaseHTTPRequestHandler):
                 except ProviderStepError as e:
                     # Pinpoints WHICH enroll step/call Dwolla rejected:
                     # step name + HTTP method + path only (no bodies,
-                    # no secrets), plus Dwolla's parsed code/message.
-                    return self._send(e.status or 502,{"error":"dwolla_step_failed","step":e.step,"method":e.method,"path":e.path,"message":str(e)})
+                    # no secrets), plus Dwolla's parsed code/message
+                    # and the fixture Customer's status when the enroll
+                    # flow had already read it.
+                    failure={"error":"dwolla_step_failed","step":e.step,"method":e.method,"path":e.path,"message":str(e)}
+                    if getattr(e,"customer_status",None): failure["customer_status"]=e.customer_status
+                    return self._send(e.status or 502,failure)
                 except ProviderDefinite as e:
                     return self._send(e.status or 502,{"error":"dwolla_rejected","message":str(e)})
                 except ProviderAmbiguous as e:
