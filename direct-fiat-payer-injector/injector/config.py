@@ -1,6 +1,11 @@
 import os
 from dataclasses import dataclass
 def _bool(v): return str(v).strip().lower() in {"1","true","yes","on"}
+def _clean_secret(v):
+    # Dashboard copy-paste of a long key (JWT-length) can insert line
+    # breaks/spaces or surrounding quotes; a real key never contains
+    # whitespace, so removing it can only repair a mangled paste.
+    return "".join(str(v or "").split()).strip("\"'")
 @dataclass(frozen=True)
 class Config:
     # Every gate defaults OFF. Preparing/deploying code never enables money.
@@ -123,14 +128,14 @@ class Config:
             worker_backoff_max_seconds=int(os.getenv("WORKER_BACKOFF_MAX_SECONDS","3600")),
             per_transfer_cap_cents=int(os.getenv("PER_TRANSFER_CAP_CENTS","100")),
             daily_cap_cents=int(os.getenv("DAILY_CAP_CENTS","100")),
-            mercury_api_token=os.getenv("MERCURY_API_TOKEN",""),
+            mercury_api_token=_clean_secret(os.getenv("MERCURY_API_TOKEN","")),
             mercury_source_account_id=os.getenv("MERCURY_SOURCE_ACCOUNT_ID",""),
             mercury_own_recipient_id=os.getenv("MERCURY_OWN_RECIPIENT_ID",""),
             expected_destination_last4=os.getenv("EXPECTED_DESTINATION_LAST4","9804"),
             private_push_method=os.getenv("PRIVATE_PUSH_METHOD","ach").strip().lower(),
             plaid_client_id=os.getenv("PLAID_CLIENT_ID",""),
-            plaid_secret=os.getenv("PLAID_SECRET",""),
-            plaid_access_token=os.getenv("PLAID_ACCESS_TOKEN",""),
+            plaid_secret=_clean_secret(os.getenv("PLAID_SECRET","")),
+            plaid_access_token=_clean_secret(os.getenv("PLAID_ACCESS_TOKEN","")),
             plaid_account_id=os.getenv("PLAID_ACCOUNT_ID",""),
             plaid_legal_name=os.getenv("PLAID_LEGAL_NAME",""),
             plaid_debit_ach_class=os.getenv("PLAID_DEBIT_ACH_CLASS","").strip().lower(),
@@ -142,8 +147,8 @@ class Config:
             pull_provider=os.getenv("PULL_PROVIDER","plaid").strip().lower(),
             dwolla_enabled=_bool(os.getenv("DWOLLA_ENABLED","false")),
             dwolla_pull_enabled=_bool(os.getenv("DWOLLA_PULL_ENABLED","false")),
-            dwolla_key=os.getenv("DWOLLA_KEY","") or os.getenv("DWOLA_API_KEY","") or os.getenv("DWOLA_KEY",""),
-            dwolla_secret=os.getenv("DWOLLA_SECRET","") or os.getenv("DWOLA_SECRET_KEY","") or os.getenv("DWOLA_SECRET",""),
+            dwolla_key=_clean_secret(os.getenv("DWOLLA_KEY","")) or _clean_secret(os.getenv("DWOLA_API_KEY","")) or _clean_secret(os.getenv("DWOLA_KEY","")),
+            dwolla_secret=_clean_secret(os.getenv("DWOLLA_SECRET","")) or _clean_secret(os.getenv("DWOLA_SECRET_KEY","")) or _clean_secret(os.getenv("DWOLA_SECRET","")),
             dwolla_env=os.getenv("DWOLLA_ENV","sandbox").strip().lower(),
             dwolla_customer_id=os.getenv("DWOLLA_CUSTOMER_ID",""),
             dwolla_funding_source_id=os.getenv("DWOLLA_FUNDING_SOURCE_ID",""),
@@ -157,7 +162,7 @@ class Config:
             dwolla_enroll_nonce=os.getenv("DWOLLA_ENROLL_NONCE",""),
             straddle_enabled=_bool(os.getenv("STRADDLE_ENABLED","false")),
             straddle_pull_enabled=_bool(os.getenv("STRADDLE_PULL_ENABLED","false")),
-            straddle_api_key=os.getenv("STRADDLE_API_KEY",""),
+            straddle_api_key=_clean_secret(os.getenv("STRADDLE_API_KEY","")),
             straddle_env=os.getenv("STRADDLE_ENV","sandbox").strip().lower(),
             straddle_sandbox_mode=_bool(os.getenv("STRADDLE_SANDBOX_MODE","false")),
             straddle_customer_id=os.getenv("STRADDLE_CUSTOMER_ID",""),
@@ -165,8 +170,8 @@ class Config:
             straddle_consent_type=os.getenv("STRADDLE_CONSENT_TYPE","internet").strip().lower(),
             straddle_device_ip=os.getenv("STRADDLE_DEVICE_IP",""),
             straddle_webhook_enabled=_bool(os.getenv("STRADDLE_WEBHOOK_ENABLED","false")),
-            straddle_webhook_secret=os.getenv("STRADDLE_WEBHOOK_SECRET",""),
-            operator_api_token=os.getenv("OPERATOR_API_TOKEN",""),
+            straddle_webhook_secret=_clean_secret(os.getenv("STRADDLE_WEBHOOK_SECRET","")),
+            operator_api_token=_clean_secret(os.getenv("OPERATOR_API_TOKEN","")),
             database_url=os.getenv("DATABASE_URL",""),
             allow_inmemory_store=_bool(os.getenv("ALLOW_INMEMORY_STORE","false")),
             port=int(os.getenv("PORT","8080")),
