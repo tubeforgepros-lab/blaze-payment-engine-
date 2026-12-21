@@ -65,7 +65,7 @@ def healthcheck() -> dict:
     configure()
     started = time.perf_counter()
     try:
-        balance = stripe.Balance.retrieve()
+        balance = stripe.Balance.retrieve().to_dict()
         latency = round((time.perf_counter() - started) * 1000, 1)
 
         available = [
@@ -80,7 +80,7 @@ def healthcheck() -> dict:
             "ok": True,
             "code": "OK",
             "mode": _mode(),
-            "livemode": bool(getattr(balance, "livemode", False)),
+            "livemode": bool(balance.get("livemode", False)),
             "available": available,
             "pending": pending,
             "latency_ms": latency,
