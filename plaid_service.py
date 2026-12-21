@@ -109,7 +109,7 @@ def create_link_token(agent_job_id: str, client_user_id: str | None = None) -> d
         req = LinkTokenCreateRequest(
             user=LinkTokenCreateRequestUser(client_user_id=client_user_id or agent_job_id),
             client_name="Blaze Payment Engine",
-            products=[Products("auth"), Products("balance")],
+            products=[Products("auth")],
             country_codes=[CountryCode("US")],
             language="en",
         )
@@ -206,7 +206,7 @@ def create_sandbox_public_token(institution_id: str = "ins_109508") -> str:
         resp = api.sandbox_public_token_create(
             SandboxPublicTokenCreateRequest(
                 institution_id=institution_id,
-                initial_products=[Products("auth"), Products("balance")],
+                initial_products=[Products("auth")],
             )
         )
         return resp["public_token"]
