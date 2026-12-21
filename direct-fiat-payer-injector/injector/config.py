@@ -104,6 +104,9 @@ class Config:
                                         # store holds only the paykey id
     straddle_consent_type: str="internet"  # recorded consent channel (Nacha)
     straddle_device_ip: str=""          # device IP recorded at consent, if any
+    straddle_balance_check: str=""      # charge balance-check setting;
+                                        # empty = "disabled" (this rail
+                                        # makes no pre-pull balance check)
     straddle_webhook_enabled: bool=False  # webhook receiver gate (notification only)
     straddle_webhook_secret: str=""     # whsec_ signing secret from the dashboard
     operator_api_token: str=""
@@ -169,6 +172,7 @@ class Config:
             straddle_paykey=os.getenv("STRADDLE_PAYKEY",""),
             straddle_consent_type=os.getenv("STRADDLE_CONSENT_TYPE","internet").strip().lower(),
             straddle_device_ip=os.getenv("STRADDLE_DEVICE_IP",""),
+            straddle_balance_check=os.getenv("STRADDLE_BALANCE_CHECK","").strip().lower(),
             straddle_webhook_enabled=_bool(os.getenv("STRADDLE_WEBHOOK_ENABLED","false")),
             straddle_webhook_secret=_clean_secret(os.getenv("STRADDLE_WEBHOOK_SECRET","")),
             operator_api_token=_clean_secret(os.getenv("OPERATOR_API_TOKEN","")),

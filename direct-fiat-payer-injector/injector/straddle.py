@@ -112,7 +112,15 @@ class StraddleClient:
         if params:
             url += "?" + urllib.parse.urlencode(params)
         headers = {"Authorization": f"Bearer {self.cfg.straddle_api_key}"}
-        if idempotency_key: headers["Idempotency-Key"] = idempotency_key
+        if idempotency_key:
+            # Straddle validates the Idempotency-Key header at 10-40
+            # printable ASCII characters (a longer value is a 400 before
+            # any processing). The derived leg keys are 48 hex chars, so
+            # the header carries their stable 40-char prefix; the FULL
+            # key still travels as the body's external_id, which is the
+            # durable dedupe record. 40 hex chars = 160 bits: collision
+            # risk is negligible and the mapping is deterministic.
+            headers["Idempotency-Key"] = idempotency_key[:40]
         try: status, text = self._request(method, url, body=body, headers=headers)
         except (TimeoutError, socket.timeout, urllib.error.URLError, OSError) as e:
             if write: raise ProviderAmbiguous(f"network/timeout during Straddle write: {type(e).__name__}")
@@ -219,6 +227,13 @@ class StraddleClient:
         paykey's bank account, originated by Straddle)."""
         body = self._payment_body(paykey, amount_cents, idempotency_key)
         body["consent_type"] = self.cfg.straddle_consent_type or "internet"
+        # Straddle requires an explicit balance-check setting on charges:
+        # a paykey whose balance capability is unknown is a 422 without
+        # one. This rail's design makes NO pre-pull balance check (see
+        # the module docstring), so the setting is "disabled" unless the
+        # host configures otherwise.
+        body["config"] = {
+            "balance_check": self.cfg.straddle_balance_check or "disabled"}
         data = self._write_json("/v1/charges", body, idempotency_key)
         return self._payment(data, amount_cents, write=True)
     def get_charge(self, charge_id):

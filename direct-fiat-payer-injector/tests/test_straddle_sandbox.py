@@ -223,7 +223,7 @@ class SandboxClientTests(unittest.TestCase):
         self.assertEqual(calls[0]["body"]["external_id"],
                          derive_key("master-sb", "push"))
         self.assertEqual(calls[0]["headers"]["Idempotency-Key"],
-                         derive_key("master-sb", "push"))
+                         derive_key("master-sb", "push")[:40])
 
     def test_sandbox_push_refuses_without_mode_or_in_production(self):
         calls = []

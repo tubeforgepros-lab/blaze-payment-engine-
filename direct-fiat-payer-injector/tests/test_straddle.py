@@ -299,11 +299,13 @@ class StraddleClientTests(unittest.TestCase):
         charge = calls[0]
         self.assertEqual(charge["headers"]["Authorization"], "Bearer key-1")
         self.assertEqual(charge["headers"]["Idempotency-Key"],
-                         derive_key("master-0101", "pull"))
+                         derive_key("master-0101", "pull")[:40])
         self.assertEqual(charge["body"]["paykey"], "paykey-token-1")
         self.assertEqual(charge["body"]["amount"], 100)  # integer cents
         self.assertEqual(charge["body"]["currency"], "USD")
         self.assertEqual(charge["body"]["consent_type"], "internet")
+        self.assertEqual(charge["body"]["config"],
+                         {"balance_check": "disabled"})
         self.assertEqual(charge["body"]["external_id"],
                          derive_key("master-0101", "pull"))
         ev = c.pull_evidence("charge-1")
