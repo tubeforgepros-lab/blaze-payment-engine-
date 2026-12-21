@@ -252,6 +252,16 @@ async def list_items(x_api_key: str | None = Header(default=None)):
         conn.close()
 
 
+@app.get("/v1/plaid/balances/{item_id}")
+async def get_item_balances(item_id: str, x_api_key: str | None = Header(default=None)):
+    require_api_key(x_api_key)
+    access_token = _access_token_for(item_id)
+    try:
+        return plaid_service.get_balances(access_token)
+    except plaid_service.PlaidServiceError as exc:
+        raise _plaid_http_error(exc)
+
+
 @app.post("/v1/payments/onboard-and-payout")
 async def onboard_and_payout(
     payload: PlaidOnboardRequest,

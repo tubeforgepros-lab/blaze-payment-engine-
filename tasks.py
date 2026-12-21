@@ -51,35 +51,44 @@ def _connect():
     return conn
 
 
-def verify_external_plaid_balance(access_token: str, required_amount: float) -> bool:
-    """Fail-closed pre-flight balance check against Plaid.
-
-    Returns True only when Plaid confirms available balance >= required_amount.
-    Set BLAZE_ALLOW_UNVERIFIED_PLAID=true ONLY for local sandbox testing.
-    """
+def verify_external_plaid_balance(access_token: str, required_amount: float) -> tuple[bool, str]:
+    """Fail-closed pre-flight balance check against Plaid."""
     if os.getenv("BLAZE_ALLOW_UNVERIFIED_PLAID", "").lower() == "true":
         print("[PLAID AUDIT] WARNING: verification bypassed (BLAZE_ALLOW_UNVERIFIED_PLAID).")
-        return True
+        return True, "BYPASSED"
 
     if not plaid_service.is_configured():
-        print("[PLAID AUDIT] FAIL: PLAID_CLIENT_ID / PLAID_SECRET not configured.")
-        return False
+        msg = "PLAID_CLIENT_ID / PLAID_SECRET not configured"
+        print(f"[PLAID AUDIT] FAIL: {msg}")
+        return False, msg
 
     try:
         result = plaid_service.get_balances(access_token)
         available = result["available_total"]
         ok = available >= required_amount
-        print(
-            f"[PLAID AUDIT] available=${available:,.2f} required=${required_amount:,.2f} "
-            f"-> {'PASS' if ok else 'FAIL'}"
-        )
-        return ok
+        msg = f"available=${available:,.2f} required=${required_amount:,.2f}"
+        print(f"[PLAID AUDIT] {msg} -> {'PASS' if ok else 'FAIL'}")
+        return ok, ("OK" if ok else f"Insufficient Plaid balance ({msg})")
     except plaid_service.PlaidServiceError as exc:
-        print(f"[PLAID AUDIT] FAIL: {exc.code}: {exc.message}")
-        return False
-    except Exception as exc:  # noqa: BLE001 - any Plaid error must block the payout
-        print(f"[PLAID AUDIT] FAIL: Plaid lookup error: {exc}")
-        return False
+        msg = f"{exc.code}: {exc.message}"
+        print(f"[PLAID AUDIT] FAIL: {msg}")
+        return False, msg
+    except Exception as exc:  # noqa: BLE001
+        msg = f"Plaid lookup error: {exc}"
+        print(f"[PLAID AUDIT] FAIL: {msg}")
+        return False, msg
+
+
+def record_preflight_failure(job_id: str, amount: float, reason: str) -> None:
+    conn = _connect()
+    try:
+        conn.execute(
+            "INSERT OR IGNORE INTO track_ledger (job_id, amount, status) VALUES (?, ?, ?);",
+            (job_id, amount, f"FAILED_PREFLIGHT ({reason})"),
+        )
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def execute_dual_ledger_commit(job_id: str, amount: float) -> str:
@@ -196,10 +205,12 @@ def dispatch_autonomous_payout(self, agent_job_id: str, account_token: str, rout
             r.delete(lock_key)
         return {"status": "REJECTED", "reason": "Duplicate job_id."}
 
-    if not verify_external_plaid_balance(account_token, amount):
+    ok, preflight_reason = verify_external_plaid_balance(account_token, amount)
+    if not ok:
+        record_preflight_failure(agent_job_id, amount, preflight_reason)
         if r is not None:
             r.delete(lock_key)
-        return {"status": "FAILED", "reason": "Pre-flight verification failed."}
+        return {"status": "FAILED", "reason": preflight_reason}
 
     claim = execute_dual_ledger_commit(agent_job_id, amount)
     if claim == "DUPLICATE":
