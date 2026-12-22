@@ -109,13 +109,13 @@ def create_payout(amount: float, agent_job_id: str, idempotency_key: str | None 
             currency="usd",
             metadata={"agent_job_id": agent_job_id},
             idempotency_key=idempotency_key or f"payout-{agent_job_id}",
-        )
+        ).to_dict()
         return {
-            "id": payout.id,
-            "status": payout.status,
-            "amount": payout.amount / 100.0,
+            "id": payout["id"],
+            "status": payout["status"],
+            "amount": payout["amount"] / 100.0,
             "arrival_date": payout.get("arrival_date"),
-            "livemode": bool(getattr(payout, "livemode", False)),
+            "livemode": bool(payout.get("livemode", False)),
         }
     except Exception as exc:  # noqa: BLE001
         raise _wrap(exc, "Payout.create")
