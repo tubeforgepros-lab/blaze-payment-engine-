@@ -5,9 +5,9 @@ import requests
 import token_vault
 
 PLAID_BASE = (
-    "https://plaid.com"
+    "https://production.plaid.com"
     if os.getenv("PLAID_ENV") == "production"
-    else "https://plaid.com"
+    else "https://sandbox.plaid.com"
 )
 
 
