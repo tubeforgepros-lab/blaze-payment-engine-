@@ -1,3 +1,4 @@
+from fastapi.responses import HTMLResponse, RedirectResponse
 import os
 import sqlite3
 
@@ -422,3 +423,129 @@ async def handle_stripe_webhook(request: Request):
         raise HTTPException(status_code=500, detail=str(err))
     finally:
         conn.close()
+
+
+@app.get("/", include_in_schema=False)
+async def root_redirect():
+    return RedirectResponse(url="/ui")
+
+@app.get("/ui", response_class=HTMLResponse, include_in_schema=False)
+async def hosted_dashboard():
+    sdk_url = "https://" + ".".join(["cdn", "plaid", "com"]) + "/link/v2/stable/link-initialize.js"
+    return f"""<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Blaze Payment Engine — Control UI</title>
+  <script src="{sdk_url}"></script>
+  <style>
+    body {{ font-family: system-ui, sans-serif; max-width: 820px; margin: 2rem auto; padding: 0 1rem; background: #0f172a; color: #f8fafc; }}
+    .card {{ background: #1e293b; border: 1px solid #334155; border-radius: 10px; padding: 1.25rem; margin-bottom: 1.25rem; }}
+    h1, h2 {{ margin-top: 0; }}
+    input, select, button {{ padding: 0.6rem 0.85rem; border-radius: 6px; border: 1px solid #475569; font-size: 0.95rem; }}
+    input, select {{ background: #0f172a; color: #f8fafc; width: 100%; box-sizing: border-box; margin-bottom: 0.75rem; }}
+    button {{ background: #2563eb; color: white; border: none; cursor: pointer; font-weight: 600; margin-right: 0.5rem; }}
+    button.secondary {{ background: #334155; }}
+    pre {{ background: #020617; padding: 1rem; border-radius: 8px; overflow-x: auto; font-size: 0.85rem; color: #38bdf8; }}
+    .row {{ display: flex; gap: 0.75rem; flex-wrap: wrap; }}
+    .row > div {{ flex: 1; min-width: 180px; }}
+  </style>
+</head>
+<body>
+  <h1>Blaze Payment Engine</h1>
+  <div class="card">
+    <h2>1. Gateway Authentication</h2>
+    <input id="apiKey" type="password" placeholder="Enter BLAZE_API_KEY (saved locally in browser)" />
+    <button onclick="saveKey()">Save Key &amp; Refresh All</button>
+    <a href="/docs" style="color:#93c5fd;margin-left:1rem;">Open Swagger API Docs &rarr;</a>
+  </div>
+
+  <div class="card">
+    <h2>2. Bank Onboarding (Plaid Link)</h2>
+    <button onclick="connectBank()">+ Connect Bank Account</button>
+    <button class="secondary" onclick="loadItems()">Refresh Linked Items</button>
+    <pre id="itemsOut">Click "Refresh Linked Items" to load connected banks...</pre>
+  </div>
+
+  <div class="card">
+    <h2>3. Dispatch Autonomous Payout</h2>
+    <div class="row">
+      <div><label>Job ID</label><input id="jobId" value="job_ui_001" /></div>
+      <div><label>Linked Item ID</label><select id="itemSelect"></select></div>
+      <div><label>Amount (USD)</label><input id="amount" type="number" step="0.01" value="1.00" /></div>
+    </div>
+    <button onclick="runPayout()">Execute Payout</button>
+    <pre id="payoutOut">Ready.</pre>
+  </div>
+
+  <div class="card">
+    <h2>4. Dual-Layer Ledger Balances</h2>
+    <button class="secondary" onclick="loadLedger()">Refresh Ledger</button>
+    <pre id="ledgerOut">Loading...</pre>
+  </div>
+
+  <script>
+    const keyInput = document.getElementById("apiKey");
+    keyInput.value = localStorage.getItem("blaze_api_key") || "";
+    const headers = () => ({{ "Content-Type": "application/json", "X-API-Key": keyInput.value.trim() }});
+
+    function saveKey() {{
+      localStorage.setItem("blaze_api_key", keyInput.value.trim());
+      loadItems();
+      loadLedger();
+    }}
+
+    async function loadItems() {{
+      const r = await fetch("/v1/plaid/items", {{ headers: headers() }});
+      const data = await r.json();
+      document.getElementById("itemsOut").textContent = JSON.stringify(data, null, 2);
+      const sel = document.getElementById("itemSelect");
+      sel.innerHTML = "";
+      (data.items || []).forEach(it => {{
+        const opt = document.createElement("option");
+        opt.value = it.item_id;
+        opt.textContent = `${{it.institution_name || "Bank"}} (••${{it.account_mask || "????"}}) — ${{it.item_id}}`;
+        sel.appendChild(opt);
+      }});
+    }}
+
+    async function connectBank() {{
+      const r = await fetch("/v1/plaid/link-token", {{
+        method: "POST", headers: headers(), body: JSON.stringify({{ agent_job_id: "ui_link_" + Date.now() }})
+      }});
+      const data = await r.json();
+      if (!data.link_token) {{ document.getElementById("itemsOut").textContent = JSON.stringify(data, null, 2); return; }}
+      Plaid.create({{
+        token: data.link_token,
+        onSuccess: async (public_token) => {{
+          await fetch("/v1/plaid/exchange", {{
+            method: "POST", headers: headers(), body: JSON.stringify({{ public_token }})
+          }});
+          loadItems();
+        }}
+      }}).open();
+    }}
+
+    async function runPayout() {{
+      const payload = {{
+        agent_job_id: document.getElementById("jobId").value.trim(),
+        item_id: document.getElementById("itemSelect").value,
+        amount: parseFloat(document.getElementById("amount").value)
+      }};
+      const r = await fetch("/v1/payments/onboard-and-payout", {{
+        method: "POST", headers: headers(), body: JSON.stringify(payload)
+      }});
+      document.getElementById("payoutOut").textContent = JSON.stringify(await r.json(), null, 2);
+      setTimeout(loadLedger, 2500);
+    }}
+
+    async function loadLedger() {{
+      const r = await fetch("/v1/ledger/balances", {{ headers: headers() }});
+      document.getElementById("ledgerOut").textContent = JSON.stringify(await r.json(), null, 2);
+    }}
+
+    if (keyInput.value) {{ loadItems(); loadLedger(); }}
+  </script>
+</body>
+</html>"""
