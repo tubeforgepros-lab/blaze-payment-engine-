@@ -1,0 +1,14 @@
+fastapi
+uvicorn
+celery
+redis
+stripe
+plaid-python
+python-dotenv
+pydantic
+requests
+
+packaging
+setuptools
+
+psycopg[binary]

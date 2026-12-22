@@ -1,22 +1,11 @@
-# Secrets, TLS Certificates & Environment Files
-certs/
-*.key
-*.crt
-*.pem
-*.csr
-.env
-.env.*
-
-# Local Databases & Backups
-*.db
-*.db-shm
-*.db-wal
-*.bak_*
-*.jsonl
-
-# Python & Editor Artifacts
-__pycache__/
-*.py[cod]
 venv/
 .venv/
-*.swp
+env/
+__pycache__/
+*.pyc
+*.db
+*.db-wal
+*.db-shm
+*.sqlite3
+.env
+.pytest_cache/

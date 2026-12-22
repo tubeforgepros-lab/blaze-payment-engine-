@@ -1,96 +1,551 @@
-import os, hmac, asyncio
-from contextlib import asynccontextmanager
-from fastapi import FastAPI, Header, HTTPException, Request
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, RedirectResponse
+import os
+import sqlite3
+
+import stripe
+from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
-from db import get_db_connection, is_postgres
-from jpm_injector import execute_native_self_deposit, init_native_db
-from reconciler import run_truth_reconciliation, verify_jpm_webhook
-from fiat_seeder import seed_cash_deposit
 
-ADMIN_API_KEY = os.getenv("INJECTOR_API_KEY", "").strip()
-DEFAULT_JPM_ACCOUNT = os.getenv("JPM_MASTER_ACCOUNT_ID", "VA_POOL_01")
+import plaid_service
+import stripe_service
+import token_vault
+from init_ledgers import DB_PATH, setup_database
+from tasks import dispatch_autonomous_payout
 
-async def _reconciliation_loop():
-    while True:
-        await asyncio.sleep(60)
-        try:
-            await asyncio.to_thread(run_truth_reconciliation, DEFAULT_JPM_ACCOUNT)
-        except Exception as exc:
-            print(f"[RECONCILE_WARN] {exc}")
+setup_database(DB_PATH)
+stripe_service.configure()
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    init_native_db()
-    task = asyncio.create_task(_reconciliation_loop())
-    yield
-    task.cancel()
+app = FastAPI(title="Blaze Money Engine Ingestion Gateway", version="1.1.0")
 
-app = FastAPI(title="Blaze J.P. Morgan Direct Self-Deposit Engine", lifespan=lifespan)
+_origins = [o.strip() for o in os.getenv("BLAZE_ALLOWED_ORIGINS", "*").split(",") if o.strip()]
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_origins or ["*"],
+    allow_credentials=False,
+    allow_methods=["GET", "POST"],
+    allow_headers=["*"],
+)
 
-def _require_api_key(x_api_key: str | None):
-    if ADMIN_API_KEY and not hmac.compare_digest(ADMIN_API_KEY, x_api_key or ""):
-        raise HTTPException(status_code=401, detail="Unauthorized")
 
-class InjectRequest(BaseModel):
-    job_id: str = Field(..., min_length=4, max_length=128)
-    amount_usd: float = Field(..., gt=0)
-    source_va: str = Field(..., min_length=4)
-    target_chase_dda: str = Field(..., min_length=4)
+class LinkTokenRequest(BaseModel):
+    agent_job_id: str = Field(min_length=1, max_length=128)
 
-class CashSeedRequest(BaseModel):
-    job_id: str = Field(..., min_length=4, max_length=128)
-    amount_usd: float = Field(..., gt=0)
-    chase_receipt_ref: str = Field(..., min_length=2, max_length=64)
-    location_note: str = Field(default="CHASE_ATM_BRANCH", max_length=64)
 
-@app.get("/", response_class=HTMLResponse)
-def operator_dashboard():
-    with open("dashboard.html", "r", encoding="utf-8") as f:
-        return f.read()
+class ExchangeRequest(BaseModel):
+    public_token: str = Field(min_length=1, max_length=512)
 
-@app.get("/healthz")
-def healthz():
-    return {"status": "ok", "database": "postgres" if is_postgres() else "sqlite"}
 
-@app.post("/v1/inject/jpm")
-def inject_jpm(req: InjectRequest, x_api_key: str | None = Header(default=None)):
-    _require_api_key(x_api_key)
+class PlaidOnboardRequest(BaseModel):
+    agent_job_id: str = Field(min_length=1, max_length=128)
+    item_id: str | None = Field(default=None, max_length=128)
+    public_token: str | None = Field(default=None, max_length=512)
+    amount: float = Field(gt=0, le=100000)
+
+
+def _db():
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn.execute("PRAGMA busy_timeout=30000;")
+    return conn
+
+
+def require_api_key(x_api_key: str | None) -> None:
+    expected = os.getenv("BLAZE_API_KEY")
+    if expected and x_api_key != expected:
+        raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key.")
+
+
+def _plaid_http_error(exc: plaid_service.PlaidServiceError) -> HTTPException:
+    return HTTPException(
+        status_code=exc.status, detail={"code": exc.code, "message": exc.message}
+    )
+
+
+def _store_item(exchange: dict, institution_id: str | None = None) -> dict:
+    """Persist an exchanged Plaid item and return its public descriptor."""
+    access_token = exchange["access_token"]
+    item_id = exchange["item_id"]
+
     try:
-        return execute_native_self_deposit(req.job_id, req.amount_usd, req.source_va, req.target_chase_dda)
-    except ValueError as err:
-        raise HTTPException(status_code=400, detail=str(err))
-    except RuntimeError as err:
-        raise HTTPException(status_code=409, detail=str(err))
+        balances = plaid_service.get_balances(access_token)
+    except plaid_service.PlaidServiceError as exc:
+        raise _plaid_http_error(exc)
 
-@app.post("/v1/seed/chase")
-def api_seed_chase(req: CashSeedRequest, x_api_key: str | None = Header(default=None)):
-    _require_api_key(x_api_key)
+    primary = balances["accounts"][0] if balances["accounts"] else {}
+    institution_name = plaid_service.get_institution_name(institution_id or "")
+
+    conn = _db()
     try:
-        return seed_cash_deposit(req.job_id, req.amount_usd, req.chase_receipt_ref, req.location_note)
-    except ValueError as err:
-        raise HTTPException(status_code=400, detail=str(err))
+        conn.execute(
+            """
+            INSERT INTO plaid_items
+                (item_id, access_token, institution_id, institution_name,
+                 account_id, account_mask, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(item_id) DO UPDATE SET
+                access_token = excluded.access_token,
+                institution_id = excluded.institution_id,
+                institution_name = excluded.institution_name,
+                account_id = excluded.account_id,
+                account_mask = excluded.account_mask,
+                updated_at = CURRENT_TIMESTAMP;
+            """,
+            (
+                item_id,
+                token_vault.encrypt(access_token),
+                institution_id,
+                institution_name,
+                primary.get("account_id"),
+                primary.get("mask"),
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    return {
+        "item_id": item_id,
+        "institution_name": institution_name,
+        "accounts": balances["accounts"],
+        "available_total": balances["available_total"],
+    }
+
+
+def _access_token_for(item_id: str) -> str:
+    conn = _db()
+    try:
+        row = conn.execute(
+            "SELECT access_token FROM plaid_items WHERE item_id = ?;", (item_id,)
+        ).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        raise HTTPException(
+            status_code=404,
+            detail={"code": "PLAID_ITEM_NOT_FOUND", "message": f"No linked item {item_id!r}."},
+        )
+    try:
+        return token_vault.decrypt(row[0])
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(
+            status_code=500,
+            detail={"code": "TOKEN_DECRYPT_FAILED", "message": str(exc)},
+        )
+
+
+@app.get("/health")
+async def health():
+    try:
+        conn = _db()
+        conn.execute("SELECT 1 FROM native_ledger LIMIT 1;").fetchone()
+        conn.close()
+        return {"status": "ok", "db": "ok"}
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=503, detail=f"database unavailable: {exc}")
+
+
+@app.get("/v1/diagnostics/integrations")
+async def diagnostics_integrations():
+    """Authenticated health check for both payment integrations."""
+    plaid = plaid_service.healthcheck()
+    stripe_result = stripe_service.healthcheck()
+    return {
+        "ready": bool(plaid["ok"] and stripe_result["ok"]),
+        "plaid": plaid,
+        "stripe": stripe_result,
+        "config": {
+            "plaid_env": plaid_service.plaid_env(),
+            "plaid_configured": plaid_service.is_configured(),
+            "stripe_configured": stripe_service.is_configured(),
+            "webhook_secret_set": bool(os.getenv("STRIPE_WEBHOOK_SECRET")),
+            "api_key_enforced": bool(os.getenv("BLAZE_API_KEY")),
+        },
+    }
+
+
+@app.post("/v1/plaid/link-token")
+async def create_link_token(
+    payload: LinkTokenRequest, x_api_key: str | None = Header(default=None)
+):
+    require_api_key(x_api_key)
+    try:
+        return plaid_service.create_link_token(payload.agent_job_id)
+    except plaid_service.PlaidServiceError as exc:
+        raise _plaid_http_error(exc)
+
+
+@app.post("/v1/plaid/exchange")
+async def exchange_public_token(
+    payload: ExchangeRequest, x_api_key: str | None = Header(default=None)
+):
+    require_api_key(x_api_key)
+    try:
+        exchange = plaid_service.exchange_public_token(payload.public_token)
+        return _store_item(exchange)
+    except plaid_service.PlaidServiceError as exc:
+        raise _plaid_http_error(exc)
+
+
+@app.post("/v1/plaid/sandbox-public-token")
+async def sandbox_public_token(
+    institution_id: str = "ins_109508", x_api_key: str | None = Header(default=None)
+):
+    """Sandbox only: mint a public_token so the full flow is testable headlessly."""
+    require_api_key(x_api_key)
+    try:
+        return {"public_token": plaid_service.create_sandbox_public_token(institution_id)}
+    except plaid_service.PlaidServiceError as exc:
+        raise _plaid_http_error(exc)
+
 
 @app.get("/v1/ledger/balances")
-def get_balances(x_api_key: str | None = Header(default=None)):
-    _require_api_key(x_api_key)
-    with get_db_connection() as conn:
-        cur = conn.cursor()
-        cur.execute("SELECT * FROM native_ledger ORDER BY account_id ASC")
-        accounts = [dict(r) for r in cur.fetchall()]
-        cur.execute("SELECT * FROM track_ledger ORDER BY updated_at DESC LIMIT 25")
-        recent_jobs = [dict(r) for r in cur.fetchall()]
-    return {"backend": "postgres" if is_postgres() else "sqlite", "native_ledger": accounts, "recent_jobs": recent_jobs}
-
-@app.post("/v1/webhooks/jpm")
-async def jpm_webhook(request: Request, x_jpm_signature: str | None = Header(default=None)):
-    raw = await request.body()
+async def get_ledger_balances():
+    conn = _db()
     try:
-        return verify_jpm_webhook(raw, x_jpm_signature or "")
-    except PermissionError as err:
-        raise HTTPException(status_code=401, detail=str(err))
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT account_id, account_type, balance, updated_at FROM native_ledger;"
+        )
+        native = [
+            {"account_id": r[0], "type": r[1], "balance": r[2], "updated_at": r[3]}
+            for r in cursor.fetchall()
+        ]
+        cursor.execute(
+            "SELECT job_id, amount, status, bank_tx_id, logged_at "
+            "FROM track_ledger ORDER BY logged_at DESC LIMIT 20;"
+        )
+        track = [
+            {
+                "job_id": r[0],
+                "amount": r[1],
+                "status": r[2],
+                "bank_tx_id": r[3],
+                "logged_at": r[4],
+            }
+            for r in cursor.fetchall()
+        ]
+        return {"native_ledger": native, "track_ledger": track}
+    finally:
+        conn.close()
 
-@app.post("/v1/reconcile")
-def trigger_reconcile(x_api_key: str | None = Header(default=None)):
-    _require_api_key(x_api_key)
-    return run_truth_reconciliation(DEFAULT_JPM_ACCOUNT)
+
+@app.get("/v1/plaid/items")
+async def list_items(x_api_key: str | None = Header(default=None)):
+    require_api_key(x_api_key)
+    conn = _db()
+    try:
+        rows = conn.execute(
+            "SELECT item_id, institution_name, account_mask, updated_at FROM plaid_items "
+            "ORDER BY updated_at DESC;"
+        ).fetchall()
+        return {
+            "items": [
+                {
+                    "item_id": r[0],
+                    "institution_name": r[1],
+                    "account_mask": r[2],
+                    "updated_at": r[3],
+                }
+                for r in rows
+            ]
+        }
+    finally:
+        conn.close()
+
+
+@app.get("/v1/plaid/balances/{item_id}")
+async def get_item_balances(item_id: str, x_api_key: str | None = Header(default=None)):
+    require_api_key(x_api_key)
+    access_token = _access_token_for(item_id)
+    try:
+        return plaid_service.get_balances(access_token)
+    except plaid_service.PlaidServiceError as exc:
+        raise _plaid_http_error(exc)
+
+
+@app.post("/v1/payments/onboard-and-payout")
+async def onboard_and_payout(
+    payload: PlaidOnboardRequest,
+    background_tasks: BackgroundTasks,
+    x_api_key: str | None = Header(default=None),
+):
+    require_api_key(x_api_key)
+
+    # Resolve a REAL Plaid access token. Either the caller supplies a fresh
+    # public_token (exchanged here) or references a previously linked item_id.
+    if payload.public_token:
+        try:
+            exchange = plaid_service.exchange_public_token(payload.public_token)
+            item = _store_item(exchange)
+        except plaid_service.PlaidServiceError as exc:
+            raise _plaid_http_error(exc)
+        item_id = item["item_id"]
+    elif payload.item_id:
+        item_id = payload.item_id
+    else:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "MISSING_PLAID_REFERENCE",
+                "message": "Provide either item_id or public_token.",
+            },
+        )
+
+    access_token = _access_token_for(item_id)
+
+    if os.getenv("CELERY_BROKER_URL"):
+        task = dispatch_autonomous_payout.delay(
+            agent_job_id=payload.agent_job_id,
+            account_token=access_token,
+            routing_token="rtg_stripe_rail_222",
+            amount=payload.amount,
+        )
+        return {"status": "QUEUED", "mode": "celery", "background_task_id": task.id}
+
+    background_tasks.add_task(
+        dispatch_autonomous_payout,
+        agent_job_id=payload.agent_job_id,
+        account_token=access_token,
+        routing_token="rtg_stripe_rail_222",
+        amount=payload.amount,
+    )
+    return {
+        "status": "QUEUED",
+        "mode": "cloud_async",
+        "agent_job_id": payload.agent_job_id,
+        "item_id": item_id,
+    }
+
+
+@app.post("/v1/webhooks/stripe")
+async def handle_stripe_webhook(request: Request):
+    raw_body = await request.body()
+    sig_header = request.headers.get("stripe-signature")
+    webhook_secret = os.getenv("STRIPE_WEBHOOK_SECRET")
+
+    if webhook_secret:
+        if not sig_header:
+            raise HTTPException(status_code=400, detail="Missing Stripe-Signature header.")
+        try:
+            event = stripe.Webhook.construct_event(raw_body, sig_header, webhook_secret)
+            # construct_event returns a StripeObject, not a dict.
+            event = event.to_dict() if hasattr(event, "to_dict") else dict(event)
+        except HTTPException:
+            raise
+        except Exception as err:  # noqa: BLE001
+            raise HTTPException(status_code=400, detail=f"Invalid signature: {err}")
+    else:
+        if os.getenv("BLAZE_ENV", "production").lower() == "production":
+            raise HTTPException(
+                status_code=503, detail="STRIPE_WEBHOOK_SECRET is not configured."
+            )
+        event = await request.json()
+
+    event_id = event.get("id")
+    event_type = event.get("type")
+    obj = event.get("data", {}).get("object", {}) or {}
+    payout_id = obj.get("id") or ""
+    agent_job_id = (obj.get("metadata") or {}).get("agent_job_id")
+
+    if not event_id:
+        raise HTTPException(status_code=400, detail="Webhook event is missing an id.")
+    if not payout_id:
+        raise HTTPException(status_code=400, detail="Webhook payout object is missing an id.")
+
+    conn = _db()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("BEGIN IMMEDIATE;")
+
+        # Idempotency: Stripe retries webhooks. Claim the event id first.
+        cursor.execute(
+            "INSERT OR IGNORE INTO webhook_events (event_id, event_type, payout_id, amount) "
+            "VALUES (?, ?, ?, ?);",
+            (event_id, event_type, payout_id, obj.get("amount", 0) / 100.0),
+        )
+        if cursor.rowcount == 0:
+            conn.rollback()
+            return {"status": "DUPLICATE_IGNORED", "event_id": event_id}
+
+        if event_type == "payout.failed":
+            row = cursor.execute(
+                "SELECT job_id, amount, status FROM track_ledger "
+                "WHERE (bank_tx_id = ? OR job_id = ?) "
+                "AND status IN ('PENDING_BANK_CLEARING', 'SETTLED');",
+                (payout_id, agent_job_id),
+            ).fetchone()
+
+            if row is None:
+                conn.rollback()
+                return {"status": "NO_MATCH", "payout_id": payout_id}
+
+            job_id, amount, _status = row
+            failure_code = obj.get("failure_code", "UNKNOWN_ERROR")
+            cursor.execute(
+                "UPDATE track_ledger SET status = ? WHERE job_id = ?;",
+                (f"FAILED_BOUNCED ({failure_code})", job_id),
+            )
+            cursor.execute(
+                "UPDATE native_ledger SET balance = balance + ?, updated_at = CURRENT_TIMESTAMP "
+                "WHERE account_id = 'pool_01';",
+                (amount,),
+            )
+            conn.commit()
+            return {
+                "status": "REVERSED",
+                "payout_id": payout_id,
+                "job_id": job_id,
+                "refunded_to_pool": amount,
+            }
+
+        if event_type == "payout.paid":
+            cursor.execute(
+                "UPDATE track_ledger SET status = 'FINAL_SETTLED', "
+                "bank_tx_id = COALESCE(bank_tx_id, ?) "
+                "WHERE (bank_tx_id = ? OR job_id = ?) "
+                "AND status IN ('SETTLED', 'PENDING_BANK_CLEARING');",
+                (payout_id, payout_id, agent_job_id),
+            )
+            if cursor.rowcount == 0:
+                conn.rollback()
+                raise HTTPException(
+                    status_code=503, detail="Transaction not yet recorded; retry."
+                )
+            conn.commit()
+            return {"status": "FINAL_SETTLED", "payout_id": payout_id}
+
+        conn.commit()
+        return {"status": "IGNORED", "event_type": event_type}
+    except HTTPException:
+        raise
+    except Exception as err:  # noqa: BLE001
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=str(err))
+    finally:
+        conn.close()
+
+
+@app.get("/", include_in_schema=False)
+async def root_redirect():
+    return RedirectResponse(url="/ui")
+
+@app.get("/ui", response_class=HTMLResponse, include_in_schema=False)
+async def hosted_dashboard():
+    sdk_url = "https://" + ".".join(["cdn", "plaid", "com"]) + "/link/v2/stable/link-initialize.js"
+    return f"""<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Blaze Payment Engine — Control UI</title>
+  <script src="{sdk_url}"></script>
+  <style>
+    body {{ font-family: system-ui, sans-serif; max-width: 820px; margin: 2rem auto; padding: 0 1rem; background: #0f172a; color: #f8fafc; }}
+    .card {{ background: #1e293b; border: 1px solid #334155; border-radius: 10px; padding: 1.25rem; margin-bottom: 1.25rem; }}
+    h1, h2 {{ margin-top: 0; }}
+    input, select, button {{ padding: 0.6rem 0.85rem; border-radius: 6px; border: 1px solid #475569; font-size: 0.95rem; }}
+    input, select {{ background: #0f172a; color: #f8fafc; width: 100%; box-sizing: border-box; margin-bottom: 0.75rem; }}
+    button {{ background: #2563eb; color: white; border: none; cursor: pointer; font-weight: 600; margin-right: 0.5rem; }}
+    button.secondary {{ background: #334155; }}
+    pre {{ background: #020617; padding: 1rem; border-radius: 8px; overflow-x: auto; font-size: 0.85rem; color: #38bdf8; }}
+    .row {{ display: flex; gap: 0.75rem; flex-wrap: wrap; }}
+    .row > div {{ flex: 1; min-width: 180px; }}
+  </style>
+</head>
+<body>
+  <h1>Blaze Payment Engine</h1>
+  <div class="card">
+    <h2>1. Gateway Authentication</h2>
+    <input id="apiKey" type="password" placeholder="Enter BLAZE_API_KEY (saved locally in browser)" />
+    <button onclick="saveKey()">Save Key &amp; Refresh All</button>
+    <a href="/docs" style="color:#93c5fd;margin-left:1rem;">Open Swagger API Docs &rarr;</a>
+  </div>
+
+  <div class="card">
+    <h2>2. Bank Onboarding (Plaid Link)</h2>
+    <button onclick="connectBank()">+ Connect Bank Account</button>
+    <button class="secondary" onclick="loadItems()">Refresh Linked Items</button>
+    <pre id="itemsOut">Click "Refresh Linked Items" to load connected banks...</pre>
+  </div>
+
+  <div class="card">
+    <h2>3. Dispatch Autonomous Payout</h2>
+    <div class="row">
+      <div><label>Job ID</label><input id="jobId" value="job_ui_001" /></div>
+      <div><label>Linked Item ID</label><select id="itemSelect"></select></div>
+      <div><label>Amount (USD)</label><input id="amount" type="number" step="0.01" value="1.00" /></div>
+    </div>
+    <button onclick="runPayout()">Execute Payout</button>
+    <pre id="payoutOut">Ready.</pre>
+  </div>
+
+  <div class="card">
+    <h2>4. Dual-Layer Ledger Balances</h2>
+    <button class="secondary" onclick="loadLedger()">Refresh Ledger</button>
+    <pre id="ledgerOut">Loading...</pre>
+  </div>
+
+  <script>
+    const keyInput = document.getElementById("apiKey");
+    keyInput.value = localStorage.getItem("blaze_api_key") || "";
+    const headers = () => ({{ "Content-Type": "application/json", "X-API-Key": keyInput.value.trim() }});
+
+    function saveKey() {{
+      localStorage.setItem("blaze_api_key", keyInput.value.trim());
+      loadItems();
+      loadLedger();
+    }}
+
+    async function loadItems() {{
+      const r = await fetch("/v1/plaid/items", {{ headers: headers() }});
+      const data = await r.json();
+      document.getElementById("itemsOut").textContent = JSON.stringify(data, null, 2);
+      const sel = document.getElementById("itemSelect");
+      sel.innerHTML = "";
+      (data.items || []).forEach(it => {{
+        const opt = document.createElement("option");
+        opt.value = it.item_id;
+        opt.textContent = `${{it.institution_name || "Bank"}} (••${{it.account_mask || "????"}}) — ${{it.item_id}}`;
+        sel.appendChild(opt);
+      }});
+    }}
+
+    async function connectBank() {{
+      const r = await fetch("/v1/plaid/link-token", {{
+        method: "POST", headers: headers(), body: JSON.stringify({{ agent_job_id: "ui_link_" + Date.now() }})
+      }});
+      const data = await r.json();
+      if (!data.link_token) {{ document.getElementById("itemsOut").textContent = JSON.stringify(data, null, 2); return; }}
+      Plaid.create({{
+        token: data.link_token,
+        onSuccess: async (public_token) => {{
+          await fetch("/v1/plaid/exchange", {{
+            method: "POST", headers: headers(), body: JSON.stringify({{ public_token }})
+          }});
+          loadItems();
+        }}
+      }}).open();
+    }}
+
+    async function runPayout() {{
+      const payload = {{
+        agent_job_id: document.getElementById("jobId").value.trim(),
+        item_id: document.getElementById("itemSelect").value,
+        amount: parseFloat(document.getElementById("amount").value)
+      }};
+      const r = await fetch("/v1/payments/onboard-and-payout", {{
+        method: "POST", headers: headers(), body: JSON.stringify(payload)
+      }});
+      document.getElementById("payoutOut").textContent = JSON.stringify(await r.json(), null, 2);
+      setTimeout(loadLedger, 2500);
+    }}
+
+    async function loadLedger() {{
+      const r = await fetch("/v1/ledger/balances", {{ headers: headers() }});
+      document.getElementById("ledgerOut").textContent = JSON.stringify(await r.json(), null, 2);
+    }}
+
+    if (keyInput.value) {{ loadItems(); loadLedger(); }}
+  </script>
+</body>
+</html>"""

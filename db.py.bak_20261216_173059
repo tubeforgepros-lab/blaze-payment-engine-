@@ -1,0 +1,52 @@
+from contextlib import contextmanager
+import os
+import sqlite3
+
+try:
+  import psycopg
+  from psycopg.rows import dict_row
+except ImportError:
+  psycopg = None
+
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+SQLITE_PATH = os.getenv("LEDGER_DB_PATH", "blaze_ledgers.db")
+
+
+def is_postgres() -> bool:
+  return bool(DATABASE_URL)
+
+
+def _normalize_pg_url(url: str) -> str:
+  if url.startswith("postgres://"):
+    return "postgresql://" + url[len("postgres://") :]
+  return url
+
+
+def q(sql: str) -> str:
+  """Translates SQLite '?' placeholders to Postgres '%s' when DATABASE_URL is active."""
+  return sql.replace("?", "%s") if is_postgres() else sql
+
+
+@contextmanager
+def get_db_connection():
+  """Yields a connection with dict-style rows for both SQLite and PostgreSQL (psycopg3)."""
+  if is_postgres():
+    if psycopg is None:
+      raise RuntimeError(
+          "DATABASE_URL is set, but psycopg is not installed. Add"
+          " 'psycopg[binary]' to requirements.txt."
+      )
+    conn = psycopg.connect(
+        _normalize_pg_url(DATABASE_URL), row_factory=dict_row
+    )
+    try:
+      yield conn
+    finally:
+      conn.close()
+  else:
+    conn = sqlite3.connect(SQLITE_PATH, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    try:
+      yield conn
+    finally:
+      conn.close()

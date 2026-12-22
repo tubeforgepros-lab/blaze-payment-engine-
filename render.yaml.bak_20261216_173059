@@ -1,0 +1,25 @@
+services:
+  - type: web
+    name: blaze-jpm-injector
+    runtime: python
+    plan: starter
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn server:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /healthz
+    envVars:
+      - key: DATABASE_URL
+        sync: false
+      - key: INJECTOR_API_KEY
+        generateValue: true
+      - key: JPM_WEBHOOK_SECRET
+        generateValue: true
+      - key: MAX_SINGLE_PAYOUT_USD
+        value: "1000.00"
+      - key: JPM_CLIENT_ID
+        sync: false
+      - key: JPM_CLIENT_SECRET
+        sync: false
+      - key: JPM_CERT_PATH
+        value: /etc/secrets/jpm_client.crt
+      - key: JPM_KEY_PATH
+        value: /etc/secrets/jpm_client.key

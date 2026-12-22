@@ -1,25 +1,42 @@
 services:
   - type: web
-    name: blaze-jpm-injector
+    name: blaze-payment-engine
     runtime: python
-    plan: free
-    buildCommand: pip install -r requirements.txt
-    startCommand: uvicorn server:app --host 0.0.0.0 --port $PORT
-    healthCheckPath: /healthz
+    plan: starter
+    buildCommand: pip install --no-cache-dir -r requirements.txt
+    startCommand: uvicorn server:app --host 0.0.0.0 --port $PORT --proxy-headers
+    healthCheckPath: /health
+    autoDeploy: true
+    disk:
+      name: blaze-ledger-data
+      mountPath: /var/data
+      sizeGB: 1
     envVars:
-      - key: DATABASE_URL
+      - key: PYTHON_VERSION
+        value: "3.12.6"
+      - key: BLAZE_ENV
+        value: production
+      - key: BLAZE_DB_PATH
+        value: /var/data/blaze_ledgers.db
+      - key: BLAZE_SEED_BALANCE
+        value: "0.00"
+      - key: BLAZE_ALLOWED_ORIGINS
         sync: false
-      - key: INJECTOR_API_KEY
-        generateValue: true
-      - key: MAX_SINGLE_PAYOUT_USD
-        value: "1000.00"
-      - key: JPM_CLIENT_ID
+      - key: BLAZE_API_KEY
         sync: false
-      - key: JPM_KEY_ID
+      - key: STRIPE_SECRET_KEY
         sync: false
-      - key: JPM_MTLS_CERT_B64
+      - key: STRIPE_WEBHOOK_SECRET
         sync: false
-      - key: JPM_MTLS_KEY_B64
+      - key: PLAID_CLIENT_ID
         sync: false
-      - key: JPM_SIG_KEY_B64
+      - key: PLAID_SECRET
+        sync: false
+      - key: PLAID_ENV
+        value: sandbox
+      - key: BLAZE_TOKEN_ENCRYPTION_KEY
+        sync: false
+      - key: CELERY_BROKER_URL
+        sync: false
+      - key: CELERY_RESULT_BACKEND
         sync: false
