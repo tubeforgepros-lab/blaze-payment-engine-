@@ -6,6 +6,7 @@ from celery import Celery
 from dotenv import load_dotenv
 
 import plaid_service
+import plaid_transfer_service
 import stripe_service
 
 load_dotenv()
@@ -223,11 +224,12 @@ def dispatch_autonomous_payout(self, agent_job_id: str, account_token: str, rout
         return {"status": "FAILED", "reason": "Ledger adjustment transaction rejected."}
 
     try:
-        print(f"[BANK DISPATCH] Executing Stripe payout of ${amount:.2f} for Job {agent_job_id}...")
-        payout = stripe_service.create_payout(
+        print(f"[BANK DISPATCH] Executing Plaid Transfer payout of ${amount:.2f} for Job {agent_job_id}...")
+        payout = plaid_transfer_service.create_plaid_payout(
+            access_token=account_token,
             amount=amount,
             agent_job_id=agent_job_id,
-            idempotency_key=f"payout-{agent_job_id}",
+            db_path=DB_PATH,
         )
         update_ledger_settled_status(agent_job_id, payout["id"])
         if r is not None:
