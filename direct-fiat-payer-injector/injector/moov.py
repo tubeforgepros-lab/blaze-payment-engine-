@@ -112,11 +112,17 @@ value to be a valid UUID, so the leg key is mapped at this boundary
 same UUID). Reads fail
 as Refusal before any write. Moov answers with the bare resource
 object (no envelope); a success without the expected fields is
-malformed. Moov transfer statuses are normalized into the core
+malformed -- with ONE documented exception: a create may return the
+asynchronous response object (transferID + createdOn only, no
+status/amount; the default without X-Wait-For: rail-response), which
+_transfer accepts on writes as a created, still-pending transfer.
+Moov transfer statuses are normalized into the core
 vocabulary at this boundary: completed -> "processed", canceled ->
 "cancelled", created/pending/queued -> "pending". Amounts are
-integer cents (Moov's amount.value; valueDecimal is sent alongside,
-as in Moov's own examples, and parsed as a fallback).
+integer cents (Moov's amount.value when present; responses in
+v2026.10 document amount as currency + valueDecimal only, so
+valueDecimal is parsed as the fallback and is what real responses
+carry).
 """
 import base64, json, socket, time, urllib.error, urllib.parse, urllib.request, uuid
 from decimal import Decimal, InvalidOperation
@@ -302,14 +308,42 @@ class MoovClient:
         """Validate a transfer object and normalize its status into
         the core vocabulary. Malformed evidence on a write is
         ProviderAmbiguous (the write may exist); on a read it is a
-        Refusal before any write."""
+        Refusal before any write.
+
+        A create (write) may answer with Moov's asynchronous
+        response object instead of the full transfer: without an
+        X-Wait-For: rail-response header that object is the
+        documented default (docs.moov.io, create a transfer,
+        response 201), and it carries ONLY transferID + createdOn
+        -- no status, no amount. That is a created transfer, not
+        malformed evidence: capture its id and report it as
+        "pending" (in progress, NEVER settled -- settlement still
+        comes only from later transfer reads plus the wallet
+        balance). Live-confirmed 2026-12-23: proof -03's $1 ACH
+        debit (transfer 64e8c471) was created provider-side,
+        dashboard PENDING, while this parser rejected its async
+        create response as malformed. A read never takes this
+        branch: the retrieve response is documented to always
+        carry status and amount."""
         def bad(msg):
             if write: raise ProviderAmbiguous(msg)
             raise Refusal("provider_read_failed", msg, 502)
-        if (not isinstance(data, dict)
-                or not isinstance(data.get("transferID"), str)
-                or data.get("status") not in TRANSFER_STATUSES
-                or (data.get("amount") or {}).get("currency") not in (None, "USD")):
+        if not isinstance(data, dict) \
+                or not isinstance(data.get("transferID"), str) \
+                or not data["transferID"]:
+            bad("Malformed Moov transfer evidence")
+        if write and "status" not in data and "amount" not in data:
+            # The asynchronous create object: id only. The amount is
+            # the commanded one (Moov created what was sent; later
+            # reads verify it), the status is in progress.
+            if expected_cents is None:
+                bad("Malformed Moov transfer evidence")
+            return {"transfer_id": data["transferID"],
+                    "status": "pending", "raw_status": None,
+                    "amount_cents": expected_cents,
+                    "completed_on": None}
+        if data.get("status") not in TRANSFER_STATUSES \
+                or (data.get("amount") or {}).get("currency") not in (None, "USD"):
             bad("Malformed Moov transfer evidence")
         cents = _amount_cents(data.get("amount"))
         if cents is None: bad("Malformed Moov transfer amount")
@@ -389,7 +423,10 @@ class MoovClient:
         account. idempotency_key is the stable leg key derived from
         the master key, sent as Moov's X-Idempotency-Key header in
         its deterministic UUIDv5 form (Moov's documented dedupe
-        mechanism; Moov requires the value to be a valid UUID)."""
+        mechanism; Moov requires the value to be a valid UUID). The
+        create may return the full transfer object or Moov's
+        asynchronous response object (transferID + createdOn only);
+        _transfer handles both (see its docstring)."""
         body = {"source": {"paymentMethodID": source_payment_method_id},
                 "destination": {"paymentMethodID": destination_payment_method_id},
                 "amount": {"currency": "USD", "value": amount_cents,

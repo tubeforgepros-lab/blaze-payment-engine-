@@ -178,7 +178,7 @@ class SandboxClientTests(unittest.TestCase):
                              '"wallet":{"walletID":"wallet-1"}}]')
             if url.endswith("/transfers") and method == "POST":
                 return 200, ('{"transferID":"transfer-1","status":"pending",'
-                             '"amount":{"currency":"USD","value":100,'
+                             '"amount":{"currency":"USD",'
                              '"valueDecimal":"1.00"}}')
             raise AssertionError(f"unexpected Moov call: {method} {url}")
         return fake

@@ -273,13 +273,16 @@ class MoovClientTests(unittest.TestCase):
                              '"status":"active","availableBalance":'
                              '{"currency":"USD","value":%d}}]' % wallet_cents)
             if url.endswith("/transfers") and method == "POST":
+                # docs-accurate v2026.10 shape: the response amount
+                # carries currency + valueDecimal only (no integer
+                # "value" -- that is request-side only)
                 return 200, ('{"transferID":"transfer-1","status":"%s",'
-                             '"amount":{"currency":"USD","value":100,'
+                             '"amount":{"currency":"USD",'
                              '"valueDecimal":"1.00"}}' % transfer_status)
             if "/transfers/" in url:
                 extra = (',"completedOn":"%s"' % completed_on) if completed_on else ""
                 return 200, ('{"transferID":"transfer-1","status":"%s",'
-                             '"amount":{"currency":"USD","value":100,'
+                             '"amount":{"currency":"USD",'
                              '"valueDecimal":"1.00"}%s}'
                              % (transfer_status, extra))
             if url.endswith("/accounts/acct-1"):
@@ -475,6 +478,101 @@ class MoovClientTests(unittest.TestCase):
         c = self.client(with_response((500, '{}')))
         with self.assertRaises(Refusal):
             c.get_transfer("transfer-1")
+
+    @staticmethod
+    def transport_with_create(create_response, read_response=None):
+        """Transport whose POST /transfers returns a caller-supplied
+        (status, body); GET /transfers/{id} returns read_response
+        (or the create body when no read body is given)."""
+        def fake(method, url, body=None, form=None, headers=None):
+            if url.endswith("/oauth2/token"):
+                return 200, '{"access_token":"tok-1","expires_in":3600}'
+            if url.endswith("/payment-methods"):
+                return 200, ('[{"paymentMethodID":"pm-wallet-1",'
+                             '"paymentMethodType":"moov-wallet",'
+                             '"wallet":{"walletID":"wallet-1"}}]')
+            if url.endswith("/transfers") and method == "POST":
+                return create_response
+            if "/transfers/" in url:
+                return read_response or create_response
+            raise AssertionError(f"unexpected Moov call: {method} {url}")
+        return fake
+
+    # Moov's documented asynchronous create response (create a
+    # transfer, response 201; the default without X-Wait-For:
+    # rail-response): transferID + createdOn ONLY -- the exact shape
+    # the real $1 proof -03 transfer (64e8c471, dashboard PENDING)
+    # came back in while the old parser called it malformed.
+    ASYNC_CREATE = (201, '{"transferID":'
+                         '"64e8c471-0fdf-4292-b60d-2e4e8fa2a94d",'
+                         '"createdOn":"2026-12-23T21:56:00.000Z"}')
+    # The full create/retrieve object, modeled on the docs' example:
+    # source/destination objects and an amount with currency +
+    # valueDecimal only (v2026.10 responses carry no integer value).
+    FULL_TRANSFER = ('{"transferID":"64e8c471-0fdf-4292-b60d-2e4e8fa2a94d",'
+                     '"transferType":"ach-debit",'
+                     '"createdOn":"2026-12-23T21:56:00.000Z",'
+                     '"source":{"paymentMethodID":"pm-debit-1",'
+                     '"paymentMethodType":"ach-debit-fund"},'
+                     '"destination":{"paymentMethodID":"pm-wallet-1",'
+                     '"paymentMethodType":"moov-wallet"},'
+                     '"status":"pending",'
+                     '"amount":{"currency":"USD","valueDecimal":"1.00"}}')
+
+    def test_create_async_response_object_captures_the_transfer(self):
+        c = self.client(self.transport_with_create(self.ASYNC_CREATE))
+        out = c.pull(amount_cents=100, idempotency_key="k" * 10)
+        # the created transfer's id is captured and the record can
+        # track it; the status is in-progress, never settled
+        self.assertEqual(out, {"pull_transaction_id":
+                               "64e8c471-0fdf-4292-b60d-2e4e8fa2a94d",
+                               "pull_status": "pending"})
+        # the push leg takes the same branch at the same boundary
+        c2 = self.client(self.transport_with_create(self.ASYNC_CREATE))
+        out2 = c2.push(assigned_account={"provider_customer_id": "acct-1"},
+                       amount_cents=100, idempotency_key="k" * 10)
+        self.assertEqual(out2, {"provider_transaction_id":
+                                "64e8c471-0fdf-4292-b60d-2e4e8fa2a94d",
+                                "provider_status": "pending"})
+
+    def test_create_and_read_full_docs_shape(self):
+        completed = self.FULL_TRANSFER.replace(
+            '"status":"pending"',
+            '"status":"completed",'
+            '"completedOn":"2026-12-25T00:00:00.000Z"')
+        c = self.client(self.transport_with_create(
+            (200, self.FULL_TRANSFER), read_response=(200, completed)))
+        out = c.pull(amount_cents=100, idempotency_key="k" * 10)
+        self.assertEqual(out, {"pull_transaction_id":
+                               "64e8c471-0fdf-4292-b60d-2e4e8fa2a94d",
+                               "pull_status": "pending"})
+        ev = c.pull_evidence("64e8c471-0fdf-4292-b60d-2e4e8fa2a94d")
+        self.assertEqual(ev, {"pull_transaction_id":
+                              "64e8c471-0fdf-4292-b60d-2e4e8fa2a94d",
+                              "pull_status": "processed",
+                              "settled_at": "2026-12-25T00:00:00.000Z"})
+
+    def test_async_object_on_a_read_still_refuses(self):
+        # reads stay strict: the retrieve response is documented to
+        # always carry status + amount, so the id-only object is a
+        # Refusal before any write, never a tracked transfer
+        c = self.client(self.transport_with_create(self.ASYNC_CREATE))
+        with self.assertRaises(Refusal) as ctx:
+            c.get_transfer("64e8c471-0fdf-4292-b60d-2e4e8fa2a94d")
+        self.assertEqual(ctx.exception.code, "provider_read_failed")
+
+    def test_write_mixed_shapes_still_ambiguous(self):
+        # undocumented mixtures are NOT the async object: a present
+        # status with no amount, a present amount with no status, and
+        # an empty transfer id all stay malformed on a write
+        for body in ('{"transferID":"transfer-1","status":"pending"}',
+                     '{"transferID":"transfer-1","amount":'
+                     '{"currency":"USD","valueDecimal":"1.00"}}',
+                     '{"transferID":"","status":"pending","amount":'
+                     '{"currency":"USD","valueDecimal":"1.00"}}'):
+            c = self.client(self.transport_with_create((200, body)))
+            with self.assertRaises(ProviderAmbiguous):
+                c.pull(amount_cents=100, idempotency_key="k" * 10)
 
     def test_inert_when_unconfigured(self):
         calls = []
