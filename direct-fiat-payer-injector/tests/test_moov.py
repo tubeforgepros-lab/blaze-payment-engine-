@@ -300,6 +300,10 @@ class MoovClientTests(unittest.TestCase):
         self.assertEqual(token_call["form"]["grant_type"], "client_credentials")
         self.assertIn("/accounts/acct-1/transfers.write",
                       token_call["form"]["scope"])
+        # profile.read is required: the destination check reads the
+        # account itself (GET /accounts/{id}) before any write.
+        self.assertIn("/accounts/acct-1/profile.read",
+                      token_call["form"]["scope"])
         self.assertTrue(token_call["headers"]["Authorization"]
                         .startswith("Basic "))
         # wallet payment method resolved read-only, Bearer on API calls

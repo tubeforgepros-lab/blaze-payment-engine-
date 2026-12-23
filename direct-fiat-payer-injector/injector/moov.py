@@ -203,7 +203,8 @@ class MoovClient:
     def _scopes(self):
         a = self.cfg.moov_account_id
         return (f"/accounts/{a}/transfers.write /accounts/{a}/transfers.read "
-                f"/accounts/{a}/payment-methods.read /accounts/{a}/wallets.read")
+                f"/accounts/{a}/payment-methods.read /accounts/{a}/wallets.read "
+                f"/accounts/{a}/profile.read")
     def _token_value(self):
         """OAuth2 client-credentials access token for Meg's own Moov
         account: fetched with Basic auth (public key : secret key),
