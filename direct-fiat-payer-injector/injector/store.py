@@ -30,7 +30,8 @@ FIELDS = ("idempotency_key", "request_hash", "amount_cents", "method", "state",
           "dwolla_credit_id", "dwolla_credit_status",
           "dwolla_credit_idempotency_key",
           "straddle_funding_event_id", "straddle_funding_status",
-          "straddle_funding_observed_at")
+          "straddle_funding_observed_at",
+          "moov_balance_cents", "moov_observed_at")
 ASSIGNED_FIELDS = ("provider", "provider_customer_id", "funding_source_id",
                    "status", "created_at", "updated_at")
 SEED_FIELDS = ("master_key", "pull_idempotency_key", "push_idempotency_key",
@@ -43,7 +44,8 @@ SEED_FIELDS = ("master_key", "pull_idempotency_key", "push_idempotency_key",
                "dwolla_balance_cents", "dwolla_observed_at",
                "dwolla_credit_id", "dwolla_credit_status",
                "straddle_funding_event_id", "straddle_funding_status",
-               "straddle_funding_observed_at")
+               "straddle_funding_observed_at",
+               "moov_balance_cents", "moov_observed_at")
 
 
 def _check_insert(records, record, daily_cap):
@@ -192,11 +194,12 @@ class PostgresStore:
                         "dwolla_credit_id", "dwolla_credit_status",
                         "dwolla_credit_idempotency_key",
                         "straddle_funding_event_id", "straddle_funding_status",
-                        "straddle_funding_observed_at"):
+                        "straddle_funding_observed_at", "moov_observed_at"):
                 c.execute(f"ALTER TABLE injections ADD COLUMN IF NOT EXISTS {col} TEXT")
             c.execute("ALTER TABLE injections ADD COLUMN IF NOT EXISTS attempts BIGINT NOT NULL DEFAULT 0")
             c.execute("ALTER TABLE injections ADD COLUMN IF NOT EXISTS ledger_available_cents BIGINT")
             c.execute("ALTER TABLE injections ADD COLUMN IF NOT EXISTS dwolla_balance_cents BIGINT")
+            c.execute("ALTER TABLE injections ADD COLUMN IF NOT EXISTS moov_balance_cents BIGINT")
             c.execute("""CREATE TABLE IF NOT EXISTS injection_audit(
               id BIGSERIAL PRIMARY KEY, event TEXT NOT NULL, idempotency_key TEXT,
               detail TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now())""")
@@ -227,7 +230,9 @@ class PostgresStore:
                              ("dwolla_credit_status", "TEXT"),
                              ("straddle_funding_event_id", "TEXT"),
                              ("straddle_funding_status", "TEXT"),
-                             ("straddle_funding_observed_at", "TEXT")):
+                             ("straddle_funding_observed_at", "TEXT"),
+                             ("moov_balance_cents", "BIGINT"),
+                             ("moov_observed_at", "TEXT")):
                 c.execute(f"ALTER TABLE justified_seeds ADD COLUMN IF NOT EXISTS {col} {typ}")
 
     @staticmethod

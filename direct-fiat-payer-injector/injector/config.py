@@ -45,8 +45,9 @@ class Config:
                                         # with the Ledger (Dashboard-configured);
                                         # the intended destination is Mercury
     plaid_ledger_withdraw_network: str="ach"  # ach | same-day-ach (docs)
-    # Pull-provider selection: "plaid" (Plaid Transfer, default) or
-    # "dwolla" (Plaid Auth + Dwolla alternative rail). Host-only.
+    # Pull-provider selection: "plaid" (Plaid Transfer, default),
+    # "dwolla" (Plaid Auth + Dwolla), "straddle" (Quiltt + Straddle) or
+    # "moov" (Moov money movement). Host-only.
     pull_provider: str="plaid"
     # Dwolla pull rail (Plaid Auth + Dwolla), host-only
     dwolla_enabled: bool=False          # Dwolla rail master gate
@@ -109,6 +110,35 @@ class Config:
                                         # makes no pre-pull balance check)
     straddle_webhook_enabled: bool=False  # webhook receiver gate (notification only)
     straddle_webhook_secret: str=""     # whsec_ signing secret from the dashboard
+    # Moov pull rail (Moov money movement), host-only
+    moov_enabled: bool=False            # Moov rail master gate
+    moov_pull_enabled: bool=False       # Moov rail may write (debit + credit legs)
+    moov_api_key_id: str=""             # Moov API public key (key id)
+    moov_api_secret: str=""             # Moov API secret key
+    moov_account_id: str=""             # Meg's own Moov account (TubeForge Digital)
+    moov_sandbox_mode: bool=True        # test-only end-to-end mode: the
+                                        # Mercury binding/destination/
+                                        # balance checks and the push leg
+                                        # resolve against Moov test-account
+                                        # stand-ins instead of production
+                                        # Mercury. Moov has ONE API host;
+                                        # test vs production is which
+                                        # account the keys belong to.
+                                        # Default ON for this rail (the
+                                        # test account is the only one
+                                        # with keys today); set false for
+                                        # a production deployment.
+    moov_push_method: str="ach"         # ach | rtp -- PUSH leg only; the
+                                        # pull leg is always an ACH debit
+                                        # (RTP is credit-push only)
+    moov_source_payment_method_id: str=""        # ach-debit payment method
+                                        # on her linked Chase account
+    moov_destination_payment_method_id: str=""   # ach-credit payment
+                                        # method for Chase (ach push)
+    moov_rtp_destination_payment_method_id: str=""  # instant-bank-credit
+                                        # payment method for Chase (rtp push)
+    moov_sec_code: str=""               # NACHA SEC code for the debit;
+                                        # empty = Moov account default
     operator_api_token: str=""
     database_url: str=""
     allow_inmemory_store: bool=False
@@ -175,6 +205,17 @@ class Config:
             straddle_balance_check=os.getenv("STRADDLE_BALANCE_CHECK","").strip().lower(),
             straddle_webhook_enabled=_bool(os.getenv("STRADDLE_WEBHOOK_ENABLED","false")),
             straddle_webhook_secret=_clean_secret(os.getenv("STRADDLE_WEBHOOK_SECRET","")),
+            moov_enabled=_bool(os.getenv("MOOV_ENABLED","false")),
+            moov_pull_enabled=_bool(os.getenv("MOOV_PULL_ENABLED","false")),
+            moov_api_key_id=_clean_secret(os.getenv("MOOV_API_KEY_ID","")),
+            moov_api_secret=_clean_secret(os.getenv("MOOV_API_SECRET","")),
+            moov_account_id=os.getenv("MOOV_ACCOUNT_ID",""),
+            moov_sandbox_mode=_bool(os.getenv("MOOV_SANDBOX_MODE","true")),
+            moov_push_method=os.getenv("MOOV_PUSH_METHOD","ach").strip().lower(),
+            moov_source_payment_method_id=os.getenv("MOOV_SOURCE_PAYMENT_METHOD_ID",""),
+            moov_destination_payment_method_id=os.getenv("MOOV_DESTINATION_PAYMENT_METHOD_ID",""),
+            moov_rtp_destination_payment_method_id=os.getenv("MOOV_RTP_DESTINATION_PAYMENT_METHOD_ID",""),
+            moov_sec_code=os.getenv("MOOV_SEC_CODE","").strip().upper(),
             operator_api_token=_clean_secret(os.getenv("OPERATOR_API_TOKEN","")),
             database_url=os.getenv("DATABASE_URL",""),
             allow_inmemory_store=_bool(os.getenv("ALLOW_INMEMORY_STORE","false")),

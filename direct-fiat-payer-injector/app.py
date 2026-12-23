@@ -8,6 +8,7 @@ from injector.dwolla import DwollaPullClient
 from injector.errors import ProviderAmbiguous, ProviderDefinite, ProviderStepError, Refusal
 from injector.ledger import PlaidLedgerClient
 from injector.mercury import MercuryClient
+from injector.moov import MoovClient
 from injector.plaid import PlaidAchPullClient
 from injector.store import InMemoryStore, PostgresStore
 from injector.straddle import StraddleClient
@@ -18,7 +19,7 @@ cfg=Config.from_env()
 if cfg.database_url: store=PostgresStore(cfg.database_url)
 elif cfg.allow_inmemory_store: store=InMemoryStore()
 else: raise SystemExit("DATABASE_URL required (or ALLOW_INMEMORY_STORE=true for local dev only)")
-injector=Injector(cfg,store,MercuryClient(cfg),PlaidAchPullClient(cfg),PlaidLedgerClient(cfg),dwolla=DwollaPullClient(cfg),straddle=StraddleClient(cfg))
+injector=Injector(cfg,store,MercuryClient(cfg),PlaidAchPullClient(cfg),PlaidLedgerClient(cfg),dwolla=DwollaPullClient(cfg),straddle=StraddleClient(cfg),moov=MoovClient(cfg))
 worker=SeederWorker(injector)  # authoritative seeder; gates default OFF
 _enroll_fn=None
 def _enroll_gate(config,nonce_header):
@@ -125,6 +126,8 @@ class Handler(BaseHTTPRequestHandler):
                   "straddle_enabled":cfg.straddle_enabled,"straddle_pull_enabled":cfg.straddle_pull_enabled,"straddle_configured":injector.straddle_configured(),
                   "straddle_sandbox_mode":cfg.straddle_sandbox_mode and cfg.straddle_env!="production",
                   "straddle_webhook_enabled":cfg.straddle_webhook_enabled,"straddle_webhook_configured":bool(cfg.straddle_webhook_secret),
+                  "moov_enabled":cfg.moov_enabled,"moov_pull_enabled":cfg.moov_pull_enabled,"moov_configured":injector.moov_configured(),
+                  "moov_sandbox_mode":cfg.moov_sandbox_mode,"moov_push_method":cfg.moov_push_method,
                   "assigned_account_configured":injector.assigned_account_configured(),"assigned_account_enabled":cfg.assigned_account_enabled,
                   "per_transfer_cap_cents":cfg.per_transfer_cap_cents,"daily_cap_cents":cfg.daily_cap_cents})
             if not self._auth(): return self._send(401,{"error":"unauthorized"})

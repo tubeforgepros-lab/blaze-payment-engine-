@@ -43,24 +43,28 @@ def derive_key(master_key, leg):
 
 class Injector:
     def __init__(self, cfg, store, mercury, plaid=None, ledger=None, dwolla=None,
-                 straddle=None):
+                 straddle=None, moov=None):
         self.cfg = cfg; self.store = store; self.mercury = mercury; self.plaid = plaid
         self.ledger = ledger  # Plaid Ledger client for the worker's Ledger stage
         self.dwolla = dwolla  # Dwolla client for the alternative pull rail
         self.straddle = straddle  # Straddle client for the Quiltt + Straddle rail
+        self.moov = moov  # Moov client for the Moov money-movement rail
         # Assigned account + rail-token push (injector/assigned.py):
         # Meg's settled push design, gate ASSIGNED_ACCOUNT_ENABLED.
         self.assigned = AssignedAccountPusher(cfg, store, dwolla=dwolla,
-                                              plaid=plaid, straddle=straddle)
+                                              plaid=plaid, straddle=straddle,
+                                              moov=moov)
     def _provider_name(self):
         name = self.cfg.pull_provider
-        return name if name in {"plaid", "dwolla", "straddle"} else "plaid"
+        return name if name in {"plaid", "dwolla", "straddle", "moov"} else "plaid"
     def _provider_for(self, record=None):
         name = (record or {}).get("pull_provider") or self._provider_name()
-        return {"dwolla": self.dwolla, "straddle": self.straddle}.get(name, self.plaid)
+        return {"dwolla": self.dwolla, "straddle": self.straddle,
+                "moov": self.moov}.get(name, self.plaid)
     def _master_on(self, provider_name):
         return {"dwolla": self.cfg.dwolla_enabled,
-                "straddle": self.cfg.straddle_enabled}.get(
+                "straddle": self.cfg.straddle_enabled,
+                "moov": self.cfg.moov_enabled}.get(
                     provider_name, self.cfg.enabled)
     def _hash(self, amount_cents):
         raw = json.dumps({"amount_cents": amount_cents, "method": self.cfg.private_push_method,
@@ -68,6 +72,7 @@ class Injector:
           "pull_account": self.cfg.plaid_account_id, "consent": self.cfg.ach_authorization_ref,
           "dwolla_source": self.cfg.dwolla_funding_source_id or self.cfg.dwolla_customer_id,
           "straddle_customer": self.cfg.straddle_customer_id,
+          "moov_account": self.cfg.moov_account_id,
           "source": self.cfg.mercury_source_account_id, "recipient": self.cfg.mercury_own_recipient_id},
           sort_keys=True, separators=(",", ":")).encode()
         return hashlib.sha256(raw).hexdigest()
@@ -82,6 +87,7 @@ class Injector:
                    "dwolla_credit_status",
                    "straddle_funding_event_id", "straddle_funding_status",
                    "straddle_funding_observed_at",
+                   "moov_balance_cents", "moov_observed_at",
                    "provider_transaction_id", "provider_status", "error", "created_date")},
                 "seed": self.store.get_seed(r["idempotency_key"])}
     def seed(self, *a, **k):
@@ -98,6 +104,10 @@ class Injector:
         """Health-safe boolean: a Straddle API key is present in host
         config. Never exposes the key itself."""
         return bool(self.cfg.straddle_api_key)
+    def moov_configured(self):
+        """Health-safe boolean: a Moov API key pair is present in host
+        config. Never exposes the keys themselves."""
+        return bool(self.cfg.moov_api_key_id and self.cfg.moov_api_secret)
     def assigned_account_configured(self):
         """Health-safe boolean for the active pull provider: an active
         assigned account exists and its rail-token binding is
@@ -179,6 +189,42 @@ class Injector:
         ev = self.straddle.funding_evidence(charge_id)
         if ev.get("funding_status") not in FUNDING_DONE: return None
         return ev.get("funding_amount_cents")
+    def moov_sandbox_mode(self):
+        """Test-only Moov sandbox mode: the host flag alone governs.
+        Moov has ONE API host for test and production -- which world
+        the keys act on is decided by which account they belong to
+        (test account vs production account), so there is no env value
+        to cross-check the way the Dwolla/Straddle modes do. In a
+        production deployment the flag must be set false; the rail
+        gates and the signed-contract requirement still apply."""
+        return bool(self.cfg.moov_sandbox_mode)
+    def _check_destination_moov_sandbox(self):
+        """Sandbox-mode destination check (Moov reads only, never
+        Mercury): Meg's configured Moov account reads back with the
+        configured id (get_account enforces the match). Returns a
+        marker dict; sandbox callers never pass it to the Mercury
+        balance helpers."""
+        if self.moov is None:
+            raise Refusal("binding_missing", "No Moov client configured", 500)
+        self.moov.get_account(self.cfg.moov_account_id)
+        return {"id": "moov-sandbox-destination", "sandbox": True}
+    def moov_wallet_balance(self, record):
+        """Moov wallet balance evidence: the available cents in Meg's
+        Moov wallet right now (settled funds only). None when no Moov
+        client is configured."""
+        if self.moov is None: return None
+        return self.moov.balance()["available_cents"]
+    def moov_sandbox_evidence(self, record):
+        """Sandbox-mode seed evidence (Moov reads only): the Moov
+        wallet balance once this record's pull transfer reads settled
+        -- the sandbox analog of the real-Mercury-balance recheck.
+        None until the pull is settled; the worker holds the seed
+        meanwhile."""
+        transfer_id = (record or {}).get("pull_transaction_id")
+        if not transfer_id or self.moov is None: return None
+        ev = self.moov.pull_evidence(transfer_id)
+        if ev.get("pull_status") not in SETTLED: return None
+        return self.moov_wallet_balance(record)
     def _check_destination(self):
         """Pre-write Mercury reads: bound own Chase ••9804, active, eligible."""
         account = self.mercury.source_account(); recipient = self.mercury.recipient()
@@ -208,14 +254,19 @@ class Injector:
         existing = self.store.get(key)
         if existing: return self._replay(existing, request_hash)
         provider_name = self._provider_name()
-        if self.cfg.pull_provider not in {"plaid", "dwolla", "straddle"}:
-            raise Refusal("invalid_provider", "PULL_PROVIDER must be 'plaid', 'dwolla' or 'straddle'", 500)
+        if self.cfg.pull_provider not in {"plaid", "dwolla", "straddle", "moov"}:
+            raise Refusal("invalid_provider", "PULL_PROVIDER must be 'plaid', 'dwolla', 'straddle' or 'moov'", 500)
         if provider_name == "dwolla":
             if not self.cfg.dwolla_enabled: raise Refusal("disabled", "Dwolla rail gate is OFF", 403)
             if not self.cfg.dwolla_pull_enabled: raise Refusal("pull_disabled", "Dwolla pull gate is OFF", 403)
         elif provider_name == "straddle":
             if not self.cfg.straddle_enabled: raise Refusal("disabled", "Straddle rail gate is OFF", 403)
             if not self.cfg.straddle_pull_enabled: raise Refusal("pull_disabled", "Straddle pull gate is OFF", 403)
+        elif provider_name == "moov":
+            if not self.cfg.moov_enabled: raise Refusal("disabled", "Moov rail gate is OFF", 403)
+            if not self.cfg.moov_pull_enabled: raise Refusal("pull_disabled", "Moov pull gate is OFF", 403)
+            if self.cfg.moov_push_method not in {"ach", "rtp"}:
+                raise Refusal("invalid_push_method", "MOOV_PUSH_METHOD must be 'ach' or 'rtp'", 500)
         else:
             if not self.cfg.enabled: raise Refusal("disabled", "1 Push and Go gate is OFF", 403)
             if not self.cfg.ach_pull_enabled: raise Refusal("pull_disabled", "ACH pull gate is OFF", 403)
@@ -266,6 +317,25 @@ class Injector:
                     and self.cfg.straddle_customer_id and self.cfg.straddle_paykey
                     and self.cfg.ach_authorization_ref and self.straddle is not None):
                 raise Refusal("binding_missing", "Host Straddle pull/push binding or recorded ACH consent is not configured", 500)
+        elif provider_name == "moov":
+            if self.moov_sandbox_mode():
+                # Sandbox mode: the Mercury binding and the recorded
+                # consent reference are satisfied by the Moov test
+                # account's stand-ins (test fixtures only; no real
+                # account is debited, so no real consent exists to
+                # record). The Moov binding itself is still required
+                # in full.
+                if not (self.cfg.moov_api_key_id and self.cfg.moov_api_secret
+                        and self.cfg.moov_account_id
+                        and self.cfg.moov_source_payment_method_id
+                        and self.moov is not None):
+                    raise Refusal("binding_missing", "Host Moov sandbox binding is not configured", 500)
+            elif not (self.cfg.mercury_api_token and self.cfg.mercury_source_account_id
+                    and self.cfg.mercury_own_recipient_id and self.cfg.moov_api_key_id
+                    and self.cfg.moov_api_secret and self.cfg.moov_account_id
+                    and self.cfg.moov_source_payment_method_id
+                    and self.cfg.ach_authorization_ref and self.moov is not None):
+                raise Refusal("binding_missing", "Host Moov pull/push binding or recorded ACH consent is not configured", 500)
         elif not (self.cfg.mercury_api_token and self.cfg.mercury_source_account_id
                 and self.cfg.mercury_own_recipient_id and self.cfg.plaid_client_id
                 and self.cfg.plaid_secret and self.cfg.plaid_access_token
@@ -276,6 +346,8 @@ class Injector:
             self._check_destination_sandbox()  # Dwolla reads only; never Mercury
         elif provider_name == "straddle" and self.straddle_sandbox_mode():
             self._check_destination_straddle_sandbox()  # Straddle reads only; never Mercury
+        elif provider_name == "moov" and self.moov_sandbox_mode():
+            self._check_destination_moov_sandbox()  # Moov reads only; never Mercury
         else:
             self._check_destination()  # never pull toward a wrong/ineligible destination
         provider = self._provider_for()
@@ -287,8 +359,8 @@ class Injector:
                 # Refused before any record or write: the same key may be
                 # presented again when Meg's authorized account has the money.
                 raise Refusal("insufficient_balance", "Authorized account balance is below the command amount; nothing pulled or pushed")
-        # Dwolla and Straddle rails: no pre-pull balance check exists
-        # (neither can read the external account's balance). An
+        # Dwolla, Straddle and Moov rails: no pre-pull balance check
+        # exists (none can read the external account's balance). An
         # underfunded debit returns as a failed transfer/charge ->
         # PULL_RETURNED; it never seeds or pushes.
         record = {"idempotency_key": key, "request_hash": request_hash, "amount_cents": amount_cents,
@@ -306,6 +378,7 @@ class Injector:
           "dwolla_credit_idempotency_key": None,
           "straddle_funding_event_id": None, "straddle_funding_status": None,
           "straddle_funding_observed_at": None,
+          "moov_balance_cents": None, "moov_observed_at": None,
           "unknown_stage": None, "provider_transaction_id": None, "provider_status": None,
           "error": None, "created_date": datetime.now(timezone.utc).date().isoformat(),
           "settled_observed_at": None, "claim_owner": None, "claim_expires_at": None,
@@ -326,7 +399,8 @@ class Injector:
         self.store.audit("pull_pending", key, result["pull_status"]); return self.public(r)
     def poll_settlement(self, r):
         """Read-only settlement evidence for a PULL_PENDING record, read
-        from the record's own pull provider (Plaid Transfer or Dwolla)."""
+        from the record's own pull provider (Plaid Transfer, Dwolla,
+        Straddle or Moov)."""
         key = r["idempotency_key"]
         provider = self._provider_for(r)
         evidence = (provider.pull_evidence(r["pull_transaction_id"])
@@ -418,6 +492,39 @@ class Injector:
                                   provider_transaction_id=result["provider_transaction_id"],
                                   provider_status=result["provider_status"])
             self.store.audit("submitted", key, "straddle-sandbox"); return r
+        if r.get("pull_provider") == "moov" and self.moov_sandbox_mode():
+            # Sandbox mode: the push leg is ONE Moov transfer out of
+            # the test account's wallet (see MoovClient.sandbox_push);
+            # production Mercury is never called. Destination is
+            # rechecked against Moov first, exactly like the Mercury
+            # path rechecks its recipient before writing.
+            self._check_destination_moov_sandbox()
+            r = self.store.update(key, state="PUSH_SUBMITTING")
+            self.store.audit("push_submitting", key, r["push_idempotency_key"])
+            try:
+                result = self.moov.sandbox_push(
+                    amount_cents=r["amount_cents"],
+                    idempotency_key=r["push_idempotency_key"])
+            except ProviderDefinite as e:
+                r = self.store.update(key, state="REJECTED", error=str(e)[:300])
+                self.store.audit("push_rejected", key, str(e)[:200]); return r
+            except ProviderAmbiguous as e:
+                r = self.store.update(key, state="UNKNOWN", unknown_stage="push", error=str(e)[:300])
+                self.store.audit("unknown", key, f"push: {str(e)[:200]}"); return r
+            r = self.store.update(key, state="SUBMITTED", error=None,
+                                  provider_transaction_id=result["provider_transaction_id"],
+                                  provider_status=result["provider_status"])
+            self.store.audit("submitted", key, "moov-sandbox"); return r
+        if r.get("pull_provider") == "moov":
+            # Production Moov: the push leg is a Moov transfer out of
+            # Meg's Moov wallet, executed ONLY through the assigned
+            # account's rail-token binding. There is NO Mercury
+            # fallback on this rail -- Moov money never touches
+            # Mercury. Without the assigned gate the operation holds
+            # at SEEDED, exactly like a gate being off.
+            if self.cfg.assigned_account_enabled:
+                return self.assigned.execute_push(r)
+            return r
         if self.cfg.assigned_account_enabled:
             # Meg's settled push design: the push runs ONLY through the
             # assigned account's rail-token binding. The executor

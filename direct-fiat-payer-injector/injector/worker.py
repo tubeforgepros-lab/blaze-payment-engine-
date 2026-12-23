@@ -84,6 +84,32 @@ the push leg runs as ONE Straddle payout to the configured paykey
 With the flag off, or in the production environment, behavior is
 exactly the Mercury path above.
 
+MOOV RAIL (pull provider "moov", gates MOOV_ENABLED and
+MOOV_PULL_ENABLED, both default OFF): for a record pulled through
+Moov, the sweep stage is the Moov wallet stage (injector/moov.py) --
+read-only, because the settled ACH debit rests in Meg's Moov wallet:
+the worker reads that wallet's available balance, and once it covers
+the amount it records the settled pull transfer id as the seed's
+sweep reference. The funds evidence for the seed is the wallet
+balance itself (Moov money never moves through Mercury; in
+production the destination binding is still rechecked against the
+bound Mercury recipient, reads only). A failed/reversed debit never
+seeds or pushes (poll_settlement ends it PULL_RETURNED first). The
+push leg is a Moov transfer out of the wallet -- in sandbox mode a
+test-account transfer (Injector.push_seeded), in production ONLY
+through the assigned-account executor; there is no Mercury fallback
+push on this rail.
+
+MOOV SANDBOX MODE (MOOV_SANDBOX_MODE, default ON for this rail):
+for a Moov record in sandbox mode, the seed's destination recheck
+and balance evidence resolve against the Moov test account's
+stand-ins (the account read and the wallet balance) instead of
+production Mercury, and the push leg runs as ONE Moov transfer
+inside the test account (Injector.push_seeded). Production Mercury
+is never read or called. Moov has one API host for test and
+production, so the flag alone governs; with it off, behavior is
+exactly the production Moov path above.
+
 The justification record carries the master and derived keys, provider
 transfer id, amount, settled status and timestamp (provider's if it
 exposes one, otherwise when settlement was observed), sweep reference,
@@ -143,6 +169,8 @@ class SeederWorker:
                 "dwolla_pull_enabled": self.cfg.dwolla_pull_enabled,
                 "straddle_enabled": self.cfg.straddle_enabled,
                 "straddle_pull_enabled": self.cfg.straddle_pull_enabled,
+                "moov_enabled": self.cfg.moov_enabled,
+                "moov_pull_enabled": self.cfg.moov_pull_enabled,
                 "owner": self.owner, "stopped": self.stop_event.is_set(),
                 **self._status}
 
@@ -298,11 +326,43 @@ class SeederWorker:
                 key, error=f"Straddle charge {ev['charge_status']} before funding; never seeded or pushed")
         return r
 
+    def _moov_stage(self, r, now):
+        """Moov wallet stage for one PULL_SETTLED Moov record: the
+        ACH debit completed and the funds rest in Meg's Moov wallet.
+        Read-only -- the push leg (Injector.push_seeded) is the only
+        Moov stage write. Returns the record; seeding is allowed only
+        once the wallet's available balance covers the amount, at
+        which point the settled pull transfer id is recorded as the
+        sweep reference (this rail's settled-evidence anchor). Read
+        failures raise Refusal (the cycle holds and backs off)."""
+        moov = self.inj.moov
+        key = r["idempotency_key"]
+        if moov is None:
+            return r  # Moov rail selected but no client configured: hold
+        bal = moov.balance()  # read-only tracking, always first
+        r = self.store.update(key, moov_balance_cents=bal["available_cents"],
+                              moov_observed_at=now.isoformat())
+        if bal["available_cents"] < r["amount_cents"]:
+            self.store.audit("moov_waiting_available", key,
+                             f"available={bal['available_cents']}")
+            return r  # settled amount not yet available in the wallet
+        if not r.get("sweep_reference"):
+            r = self.store.update(key, sweep_reference=r["pull_transaction_id"])
+            self.store.audit("moov_pull_settled_in_wallet", key,
+                             r["pull_transaction_id"])
+        return r
+
     def _seed(self, r, now):
         """Create the justified seed, or hold. Returns the record."""
         if not self.cfg.seeder_enabled:
             return r  # seeder gate off
-        if r.get("pull_provider") == "straddle":
+        if r.get("pull_provider") == "moov":
+            r = self._moov_stage(r, now)
+            if r["state"] != "PULL_SETTLED":
+                return r  # (the stage itself never changes state)
+            if not r.get("sweep_reference"):
+                return r  # wallet balance does not cover yet: no seed
+        elif r.get("pull_provider") == "straddle":
             r = self._straddle_stage(r, now)
             if r["state"] != "PULL_SETTLED":
                 return r  # (the stage itself never changes state)
@@ -348,6 +408,26 @@ class SeederWorker:
             available = self.inj.straddle_sandbox_evidence(r)
             if available is None or available < r["amount_cents"]:
                 return r  # funding amount not confirmed for this charge yet
+        elif r.get("pull_provider") == "moov" and self.inj.moov_sandbox_mode():
+            # Sandbox mode: the destination recheck and the balance
+            # evidence resolve against the Moov test account's
+            # stand-ins (the account read and the wallet balance once
+            # the pull reads settled); production Mercury is never
+            # read. The seed's justification still rests on the
+            # wallet evidence gathered by _moov_stage above.
+            self.inj._check_destination_moov_sandbox()
+            available = self.inj.moov_sandbox_evidence(r)
+            if available is None or available < r["amount_cents"]:
+                return r  # wallet balance not confirmed for this pull yet
+        elif r.get("pull_provider") == "moov":
+            # Production Moov: the destination binding is rechecked
+            # (Mercury reads only -- Moov money never moves through
+            # Mercury); the funds evidence is the Moov wallet balance
+            # itself, re-read at seed time.
+            self.inj._check_destination()  # bound Chase ••9804, again
+            available = self.inj.moov_wallet_balance(r)
+            if available is None or available < r["amount_cents"]:
+                return r  # settled funds not confirmed in the wallet
         else:
             account = self.inj._check_destination()  # bound Chase ••9804, again
             available = balance_cents(account)
@@ -375,6 +455,8 @@ class SeederWorker:
                 "straddle_funding_event_id": r.get("straddle_funding_event_id"),
                 "straddle_funding_status": r.get("straddle_funding_status"),
                 "straddle_funding_observed_at": r.get("straddle_funding_observed_at"),
+                "moov_balance_cents": r.get("moov_balance_cents"),
+                "moov_observed_at": r.get("moov_observed_at"),
                 "created_at": now.isoformat()}
         seed["justification_hash"] = justification_hash(seed)
         seed, created = self.store.insert_seed(seed)
