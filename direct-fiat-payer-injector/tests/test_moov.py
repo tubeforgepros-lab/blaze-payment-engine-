@@ -1,10 +1,10 @@
-import pathlib, socket, unittest, urllib.error
+import pathlib, socket, unittest, urllib.error, uuid
 from unittest.mock import patch
 
 from injector.config import Config
 from injector.core import Injector, derive_key
 from injector.errors import ProviderAmbiguous, ProviderDefinite, Refusal
-from injector.moov import API_VERSION, MoovClient
+from injector.moov import API_VERSION, MoovClient, idempotency_uuid
 from injector.store import InMemoryStore
 from injector.worker import SeederWorker, justification_hash
 from tests.test_injector import FakeMercury, FakePlaid, cycle, make
@@ -310,11 +310,12 @@ class MoovClientTests(unittest.TestCase):
         self.assertTrue(pm_call["url"].endswith("/accounts/acct-1/payment-methods"))
         self.assertEqual(pm_call["headers"]["Authorization"], "Bearer tok-1")
         self.assertEqual(API_VERSION, "v2026.10.00")  # pinned by the client
-        # the transfer: full leg key as X-Idempotency-Key (no truncation)
+        # the transfer: the leg key's deterministic UUID form as
+        # X-Idempotency-Key (Moov requires a valid UUID there)
         self.assertTrue(transfer_call["url"]
                         .endswith("/accounts/acct-1/transfers"))
         self.assertEqual(transfer_call["headers"]["X-Idempotency-Key"],
-                         derive_key("master-0201", "pull"))
+                         idempotency_uuid(derive_key("master-0201", "pull")))
         self.assertEqual(transfer_call["body"]["source"],
                          {"paymentMethodID": "pm-debit-1"})
         self.assertEqual(transfer_call["body"]["destination"],
@@ -331,6 +332,33 @@ class MoovClientTests(unittest.TestCase):
         self.assertEqual(len([x for x in calls
                               if x["url"].endswith("/payment-methods")]), 1)
         self.assertIsNone(c.available_cents())  # no bank-balance read here
+
+    def test_idempotency_uuid_mapping_is_deterministic_uuid(self):
+        leg = derive_key("master-uuid", "pull")
+        # deterministic: same leg key -> same UUID, across instances
+        self.assertEqual(idempotency_uuid(leg), idempotency_uuid(leg))
+        self.assertEqual(idempotency_uuid(leg),
+                         idempotency_uuid(str(leg)))
+        # a valid UUID (version 5), and not the leg key itself
+        parsed = uuid.UUID(idempotency_uuid(leg))
+        self.assertEqual(parsed.version, 5)
+        self.assertNotEqual(idempotency_uuid(leg), leg)
+        # different leg keys -> different UUIDs (pull vs push legs,
+        # and different master keys, never collide)
+        self.assertNotEqual(idempotency_uuid(leg),
+                            idempotency_uuid(derive_key("master-uuid", "push")))
+        self.assertNotEqual(idempotency_uuid(leg),
+                            idempotency_uuid(derive_key("master-other", "pull")))
+
+    def test_push_write_sends_uuid_idempotency_header(self):
+        acct = {"provider_customer_id": "acct-1"}
+        calls = []
+        c = self.client(self.transport(calls))
+        leg = derive_key("master-uuid-push", "push")
+        c.push(assigned_account=acct, amount_cents=100, idempotency_key=leg)
+        header = calls[-1]["headers"]["X-Idempotency-Key"]
+        self.assertEqual(header, idempotency_uuid(leg))
+        uuid.UUID(header)  # parses as a valid UUID
 
     def test_pull_sec_code_option_only_when_configured(self):
         calls = []

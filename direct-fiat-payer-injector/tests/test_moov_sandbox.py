@@ -21,7 +21,7 @@ from unittest.mock import patch
 from injector.config import Config
 from injector.core import derive_key
 from injector.errors import Refusal
-from injector.moov import MoovClient
+from injector.moov import MoovClient, idempotency_uuid
 from tests.test_injector import cycle, make
 from tests.test_moov import FakeMoov
 from tests.test_straddle_sandbox import GuardMercury
@@ -198,7 +198,7 @@ class SandboxClientTests(unittest.TestCase):
                          {"paymentMethodID": "pm-credit-1"})
         self.assertEqual(posts[0]["body"]["amount"]["value"], 100)
         self.assertEqual(posts[0]["headers"]["X-Idempotency-Key"],
-                         derive_key("master-sb", "push"))
+                         idempotency_uuid(derive_key("master-sb", "push")))
 
     def test_sandbox_push_rtp_uses_instant_bank_credit_method(self):
         calls = []

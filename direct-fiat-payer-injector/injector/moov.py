@@ -105,8 +105,11 @@ exactly: a definite 4xx on a write is ProviderDefinite (REJECTED);
 timeout / network / 409 / 429 / 5xx / malformed success on a write is
 ProviderAmbiguous and the caller blocks in UNKNOWN -- a transfer is
 never blindly resent (the X-Idempotency-Key header carries the stable
-leg key derived from the master key, verbatim: Moov documents the
-header as the dedupe mechanism and sets no length limit). Reads fail
+leg key derived from the master key, in a deterministic UUIDv5 form:
+Moov documents the header as the dedupe mechanism but requires its
+value to be a valid UUID, so the leg key is mapped at this boundary
+-- see idempotency_uuid -- and the same leg key always maps to the
+same UUID). Reads fail
 as Refusal before any write. Moov answers with the bare resource
 object (no envelope); a success without the expected fields is
 malformed. Moov transfer statuses are normalized into the core
@@ -115,7 +118,7 @@ vocabulary at this boundary: completed -> "processed", canceled ->
 integer cents (Moov's amount.value; valueDecimal is sent alongside,
 as in Moov's own examples, and parsed as a fallback).
 """
-import base64, json, socket, time, urllib.error, urllib.parse, urllib.request
+import base64, json, socket, time, urllib.error, urllib.parse, urllib.request, uuid
 from decimal import Decimal, InvalidOperation
 from .errors import ProviderAmbiguous, ProviderDefinite, Refusal
 
@@ -145,6 +148,21 @@ def _amount_cents(amount):
 
 def _decimal_str(cents):
     return f"{cents // 100}.{cents % 100:02d}"
+
+# Moov requires the X-Idempotency-Key header to be a valid UUID
+# (live-confirmed 2026-12-23: a transfer write carrying the system's
+# derived leg key was rejected 400 "X-Idempotency-Key HTTP header
+# must be a valid UUID"). The system's leg keys are not UUIDs, so at
+# this boundary only, each leg key is mapped to a UUIDv5 under this
+# fixed namespace. The mapping is deterministic -- the same leg key
+# always yields the same UUID -- so Moov's dedupe semantics are
+# exactly preserved; the core key derivation is untouched.
+_IDEMPOTENCY_KEY_NAMESPACE = uuid.UUID("7c9e2a41-5b3d-4f08-9a6e-2d4c8b1f05e7")
+
+def idempotency_uuid(leg_key):
+    """Deterministic UUID form of a system leg key, for Moov's
+    X-Idempotency-Key header."""
+    return str(uuid.uuid5(_IDEMPOTENCY_KEY_NAMESPACE, str(leg_key)))
 
 def _error_detail(text):
     """Moov's own error text from a failed call's response body,
@@ -246,7 +264,10 @@ class MoovClient:
         # 2026-12-23: token fetch OK, payment-methods read 401
         # without it). Sent only when MOOV_ORIGIN is configured.
         if self.cfg.moov_origin: headers["Origin"] = self.cfg.moov_origin
-        if idempotency_key: headers["X-Idempotency-Key"] = idempotency_key
+        if idempotency_key:
+            # Moov accepts only a valid UUID here; send the leg key's
+            # deterministic UUIDv5 form (see idempotency_uuid).
+            headers["X-Idempotency-Key"] = idempotency_uuid(idempotency_key)
         try: status, text = self._request(method, self.base + path,
                                           body=body, headers=headers)
         except (TimeoutError, socket.timeout, urllib.error.URLError, OSError) as e:
@@ -366,8 +387,9 @@ class MoovClient:
                         idempotency_key, options=None):
         """ONE Moov transfer between two payment methods on Meg's
         account. idempotency_key is the stable leg key derived from
-        the master key, sent verbatim as Moov's X-Idempotency-Key
-        header (Moov's documented dedupe mechanism)."""
+        the master key, sent as Moov's X-Idempotency-Key header in
+        its deterministic UUIDv5 form (Moov's documented dedupe
+        mechanism; Moov requires the value to be a valid UUID)."""
         body = {"source": {"paymentMethodID": source_payment_method_id},
                 "destination": {"paymentMethodID": destination_payment_method_id},
                 "amount": {"currency": "USD", "value": amount_cents,
