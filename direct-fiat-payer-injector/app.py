@@ -93,6 +93,16 @@ def _run_dwolla_inspect():
         report["account"]=client.account(root["account_id"])
         report["account_funding_sources"]=client.account_funding_sources(root["account_id"])
     return report
+def _run_moov_payment_methods():
+    """READ-ONLY Moov payment-method listing (operator route only):
+    builds a client from the CURRENT host config and returns the
+    account's payment methods as paymentMethodID + paymentMethodType
+    only (plus the wallet id on the moov-wallet method) -- the client
+    method itself limits the fields, so no bank details, keys or
+    tokens can appear. Performs ZERO Moov writes (GETs only, apart
+    from the OAuth token fetch). Exists because the Moov dashboard
+    shows payment method IDs only in truncated form."""
+    return MoovClient(cfg).payment_methods()
 _hits=defaultdict(deque)
 def rate_ok(ip,limit=10,window=60):
     now=time.time(); q=_hits[ip]
@@ -132,6 +142,13 @@ class Handler(BaseHTTPRequestHandler):
                   "per_transfer_cap_cents":cfg.per_transfer_cap_cents,"daily_cap_cents":cfg.daily_cap_cents})
             if not self._auth(): return self._send(401,{"error":"unauthorized"})
             if path=="/v1/worker/status": return self._send(200,worker.status())
+            if path=="/v1/moov/payment-methods":
+                # READ-ONLY operator route: the configured Moov
+                # account's payment methods (IDs + types only; see
+                # _run_moov_payment_methods). No writes, no gates.
+                if not (cfg.moov_api_key_id and cfg.moov_api_secret):
+                    return self._send(503,{"error":"moov_not_configured"})
+                return self._send(200,{"payment_methods":_run_moov_payment_methods()})
             if path.startswith("/v1/injections/"): return self._send(200,injector.get(unquote(path.split("/")[3])))
             return self._send(404,{"error":"not_found"})
         except Refusal as e: return self._send(e.status,{"error":e.code,"message":e.message})
