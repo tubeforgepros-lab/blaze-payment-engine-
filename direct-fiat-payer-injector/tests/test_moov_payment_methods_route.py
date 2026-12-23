@@ -167,6 +167,26 @@ class MoovPaymentMethodsRouteTests(unittest.TestCase):
             client._token_value()
         self.assertIn("Mozilla/5.0", seen.get("user-agent", ""))
 
+    def test_origin_header_sent_when_configured(self):
+        # A domain-restricted Moov key pair is a web client: token
+        # use must carry the registered domain as Origin or Moov
+        # answers 401. With MOOV_ORIGIN configured, the payment-
+        # methods read carries it; the token fetch does not need it.
+        from injector.config import Config
+        from injector.moov import MoovClient as _MC
+        client = _MC(Config(moov_api_key_id="pub-test",
+                            moov_api_secret="<redacted>",
+                            moov_account_id=ACCOUNT,
+                            moov_origin="https://one-push-and-go.onrender.com"))
+        calls = []
+        with patch.object(_MC, "_request", _moov_transport(calls)):
+            out = client.payment_methods()
+        self.assertEqual(len(out), 4)
+        get_call = [c for c in calls if c["url"].endswith("/payment-methods")][0]
+        self.assertEqual(get_call["headers"].get("Origin"),
+                         "https://one-push-and-go.onrender.com")
+        self.assertTrue(get_call["headers"]["Authorization"].startswith("Bearer "))
+
     # -- success shape -------------------------------------------------------
     def test_ok_shape_ids_and_types_only(self):
         self._configured()

@@ -139,6 +139,12 @@ class Config:
                                         # payment method for Chase (rtp push)
     moov_sec_code: str=""               # NACHA SEC code for the debit;
                                         # empty = Moov account default
+    moov_origin: str=""                 # Origin header for token use:
+                                        # required when the API key pair
+                                        # is domain-restricted (a web
+                                        # client in Moov's model) -- the
+                                        # registered domain must be sent
+                                        # as Origin or reads 401
     operator_api_token: str=""
     database_url: str=""
     allow_inmemory_store: bool=False
@@ -216,6 +222,7 @@ class Config:
             moov_destination_payment_method_id=os.getenv("MOOV_DESTINATION_PAYMENT_METHOD_ID",""),
             moov_rtp_destination_payment_method_id=os.getenv("MOOV_RTP_DESTINATION_PAYMENT_METHOD_ID",""),
             moov_sec_code=os.getenv("MOOV_SEC_CODE","").strip().upper(),
+            moov_origin=os.getenv("MOOV_ORIGIN","").strip(),
             operator_api_token=_clean_secret(os.getenv("OPERATOR_API_TOKEN","")),
             database_url=os.getenv("DATABASE_URL",""),
             allow_inmemory_store=_bool(os.getenv("ALLOW_INMEMORY_STORE","false")),

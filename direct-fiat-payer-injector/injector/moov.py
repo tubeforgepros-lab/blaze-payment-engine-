@@ -239,6 +239,12 @@ class MoovClient:
         return self._token
     def _call(self, method, path, body=None, write=False, idempotency_key=None):
         headers = {"Authorization": f"Bearer {self._token_value()}"}
+        # A domain-restricted key pair is a web client in Moov's
+        # model: token use must carry the registered domain as the
+        # Origin header or Moov answers 401 (live-confirmed
+        # 2026-12-23: token fetch OK, payment-methods read 401
+        # without it). Sent only when MOOV_ORIGIN is configured.
+        if self.cfg.moov_origin: headers["Origin"] = self.cfg.moov_origin
         if idempotency_key: headers["X-Idempotency-Key"] = idempotency_key
         try: status, text = self._request(method, self.base + path,
                                           body=body, headers=headers)
