@@ -103,6 +103,17 @@ def _run_moov_payment_methods():
     from the OAuth token fetch). Exists because the Moov dashboard
     shows payment method IDs only in truncated form."""
     return MoovClient(cfg).payment_methods()
+def _run_moov_transfer(transfer_id):
+    """READ-ONLY Moov transfer lookup (operator route only): builds
+    a client from the CURRENT host config and returns the transfer's
+    parsed evidence -- id, normalized + raw status, amount, and the
+    source/destination payment method IDs (identifiers only; the
+    client method itself limits the fields, so no bank details, keys
+    or tokens can appear). Performs ZERO Moov writes (GETs only,
+    apart from the OAuth token fetch). Exists so a transfer created
+    by an ambiguous write can be verified against its record before
+    a manual recovery attaches it."""
+    return MoovClient(cfg).transfer_evidence(transfer_id)
 _hits=defaultdict(deque)
 def rate_ok(ip,limit=10,window=60):
     now=time.time(); q=_hits[ip]
@@ -149,6 +160,13 @@ class Handler(BaseHTTPRequestHandler):
                 if not (cfg.moov_api_key_id and cfg.moov_api_secret):
                     return self._send(503,{"error":"moov_not_configured"})
                 return self._send(200,{"payment_methods":_run_moov_payment_methods()})
+            if path.startswith("/v1/moov/transfers/"):
+                # READ-ONLY operator route: one Moov transfer's
+                # evidence (IDs, status, amount only; see
+                # _run_moov_transfer). No writes, no gates.
+                if not (cfg.moov_api_key_id and cfg.moov_api_secret):
+                    return self._send(503,{"error":"moov_not_configured"})
+                return self._send(200,{"transfer":_run_moov_transfer(unquote(path.split("/")[4]))})
             if path.startswith("/v1/injections/"): return self._send(200,injector.get(unquote(path.split("/")[3])))
             return self._send(404,{"error":"not_found"})
         except Refusal as e: return self._send(e.status,{"error":e.code,"message":e.message})

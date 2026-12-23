@@ -439,6 +439,24 @@ class MoovClient:
     def get_transfer(self, transfer_id):
         data = self._read_json(self._account_path(f"/transfers/{transfer_id}"))
         return self._transfer(data)
+    def transfer_evidence(self, transfer_id):
+        """Read-only full evidence for one transfer: the parsed core
+        fields plus the source/destination payment method
+        identifiers (identifiers only -- the raw object's bank
+        details are never surfaced). Exists for the operator
+        transfer-read route: a manual recovery may attach a transfer
+        to an UNKNOWN record only after this evidence matches the
+        record (amount, debit source, wallet destination, status)."""
+        data = self._read_json(self._account_path(f"/transfers/{transfer_id}"))
+        t = self._transfer(data)
+        return {"transfer_id": t["transfer_id"],
+                "status": t["status"], "raw_status": t["raw_status"],
+                "amount_cents": t["amount_cents"],
+                "completed_on": t["completed_on"],
+                "source_payment_method_id":
+                    (data.get("source") or {}).get("paymentMethodID"),
+                "destination_payment_method_id":
+                    (data.get("destination") or {}).get("paymentMethodID")}
     # -- pull leg -----------------------------------------------------------
     def available_cents(self):
         """Not available on this rail: Moov cannot read the balance of
