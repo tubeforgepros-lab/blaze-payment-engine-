@@ -129,6 +129,23 @@ class MoovPaymentMethodsRouteTests(unittest.TestCase):
         self.assertEqual((status, body["error"]),
                          (503, "moov_not_configured"))
 
+    # -- provider failure detail --------------------------------------------
+    def test_provider_error_detail_surfaced(self):
+        # A Moov rejection (here: the token fetch) must surface its
+        # status/detail through the route, not a masked message.
+        self._configured()
+        def failing(_self, method, url, body=None, form=None, headers=None):
+            if url.endswith("/oauth2/token"):
+                return 401, '{"error":"invalid_client"}'
+            raise AssertionError(f"unexpected Moov call: {method} {url}")
+        with patch.object(MoovClient, "_request", failing):
+            status, body = self._get(token="test-operator")
+        self.assertEqual(status, 502)
+        self.assertEqual(body["error"], "provider_read_failed")
+        self.assertIn("401", body["message"])
+        self.assertIn("invalid_client", body["message"])
+        self.assertNotIn("moov-secret-test", json.dumps(body))
+
     # -- success shape -------------------------------------------------------
     def test_ok_shape_ids_and_types_only(self):
         self._configured()

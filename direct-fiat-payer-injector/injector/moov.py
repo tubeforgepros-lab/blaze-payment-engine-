@@ -246,7 +246,12 @@ class MoovClient:
                           f"Moov read returned {status} before any write{_error_detail(text)}", 502)
         return text
     def _read_json(self, path):
+        # A Refusal from _call/_token_value already carries Moov's
+        # HTTP status and parsed error detail; pass it through so the
+        # failure stays diagnosable. Only an unparseable 2xx body is
+        # reported as malformed.
         try: return json.loads(self._call("GET", path))
+        except Refusal: raise
         except Exception:
             raise Refusal("provider_read_failed", "Malformed Moov read before any write", 502)
     def _write_json(self, path, body, idempotency_key):
