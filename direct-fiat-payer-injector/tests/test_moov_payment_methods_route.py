@@ -146,6 +146,27 @@ class MoovPaymentMethodsRouteTests(unittest.TestCase):
         self.assertIn("invalid_client", body["message"])
         self.assertNotIn("moov-secret-test", json.dumps(body))
 
+    def test_browser_user_agent_sent(self):
+        # Moov sits behind Cloudflare, which 403s (error 1010) the
+        # default Python urllib UA; the client's real _request must
+        # send a browser UA on the token fetch.
+        from injector.moov import MoovClient as _MC
+        client = _MC(dataclasses.replace(
+            self._saved_cfg, moov_api_key_id="pub-test",
+            moov_api_secret="<redacted>", moov_account_id=ACCOUNT))
+        seen = {}
+        class _Resp:
+            status = 200
+            def read(self): return b'{"access_token":"tok-1","expires_in":3600}'
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+        def fake_urlopen(req, timeout=None):
+            seen.update({k.lower(): v for k, v in req.header_items()})
+            return _Resp()
+        with patch("injector.moov.urllib.request.urlopen", fake_urlopen):
+            client._token_value()
+        self.assertIn("Mozilla/5.0", seen.get("user-agent", ""))
+
     # -- success shape -------------------------------------------------------
     def test_ok_shape_ids_and_types_only(self):
         self._configured()

@@ -171,8 +171,17 @@ class MoovClient:
     # -- transport ------------------------------------------------------
     def _request(self, method, url, body=None, form=None, headers=None):
         data = None
+        # Moov sits behind Cloudflare, which rejects the default
+        # Python urllib user agent with a 403 (error 1010). A standard
+        # browser UA passes -- the same fix injector/straddle.py has
+        # carried since Dec 19 (live-confirmed against Moov on
+        # 2026-12-23: token fetch 403 "Error 1010: Access denied"
+        # without it).
         hdrs = {"Accept": "application/json",
-                "X-Moov-Version": API_VERSION}
+                "X-Moov-Version": API_VERSION,
+                "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/126.0 Safari/537.36"}
         if form is not None:
             data = urllib.parse.urlencode(form).encode()
             hdrs["Content-Type"] = "application/x-www-form-urlencoded"
