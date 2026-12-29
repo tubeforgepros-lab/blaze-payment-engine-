@@ -253,6 +253,15 @@ class Injector:
         key = str(idempotency_key); request_hash = self._hash(amount_cents)
         existing = self.store.get(key)
         if existing: return self._replay(existing, request_hash)
+        if self.cfg.push_only_mode:
+            # Push-only mode (PUSH_ONLY_MODE): this command starts a
+            # pull, and the injector never pulls in this mode. Refused
+            # before any record is created or any provider is called;
+            # the push leg runs only through the ledger orchestrator
+            # against the settled pool balance (see double_entry).
+            raise Refusal("push_only_mode",
+                "Push-only mode is ON (PUSH_ONLY_MODE): the injector pushes "
+                "only and never initiates a pull", 403)
         provider_name = self._provider_name()
         if self.cfg.pull_provider not in {"plaid", "dwolla", "straddle", "moov"}:
             raise Refusal("invalid_provider", "PULL_PROVIDER must be 'plaid', 'dwolla', 'straddle' or 'moov'", 500)

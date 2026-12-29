@@ -34,6 +34,8 @@ FIELDS = ("idempotency_key", "request_hash", "amount_cents", "method", "state",
           "moov_balance_cents", "moov_observed_at")
 ASSIGNED_FIELDS = ("provider", "provider_customer_id", "funding_source_id",
                    "status", "created_at", "updated_at")
+JOURNAL_FIELDS = ("entry_id", "master_key", "posting_type", "memo",
+                  "postings", "prev_hash", "entry_hash", "created_at")
 SEED_FIELDS = ("master_key", "pull_idempotency_key", "push_idempotency_key",
                "pull_transaction_id", "amount_cents", "settled_status",
                "settled_observed_at", "sweep_reference",
@@ -68,6 +70,7 @@ class InMemoryStore:
     def __init__(self):
         self.records = {}; self.seeds = {}; self.audits = []
         self.assigned_accounts = {}; self.webhook_events = {}
+        self.journal = []
         self.lock = threading.Lock(); self._cycle = threading.Lock()
 
     @contextmanager
@@ -98,6 +101,25 @@ class InMemoryStore:
 
     def audit(self, event, key, detail=""):
         self.audits.append({"event": event, "idempotency_key": key, "detail": detail})
+
+    # Double-entry journal (injector/double_entry/): append-only,
+    # exactly once per entry_id, hash-chained by the journal itself.
+    def append_journal_entry(self, entry):
+        with self.lock:
+            for e in self.journal:
+                if e["entry_id"] == entry["entry_id"]:
+                    return deepcopy(e), False
+            self.journal.append(deepcopy(entry))
+            return deepcopy(entry), True
+
+    def list_journal_entries(self, master_key=None):
+        with self.lock:
+            return [deepcopy(e) for e in self.journal
+                    if master_key is None or e["master_key"] == master_key]
+
+    def last_journal_entry(self):
+        with self.lock:
+            return deepcopy(self.journal[-1]) if self.journal else None
 
     def claim_due(self, owner, now, lease_until, limit=20):
         with self.lock:
@@ -207,6 +229,11 @@ class PostgresStore:
               provider TEXT PRIMARY KEY, provider_customer_id TEXT,
               funding_source_id TEXT, status TEXT,
               created_at TEXT, updated_at TEXT)""")
+            c.execute("""CREATE TABLE IF NOT EXISTS journal_entries(
+              seq BIGSERIAL PRIMARY KEY, entry_id TEXT UNIQUE NOT NULL,
+              master_key TEXT, posting_type TEXT, memo TEXT,
+              postings_json TEXT NOT NULL, prev_hash TEXT, entry_hash TEXT,
+              created_at TEXT)""")
             c.execute("""CREATE TABLE IF NOT EXISTS webhook_events(
               provider TEXT NOT NULL, webhook_id TEXT NOT NULL,
               event_type TEXT, entity_id TEXT,
@@ -279,6 +306,53 @@ class PostgresStore:
         with self._conn() as c:
             c.execute("INSERT INTO injection_audit(event,idempotency_key,detail) "
                       "VALUES (%s,%s,%s)", (event, key, detail[:500]))
+
+    # Double-entry journal (injector/double_entry/): append-only,
+    # exactly once per entry_id (UNIQUE), ordered by seq.
+    @staticmethod
+    def _journal_norm(r):
+        if not r:
+            return None
+        import json as _json
+        return {"entry_id": r["entry_id"], "master_key": r["master_key"],
+                "posting_type": r["posting_type"], "memo": r["memo"],
+                "postings": _json.loads(r["postings_json"]),
+                "prev_hash": r["prev_hash"], "entry_hash": r["entry_hash"],
+                "created_at": r["created_at"]}
+
+    def append_journal_entry(self, entry):
+        import json as _json
+        with self._conn() as c:
+            row = c.execute(
+                "INSERT INTO journal_entries(entry_id,master_key,posting_type,"
+                "memo,postings_json,prev_hash,entry_hash,created_at) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s) "
+                "ON CONFLICT (entry_id) DO NOTHING RETURNING *",
+                (entry["entry_id"], entry["master_key"], entry["posting_type"],
+                 entry["memo"], _json.dumps(entry["postings"]), entry["prev_hash"],
+                 entry["entry_hash"], entry["created_at"])).fetchone()
+            if row:
+                return self._journal_norm(row), True
+            return self._journal_norm(c.execute(
+                "SELECT * FROM journal_entries WHERE entry_id=%s",
+                (entry["entry_id"],)).fetchone()), False
+
+    def list_journal_entries(self, master_key=None):
+        with self._conn() as c:
+            if master_key is None:
+                rows = c.execute(
+                    "SELECT * FROM journal_entries ORDER BY seq").fetchall()
+            else:
+                rows = c.execute(
+                    "SELECT * FROM journal_entries WHERE master_key=%s "
+                    "ORDER BY seq", (master_key,)).fetchall()
+            return [self._journal_norm(r) for r in rows]
+
+    def last_journal_entry(self):
+        with self._conn() as c:
+            return self._journal_norm(c.execute(
+                "SELECT * FROM journal_entries ORDER BY seq DESC LIMIT 1"
+            ).fetchone())
 
     def claim_due(self, owner, now, lease_until, limit=20):
         with self._conn() as c:

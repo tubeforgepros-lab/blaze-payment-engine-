@@ -9,6 +9,7 @@ from injector.errors import ProviderAmbiguous, ProviderDefinite, ProviderStepErr
 from injector.ledger import PlaidLedgerClient
 from injector.mercury import MercuryClient
 from injector.moov import MoovClient
+from injector.nacha import nacha_configured
 from injector.plaid import PlaidAchPullClient
 from injector.store import InMemoryStore, PostgresStore
 from injector.straddle import StraddleClient
@@ -142,6 +143,7 @@ class Handler(BaseHTTPRequestHandler):
             if path=="/health":
                 return self._send(200,{"ok":True,"structure":"1 Push and Go","account":"Chase ••9804","enabled":cfg.enabled,"ach_pull_enabled":cfg.ach_pull_enabled,"push_enabled":cfg.push_enabled,"worker_enabled":cfg.worker_enabled,"seeder_enabled":cfg.seeder_enabled,
                   "ledger_orchestration_enabled":cfg.ledger_orchestration_enabled,"ledger_sweep_enabled":cfg.ledger_sweep_enabled,
+                  "push_only_mode":cfg.push_only_mode,
                   "pull_provider":cfg.pull_provider,"dwolla_enabled":cfg.dwolla_enabled,"dwolla_pull_enabled":cfg.dwolla_pull_enabled,
                   "dwolla_sandbox_mode":cfg.dwolla_sandbox_mode and cfg.dwolla_env!="production",
                   "straddle_enabled":cfg.straddle_enabled,"straddle_pull_enabled":cfg.straddle_pull_enabled,"straddle_configured":injector.straddle_configured(),
@@ -149,6 +151,7 @@ class Handler(BaseHTTPRequestHandler):
                   "straddle_webhook_enabled":cfg.straddle_webhook_enabled,"straddle_webhook_configured":bool(cfg.straddle_webhook_secret),
                   "moov_enabled":cfg.moov_enabled,"moov_pull_enabled":cfg.moov_pull_enabled,"moov_configured":injector.moov_configured(),
                   "moov_sandbox_mode":cfg.moov_sandbox_mode,"moov_push_method":cfg.moov_push_method,
+                  "nacha_enabled":cfg.nacha_enabled,"nacha_configured":nacha_configured(cfg),
                   "assigned_account_configured":injector.assigned_account_configured(),"assigned_account_enabled":cfg.assigned_account_enabled,
                   "per_transfer_cap_cents":cfg.per_transfer_cap_cents,"daily_cap_cents":cfg.daily_cap_cents})
             if not self._auth(): return self._send(401,{"error":"unauthorized"})

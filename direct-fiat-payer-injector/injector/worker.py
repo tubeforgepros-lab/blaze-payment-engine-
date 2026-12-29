@@ -110,6 +110,16 @@ is never read or called. Moov has one API host for test and
 production, so the flag alone governs; with it off, behavior is
 exactly the production Moov path above.
 
+PUSH-ONLY MODE (PUSH_ONLY_MODE, default OFF): with the mode on, the
+worker executes ONLY the push leg. It never polls a pull and never
+seeds: a claimed record is pushed only if it already carries a
+justified seed (SEEDED, created before the mode was enabled), and
+every other record is held untouched. New operations cannot be
+created in this mode at all (Injector.one_push_and_go refuses), and
+the balance-gated push itself runs through the double-entry ledger
+orchestrator (execute_settled_push). With the flag off, behavior is
+exactly as before.
+
 The justification record carries the master and derived keys, provider
 transfer id, amount, settled status and timestamp (provider's if it
 exposes one, otherwise when settlement was observed), sweep reference,
@@ -162,6 +172,7 @@ class SeederWorker:
     def status(self):
         return {"worker_enabled": self.cfg.worker_enabled,
                 "seeder_enabled": self.cfg.seeder_enabled,
+                "push_only_mode": self.cfg.push_only_mode,
                 "ledger_orchestration_enabled": self.cfg.ledger_orchestration_enabled,
                 "ledger_sweep_enabled": self.cfg.ledger_sweep_enabled,
                 "pull_provider": self.cfg.pull_provider,
@@ -466,6 +477,15 @@ class SeederWorker:
         return self.store.update(r["idempotency_key"], state="SEEDED", error=None)
 
     def _process(self, r, now):
+        if self.cfg.push_only_mode:
+            # Push-only mode (PUSH_ONLY_MODE): the worker never polls
+            # a pull and never seeds -- its only action is the push
+            # leg, for a record that already carries a justified seed
+            # (created before the mode was enabled). Everything else
+            # is held untouched.
+            if r["state"] == "SEEDED":
+                r = self.inj.push_seeded(r["idempotency_key"])  # gates decide
+            return r
         if r["state"] == "PULL_PENDING":
             r = self.inj.poll_settlement(r)  # read-only provider evidence
         if r["state"] == "PULL_SETTLED":

@@ -11,7 +11,7 @@ Defaults shipped: **all gates OFF** (`DIRECT_INJECTOR_ENABLED`,
 `SEEDER_ENABLED`, `LEDGER_ORCHESTRATION_ENABLED`,
 `LEDGER_SWEEP_ENABLED`, `DWOLLA_ENABLED`, `DWOLLA_PULL_ENABLED`,
 `STRADDLE_ENABLED`, `STRADDLE_PULL_ENABLED`,
-`ASSIGNED_ACCOUNT_ENABLED` all false), $1 (100 cents)
+`ASSIGNED_ACCOUNT_ENABLED`, `NACHA_ENABLED` all false), $1 (100 cents)
 per-transfer and daily caps. Mock-tested only; no provider call,
 deployment, enablement or money movement has happened with this build.
 
@@ -160,6 +160,96 @@ only from provider dashboard/support evidence
 as `REJECTED`. Push method is host-only and explicit (`ach` or `rtp`),
 no fallback; Chase ••9804 had ACH on file when last checked, RTP routing
 unconfirmed.
+
+## Double-entry ledger + orchestration (default OFF)
+
+Meg's direction (2026-12-28): "Gumawa ka ng ledger -- yung
+double-layer ledger, at i-orchestrate mo. Para doon nanggagaling
+yung pondo. Siguraduhin mo lang doon manggaling ang pondo. Wala
+akong idedeposito." Built in `injector/double_entry/` (the name is
+`double_entry`, not `ledger`, because `injector/ledger.py` is the
+Plaid Ledger client above). This is Blaze's OWN bookkeeping ledger
+-- not Plaid's, not any provider's.
+
+The rule, in Meg's terms: **the ledger is the origin of funds
+inside Blaze, and Meg deposits nothing.** There is NO deposit or
+prefunding step anywhere in this design -- no account, state, flow,
+or code path requires Meg (or anyone) to deposit or pre-fund
+anything. Pool funding postings originate on the Blaze side only:
+the opening/equity posting, and settled-evidence replenishment
+postings (a settled pull replenishes the pool; the worker's
+existing standard applies -- settled evidence, once per master
+key). Every movement inside Blaze begins as a ledger posting.
+
+Model: a proper double-entry journal (`journal.py`). Every entry
+has at least two postings against the chart below, total debits ==
+total credits (integer cents), or it is refused and nothing is
+stored. Entry ids derive from the master idempotency key + posting
+type (`core.derive_key`), so a replay returns the original entry
+and the same key + type with different postings is a 409. Entries
+form a SHA-256 hash chain (each hash covers the entry plus the
+previous entry's hash; `verify_chain()` detects any later edit).
+The journal is append-only: corrections are new REVERSING entries,
+never edits or deletes. Balances are always derived by summing
+postings -- no balance is stored as a mutable number. A posting
+that would take the pool negative is refused unless
+`LEDGER_ALLOW_OVERDRAFT` is explicitly set (default false).
+
+Chart of accounts (`accounts.py`; real-world identifiers stay
+host-config only, as everywhere in this codebase):
+
+    blaze_pool           asset      the source of funds inside Blaze
+    injection_clearing   asset      per-injection sub-ledger (by master key)
+    rail_settlement      asset      per-rail sub-ledger (by rail name)
+    destination_payable  liability  what Blaze owes onward to Chase ••9804
+    fees                 liability  fees payable
+    equity_opening       equity     Blaze-side origin of the pool
+
+Orchestration (`orchestrator.py`): the lifecycle is ledger state
+transitions + postings only; rail execution is an injected
+dependency (the existing rails are untouched, and no rail is wired
+in by default). Per master key, amount A, optional fee F:
+
+    authorize     RESERVED      reserve:  Dr clearing[A] / Cr pool[A]
+    begin_pull    PULL_PENDING  (injected rail pull, derived pull key)
+    mark_settled  SETTLED       settled:  Dr rail_settlement A + Dr pool A /
+                        (settled evidence     Cr clearing A + Cr destination_payable A
+                         required)           -- the settled pull replenishes the pool
+    begin_push    PUSH_PENDING -> PUSHED
+                                pushed:   Dr destination_payable A /
+                                          Cr rail_settlement (A - F) + Cr fees F
+                                          -- the destination payable is cleared
+    complete      COMPLETED     (state only; the books already balance)
+
+A full cycle nets the pool to zero: the pool is the working source
+inside Blaze and settled pulls replenish it. Failures follow the
+codebase's semantics: a definite provider rejection posts the
+reversing entries (settlement_reversal, then reserve_reversal) and
+lands FAILED with every balance back where it started; an ambiguous
+outcome lands UNKNOWN with NOTHING unwound and nothing resent --
+manual recovery only, exactly like the injector core.
+
+Gates, all new and default false: `LEDGER_ENABLED` (the ledger
+master gate), `LEDGER_ORCHESTRATOR_ENABLED` (the orchestrator may
+drive lifecycles; distinct from the Plaid stage's
+`LEDGER_ORCHESTRATION_ENABLED`), `LEDGER_ALLOW_OVERDRAFT`. With
+the gates off, nothing in the existing injector changes: no module
+imports this package, no entry is written, no state exists.
+Persistence follows the existing store style: the journal writes
+through the same append/list/last methods on both store classes
+(a `journal_entries` table in Postgres), and each stored entry is
+mirrored into the existing audit trail (`ledger_entry_posted`,
+detail = the entry's hash).
+
+Honest scope: this ledger records and orchestrates Blaze-side
+funds -- it is the bookkeeping origin of every movement inside
+Blaze, and the orchestrator's state machine is what drives an
+injection from reserve to completion. A journal posting is not
+bank money and does not move any: external movement still settles
+over an approved rail / bank leg (an approved provider rail, or the
+ODFI leg the Nacha module stages files for), and the existing
+gates, caps, and settled-evidence rules still govern every real
+movement, unchanged.
 
 ## Dwolla alternative pull rail (default OFF)
 
@@ -368,6 +458,108 @@ while it is off, the push leg is the Mercury push exactly as before.
   There is no silent fallback to the Mercury push while the gate is
   on -- a refusal holds the seeded operation for recovery.
 
+## Nacha origination via moov-io/ach + achgateway (default OFF)
+
+The file-building half of ACH origination, with no money-movement
+vendor in it. Two open-source components from the moov-io project,
+both under the **Apache License 2.0** -- this is Moov's open-source
+code, self-hosted; it is NOT Moov Financial's hosted platform, takes
+no Moov account or API keys, and by itself moves no money:
+
+- **moov-io/ach** (https://github.com/moov-io/ach) -- the Nacha file
+  reader/writer/validator, run as its official HTTP service (Docker
+  image `moov/ach`; `docker-compose.nacha.yml` runs it locally).
+  `injector/nacha/client.py` uses its documented API
+  (`POST /files/{id}`, `GET /files/{id}/validate`,
+  `GET /files/{id}/contents`); the server recalculates the batch and
+  file control records, so no totals are hand-computed here.
+- **moov-io/achgateway** (https://github.com/moov-io/achgateway) --
+  the event-driven gateway that merges staged files and uploads
+  them to an ODFI over SFTP on the ODFI's cutoff schedule, and
+  downloads return files. This build implements only the staging
+  side of that handoff; it contains no SFTP client and uploads
+  nothing.
+
+What the module does (`injector/nacha/`, gate `NACHA_ENABLED`,
+default false): for one injection it composes ONE Nacha file with
+two batches -- a debit batch (service class 225) for the pull leg
+against Meg's own authorized account and a credit batch (220) for
+the push leg to Chase ••9804 -- has moov-ach build and validate it,
+renders the 94-character-record file, records its SHA-256 in the
+audit trail (`nacha_file_staged`, the same `injection_audit` log the
+other rails use), and stages it into `NACHA_OUTBOUND_DIR` for an
+achgateway-style uploader. Generation is keyed by the master
+idempotency key: the file id and trace numbers derive from it, a
+repeat call returns the original record and builds nothing new, and
+the same key with a different amount is refused. A staged file is
+inert: **only an ODFI submitting it to the ACH network moves
+money.**
+
+Configuration is host-only env (none in code; intentionally not
+added to `render.yaml` by this change): `NACHA_ENABLED`,
+`NACHA_TEST_MODE` (fixtures-only local proofs, public test values),
+`MOOV_ACH_BASE_URL`, `NACHA_COMPANY_NAME`, `NACHA_COMPANY_ID`,
+`NACHA_ODFI_ROUTING`, `NACHA_ODFI_NAME`, `NACHA_ORIGIN_ID`,
+`NACHA_SEC_CODE` (explicit, never defaulted -- it records how the
+debit was authorized), `NACHA_ENTRY_DESCRIPTION`,
+`NACHA_OUTBOUND_DIR`, the pull/push leg routing + account + type +
+name (`NACHA_PULL_*`, `NACHA_PUSH_*`; account numbers are host-only
+secrets, never logged or returned), and the achgateway SFTP surface
+(`NACHA_GATEWAY_SFTP_HOST` / `_USERNAME` / `_REMOTE_DIR`, blank =
+no upload destination configured).
+
+**What is still required before any live use -- external, not
+code:** an ACH origination agreement with an ODFI (a bank, or a
+bank-sponsored originator) that accepts Nacha file uploads, the
+ODFI's SFTP endpoint and cutoff schedule for achgateway, the
+ODFI-assigned origin identification, and recorded Nacha
+authorization for the debit leg -- then the same exact go-live
+approval as every other rail. Until an ODFI exists, `NACHA_ENABLED`
+stays off and this module generates nothing live.
+
+## Push-only mode (default OFF)
+
+Meg's settled design (2026-12-28): the injector is **taga-tulak,
+hindi taga-hatak** — it pushes only, and never pulls. The switch is
+one host-only env flag, `PUSH_ONLY_MODE` (default `false`). With it
+off, every behavior in this codebase is exactly as before. With it
+on:
+
+- **No pull is ever initiated.** The core command
+  (`POST /v1/1-push-and-go`, which starts a pull) refuses with
+  `push_only_mode` before any record is created or any provider is
+  called, and the double-entry ledger orchestrator's `authorize()`
+  and `begin_pull()` refuse the same way, before any provider call
+  or journal posting. No new operation can enter the pull lifecycle.
+- **The worker executes only the push leg.** It never polls a pull
+  and never seeds in this mode; a claimed record is pushed only if
+  it already carries a justified seed from before the mode was
+  enabled, and every other record is held untouched.
+- **The push runs only against settled funds.** Settlement arrives
+  by a rail/account's own settlement — Blaze does not pull it in —
+  and is recorded in the double-entry ledger through the existing
+  evidence-gated replenishment posting
+  (`Ledger.record_replenishment`, settled evidence required, once
+  per master key). The ledger orchestrator's
+  `execute_settled_push()` is then the injector's only action: one
+  push to Chase ••9804 through the injected rail, idempotency-keyed
+  and audit-hashed, with the usual UNKNOWN semantics (an ambiguous
+  outcome is never resent). A push larger than the settled pool
+  balance derived from the journal is refused
+  (`insufficient_settled_balance`) before anything is posted or
+  called.
+- **Nacha files are credit-only.** Composition produces only the
+  220 credit batch (the push to Chase ••9804); composing a debit
+  (225) batch in this mode is refused, and the pull leg's bank
+  details are neither required nor read.
+
+The mode is visible in `GET /health` (`push_only_mode`) and in
+`GET /v1/worker/status`. Every other gate still applies and still
+defaults off: the ledger and orchestrator gates must be on for the
+push-only push to run at all, and enabling this mode is itself a
+go-live step that needs Meg's exact approval, like every other
+gate.
+
 ## API
 - `GET /health` (no auth; gates/caps only)
 - `POST /v1/1-push-and-go` (Bearer operator token + Idempotency-Key header,
@@ -401,7 +593,21 @@ derived sweep key, sweep failed/returned never seeds or pushes,
 sweep settled + Mercury covers = justified seed carrying the Ledger
 evidence (hash verified), withdrawal UNKNOWN blocks the worker and
 is never resent, definite 4xx = REJECTED, and the Ledger client
-against the documented endpoints only. The Dwolla rail adds: new
+against the documented endpoints only. The double-entry ledger
+adds: chart contents (including that no deposit/prefunding account
+exists), balanced-entry enforcement (unbalanced, unknown-account,
+and malformed postings refused with nothing stored), hash-chain
+integrity and tamper detection, idempotent posting (replay returns
+the original; same key + type with different postings = 409),
+derived balances, pool-overdraft refusal (and the explicit
+overdraft flag), settled-evidence-gated replenishment, a
+store-backed journal with its audit mirror, gate-off no-op
+behavior, the full reserve -> settled -> pushed -> completed
+lifecycle with per-stage balances (pool replenished at settle,
+destination payable cleared at push, net-zero pool over a cycle),
+a fee posting, definite pull/push failures unwound by reversing
+entries only, and an ambiguous pull landing UNKNOWN with nothing
+unwound or resent. 19 tests. The Dwolla rail adds: new
 gates default off and the command refused while they are off, token
 fetch (a token failure is a pre-write Refusal, never UNKNOWN),
 funding-source creation from a Plaid processor token, debit
@@ -436,7 +642,21 @@ evidence), customer/Bridge-session/paykey-from-Quiltt-token client
 calls, the assigned-account payout through the paykey binding with
 the Mercury push untouched, and one end-to-end mock worker cycle
 (charge paid -> funding event paid -> justified seed carrying the
-Straddle evidence, hash verified -> one push). 76 tests.
+Straddle evidence, hash verified -> one push). The Nacha module
+adds: gates default off with every host field blank and /health
+exposing only the two booleans, live generation refused while the
+gate is off or the config is incomplete (zero HTTP calls), fixture
+generation refused without NACHA_TEST_MODE, the composed file's
+structure (debit batch 225 / credit batch 220, checking and savings
+transaction codes, RDFI/check-digit split, deterministic file id and
+trace numbers per master key), bad-input refusals (amount, SEC code,
+routing, date), a mocked moov-ach flow that builds, validates and
+stages the golden Nacha file with its SHA-256 in the audit trail,
+idempotent regeneration (no second build), the server's
+"already exists" treated as the same file, a validation failure
+staging nothing, malformed contents refused, and the achgateway
+upload plan refused until an SFTP destination is configured. 206
+tests.
 
 ## Go-live inputs (each its own exact approval)
 Plaid Transfer production ACH-debit approval and sandbox proof, Link
@@ -453,6 +673,11 @@ sandbox proof, Straddle production business verification (Meg enters
 her details herself), the Straddle integration enabled in her Quiltt
 account, Mercury set as Straddle's linked funding account, host-only
 Straddle API key / Customer id / paykey token, then the same exact
-go-live approval. Intended later transfer
+go-live approval. For the Nacha module instead: an ODFI origination
+agreement (bank or bank-sponsored originator) accepting Nacha file
+uploads, the ODFI's SFTP endpoint/cutoffs for moov-io/achgateway,
+the ODFI-assigned origin identification, recorded Nacha
+authorization for the debit leg, host-only Nacha config, then the
+same exact go-live approval. Intended later transfer
 remains $2,000 exact to Chase ••9804 with a $2,500 cap only by that
 later approval; confirm received-amount vs total debit first.

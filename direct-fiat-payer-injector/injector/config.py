@@ -16,6 +16,21 @@ class Config:
     seeder_enabled: bool=False          # worker may create justified seeds
     ledger_orchestration_enabled: bool=False  # worker runs the Ledger stage
     ledger_sweep_enabled: bool=False    # Ledger stage may initiate the withdrawal (separate gate)
+    # Double-entry ledger (injector/double_entry/), default OFF. Note:
+    # LEDGER_ORCHESTRATOR_ENABLED is distinct from the Plaid Ledger
+    # stage's LEDGER_ORCHESTRATION_ENABLED above.
+    ledger_enabled: bool=False          # double-entry ledger master gate
+    ledger_orchestrator_enabled: bool=False  # ledger orchestrator may drive lifecycles
+    # Push-only mode (Meg's settled design, 2026-12-28): the injector
+    # is taga-tulak, hindi taga-hatak -- it PUSHES only and never
+    # pulls. Default OFF: with it off, every behavior in this codebase
+    # is exactly as before. With it ON: pull initiation is refused at
+    # every entry point (core command, ledger orchestrator), the
+    # worker executes only the push leg, the ledger orchestrator's
+    # push runs only against the settled pool balance derived from
+    # the double-entry ledger, and Nacha files compose credit-only.
+    push_only_mode: bool=False          # PUSH_ONLY_MODE master switch
+    ledger_allow_overdraft: bool=False  # only way a posting may take the pool negative
     assigned_account_enabled: bool=False  # push leg runs through the assigned
                                         # account's rail-token binding (separate gate)
     worker_interval_seconds: int=60
@@ -145,6 +160,49 @@ class Config:
                                         # client in Moov's model) -- the
                                         # registered domain must be sent
                                         # as Origin or reads 401
+    # Nacha origination (moov-io/ach + moov-io/achgateway, open
+    # source, self-hosted -- NOT the Moov platform above), host-only.
+    # Builds and stages Nacha files only; submitting one still needs
+    # an ODFI agreement that does not exist yet (see README).
+    nacha_enabled: bool=False           # Nacha rail master gate
+    nacha_test_mode: bool=False         # fixtures-only generation for
+                                        # local proofs (files.FIXTURE);
+                                        # can never build a live file
+    moov_ach_base_url: str=""           # base URL of the self-hosted
+                                        # moov-io/ach HTTP service
+    nacha_company_name: str=""          # originator name (file/batch
+                                        # header), host-only
+    nacha_company_id: str=""            # originator company
+                                        # identification (10 chars,
+                                        # usually 1+EIN), host-only
+    nacha_odfi_routing: str=""          # ODFI routing (immediate
+                                        # destination), host-only
+    nacha_odfi_name: str=""             # ODFI name (file header)
+    nacha_origin_id: str=""             # immediate origin (10 chars);
+                                        # blank = blank + ODFI routing
+    nacha_sec_code: str=""              # SEC code for both batches;
+                                        # explicit, never defaulted --
+                                        # it records how the debit was
+                                        # authorized
+    nacha_entry_description: str="1PUSHGO"  # company entry description
+    nacha_outbound_dir: str=""          # staging directory the
+                                        # achgateway uploader watches
+    nacha_pull_routing: str=""          # pull (debit) leg bank
+                                        # routing, host-only
+    nacha_pull_account: str=""          # pull leg account number,
+                                        # host-only; never in code/logs
+    nacha_pull_account_type: str="checking"
+    nacha_pull_name: str=""             # pull leg account name
+    nacha_push_routing: str=""          # push (credit) leg routing
+    nacha_push_account: str=""          # push leg account number,
+                                        # host-only; never in code/logs
+    nacha_push_account_type: str="checking"
+    nacha_push_name: str=""             # push leg account name
+    nacha_gateway_sftp_host: str=""     # achgateway/ODFI SFTP surface:
+                                        # blank = no upload destination
+                                        # configured (staging only)
+    nacha_gateway_sftp_username: str=""
+    nacha_gateway_sftp_remote_dir: str=""
     operator_api_token: str=""
     database_url: str=""
     allow_inmemory_store: bool=False
@@ -160,6 +218,10 @@ class Config:
             seeder_enabled=_bool(os.getenv("SEEDER_ENABLED","false")),
             ledger_orchestration_enabled=_bool(os.getenv("LEDGER_ORCHESTRATION_ENABLED","false")),
             ledger_sweep_enabled=_bool(os.getenv("LEDGER_SWEEP_ENABLED","false")),
+            ledger_enabled=_bool(os.getenv("LEDGER_ENABLED","false")),
+            ledger_orchestrator_enabled=_bool(os.getenv("LEDGER_ORCHESTRATOR_ENABLED","false")),
+            push_only_mode=_bool(os.getenv("PUSH_ONLY_MODE","false")),
+            ledger_allow_overdraft=_bool(os.getenv("LEDGER_ALLOW_OVERDRAFT","false")),
             assigned_account_enabled=_bool(os.getenv("ASSIGNED_ACCOUNT_ENABLED","false")),
             worker_interval_seconds=int(os.getenv("WORKER_INTERVAL_SECONDS","60")),
             worker_lease_seconds=int(os.getenv("WORKER_LEASE_SECONDS","300")),
@@ -223,6 +285,28 @@ class Config:
             moov_rtp_destination_payment_method_id=os.getenv("MOOV_RTP_DESTINATION_PAYMENT_METHOD_ID",""),
             moov_sec_code=os.getenv("MOOV_SEC_CODE","").strip().upper(),
             moov_origin=os.getenv("MOOV_ORIGIN","").strip(),
+            nacha_enabled=_bool(os.getenv("NACHA_ENABLED","false")),
+            nacha_test_mode=_bool(os.getenv("NACHA_TEST_MODE","false")),
+            moov_ach_base_url=os.getenv("MOOV_ACH_BASE_URL","").rstrip("/"),
+            nacha_company_name=os.getenv("NACHA_COMPANY_NAME",""),
+            nacha_company_id=os.getenv("NACHA_COMPANY_ID",""),
+            nacha_odfi_routing=os.getenv("NACHA_ODFI_ROUTING",""),
+            nacha_odfi_name=os.getenv("NACHA_ODFI_NAME",""),
+            nacha_origin_id=os.getenv("NACHA_ORIGIN_ID",""),
+            nacha_sec_code=os.getenv("NACHA_SEC_CODE","").strip().upper(),
+            nacha_entry_description=os.getenv("NACHA_ENTRY_DESCRIPTION","1PUSHGO"),
+            nacha_outbound_dir=os.getenv("NACHA_OUTBOUND_DIR",""),
+            nacha_pull_routing=os.getenv("NACHA_PULL_ROUTING",""),
+            nacha_pull_account=_clean_secret(os.getenv("NACHA_PULL_ACCOUNT","")),
+            nacha_pull_account_type=os.getenv("NACHA_PULL_ACCOUNT_TYPE","checking").strip().lower(),
+            nacha_pull_name=os.getenv("NACHA_PULL_NAME",""),
+            nacha_push_routing=os.getenv("NACHA_PUSH_ROUTING",""),
+            nacha_push_account=_clean_secret(os.getenv("NACHA_PUSH_ACCOUNT","")),
+            nacha_push_account_type=os.getenv("NACHA_PUSH_ACCOUNT_TYPE","checking").strip().lower(),
+            nacha_push_name=os.getenv("NACHA_PUSH_NAME",""),
+            nacha_gateway_sftp_host=os.getenv("NACHA_GATEWAY_SFTP_HOST",""),
+            nacha_gateway_sftp_username=os.getenv("NACHA_GATEWAY_SFTP_USERNAME",""),
+            nacha_gateway_sftp_remote_dir=os.getenv("NACHA_GATEWAY_SFTP_REMOTE_DIR",""),
             operator_api_token=_clean_secret(os.getenv("OPERATOR_API_TOKEN","")),
             database_url=os.getenv("DATABASE_URL",""),
             allow_inmemory_store=_bool(os.getenv("ALLOW_INMEMORY_STORE","false")),
