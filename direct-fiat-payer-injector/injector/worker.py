@@ -144,6 +144,7 @@ from datetime import datetime, timedelta, timezone
 
 from .core import derive_key
 from .dwolla import CREDIT_DONE, CREDIT_FAILED
+from .push_router import push_rail_readiness
 from .errors import ProviderAmbiguous, ProviderDefinite, Refusal
 from .ledger import SWEEP_DONE, SWEEP_FAILED
 from .mercury import balance_cents
@@ -173,6 +174,9 @@ class SeederWorker:
         return {"worker_enabled": self.cfg.worker_enabled,
                 "seeder_enabled": self.cfg.seeder_enabled,
                 "push_only_mode": self.cfg.push_only_mode,
+                "push_router_enabled": self.cfg.push_router_enabled,
+                "push_rails": push_rail_readiness(
+                    self.cfg, assigned=getattr(self.inj, "assigned", None)),
                 "ledger_orchestration_enabled": self.cfg.ledger_orchestration_enabled,
                 "ledger_sweep_enabled": self.cfg.ledger_sweep_enabled,
                 "pull_provider": self.cfg.pull_provider,

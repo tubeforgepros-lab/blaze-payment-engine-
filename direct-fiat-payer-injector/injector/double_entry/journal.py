@@ -198,6 +198,40 @@ class Ledger:
                              {"account": "rail_settlement", "subaccount": rail,
                               "debit_cents": 0, "credit_cents": amount_cents}])
 
+    def record_mirror_replenishment(self, *, amount_cents, master_key, evidence):
+        """Mirror settled-evidence replenishment (Sequence): the
+        dual-ledger variant of record_replenishment, used ONLY by
+        the Sequence account mirror (injector/sequence/mirror.py).
+
+        Meg's design (2026-12-30): "dual double ledger" -- ONE
+        journal, two linked roles. This ledger is the book; the
+        Sequence position is carried on its own dedicated chart
+        account, money_account (the "Money Account"), instead of
+        the generic rail_settlement subaccount the other rails use:
+
+            Dr blaze_pool A / Cr money_account A
+
+        The pool side is identical to record_replenishment -- the
+        settled pool balance the orchestrator reads is unchanged --
+        and the posting type stays "replenishment", so funding
+        semantics and per-key idempotency are exactly the rails'
+        own. The credit side lands on money_account, whose derived
+        balance therefore reads as the mirrored Sequence settled
+        position itself. record_replenishment is untouched: no
+        other rail's postings change shape.
+        """
+        if not evidence or len(str(evidence)) < 10:
+            raise Refusal("evidence_required",
+                          "Settled evidence (>=10 chars) required for replenishment")
+        return self.post(master_key=master_key, posting_type="replenishment",
+                         memo=f"settled mirror replenishment via sequence "
+                              f"(Money Account): {str(evidence)[:120]}",
+                         postings=[
+                             {"account": "blaze_pool", "debit_cents": amount_cents,
+                              "credit_cents": 0},
+                             {"account": "money_account",
+                              "debit_cents": 0, "credit_cents": amount_cents}])
+
     # -- derived reads ------------------------------------------------
     def entries(self, master_key=None):
         return self.journal.list_journal_entries(master_key)

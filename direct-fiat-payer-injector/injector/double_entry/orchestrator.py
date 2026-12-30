@@ -55,6 +55,18 @@ balance derived from the journal -- a push larger than that balance
 is refused ("insufficient_settled_balance") before anything is
 posted or called. With the mode OFF, every behavior here is exactly
 as it was before the mode existed.
+
+PARALLEL ROUTER (injector/push_router/, gate PUSH_ROUTER_ENABLED,
+default OFF): the injected rail for execute_settled_push may be the
+parallel push router, which fans the one push out across every
+ready push rail in priority order (skips never block, definite
+failures fall through, an ambiguous outcome stops everything --
+never a double send). The record then also stores the router's
+report: carried_by (the rail that carried the push), method (the
+transfer method it executed) and effective_date (the rail-reported
+effective/settlement date, when the rail reports one). With the
+router gate OFF, the single injected rail is used exactly as
+before.
 """
 from ..core import derive_key
 from ..errors import ProviderAmbiguous, ProviderDefinite, Refusal
@@ -309,6 +321,13 @@ class LedgerOrchestrator:
              "pull_idempotency_key": None,
              "push_idempotency_key": derive_key(key, "ledger-push"),
              "pull_transaction_id": None, "provider_transaction_id": None,
+             # Router-reported facts about the push that carried this
+             # record (parallel push router, injector/push_router/):
+             # which rail carried it, the transfer method it executed,
+             # and the rail-reported effective/settlement date. All
+             # None for a single-rail push that reports none of them.
+             "carried_by": None, "method": None, "effective_date": None,
+             "refresh_failed": False,
              "unknown_stage": None, "error": None}
         self.records[key] = r
         try:
@@ -334,7 +353,10 @@ class LedgerOrchestrator:
                                       "from the settled pool balance",
                                  postings=postings)
         r.update(state="PUSHED", error=None, pushed_entry_id=entry["entry_id"],
-                 provider_transaction_id=(result or {}).get("provider_transaction_id"))
+                 provider_transaction_id=(result or {}).get("provider_transaction_id"),
+                 carried_by=(result or {}).get("rail"),
+                 method=(result or {}).get("method"),
+                 effective_date=(result or {}).get("effective_date"))
         self._audit("ledger_pushed", key, entry["entry_hash"])
         return self._public(r)
 

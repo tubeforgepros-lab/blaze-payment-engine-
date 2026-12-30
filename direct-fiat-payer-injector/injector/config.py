@@ -203,6 +203,70 @@ class Config:
                                         # configured (staging only)
     nacha_gateway_sftp_username: str=""
     nacha_gateway_sftp_remote_dir: str=""
+    # Hyperswitch payout rail (Juspay's open-source payments
+    # orchestrator, Apache License 2.0,
+    # https://github.com/juspay/hyperswitch), host-only. PUSH leg
+    # only: Blaze drives Hyperswitch's Payouts API and Hyperswitch
+    # routes the payout through whichever payout provider account
+    # is connected inside Hyperswitch. The Chase ••9804 destination
+    # is referenced by a payout TOKEN held in Hyperswitch's vault;
+    # raw bank account/routing numbers never pass through this code.
+    hyperswitch_enabled: bool=False     # Hyperswitch rail master gate
+    hyperswitch_push_enabled: bool=False  # Hyperswitch rail may write (payouts)
+    hyperswitch_base_url: str=""        # e.g. a self-hosted instance or
+                                        # https://sandbox.hyperswitch.io
+    hyperswitch_api_key: str=""         # merchant api-key (host-only secret)
+    hyperswitch_profile_id: str=""      # business profile the payouts
+                                        # route under, if pinned
+    hyperswitch_customer_id: str=""     # Hyperswitch customer that owns
+                                        # the destination payout token
+    hyperswitch_destination_token: str=""  # payout_token for the Chase
+                                        # ••9804 destination record (a
+                                        # vault reference, NOT bank details)
+    hyperswitch_destination_label: str="Chase ••9804"  # label only
+    # Sequence rail + account mirror (Sequence,
+    # https://www.getsequence.io -- an API for money movement built
+    # for agents), host-only. PUSH leg: Blaze fires a pre-configured
+    # Sequence RULE with a manual trigger (POST
+    # /api/v1/rules/{rule_id}/trigger); Sequence executes the rule's
+    # transfer over ACH and enforces the rule's caps server-side.
+    # The rule -- source, destination (the linked Chase ••9804
+    # account) and caps -- lives inside Sequence; this code passes
+    # only an amount, a destination LABEL and the master key, never
+    # bank details. MIRROR: a strictly read-only feed (GET accounts/
+    # balances/transactions only) that records observed settled
+    # balances in the double-entry ledger as settlement evidence;
+    # gated separately, and it can never trigger a rule.
+    sequence_enabled: bool=False        # Sequence rail master gate
+    sequence_push_enabled: bool=False   # Sequence rail may write (trigger rules)
+    sequence_mirror_enabled: bool=False  # Sequence account mirror may read + post
+    sequence_base_url: str=""           # default https://api.getsequence.io
+                                        # (from_env); simulation or
+                                        # another host may override
+    sequence_api_key: str=""            # scoped API key (host-only secret)
+    sequence_rule_id: str=""            # the rule the push rail triggers
+    sequence_destination_label: str="Chase ••9804"  # label only
+    # Parallel push router (injector/push_router/), default OFF.
+    # Meg's design instruction (2026-12-28): make the push design
+    # PARALLEL so no single blocked rail can stop the machine. When
+    # PUSH_ONLY_MODE and PUSH_ROUTER_ENABLED are both on, the ledger
+    # orchestrator's settled push runs through the router: every
+    # push-capable rail registers with its gates/config readiness,
+    # rails are tried in PUSH_RAIL_ORDER, a not-ready / amount-
+    # unfit / method-less rail is SKIPPED (never blocks), a definite
+    # failure falls through to the next ready rail, and an ambiguous
+    # (UNKNOWN) outcome stops everything -- parallel never double-
+    # sends. With the router gate OFF, the previous single-rail
+    # behavior is unchanged.
+    push_router_enabled: bool=False     # PUSH_ROUTER_ENABLED gate
+    push_rail_order: str=""             # PUSH_RAIL_ORDER: comma-
+                                        # separated rail names, first
+                                        # tried first; blank = the
+                                        # router's default order
+    push_preferred_method: str="fastest"  # PUSH_PREFERRED_METHOD:
+                                        # "fastest", or a method name
+                                        # (ach | same_day_ach | rtp |
+                                        # fednow) a rail must offer
     operator_api_token: str=""
     database_url: str=""
     allow_inmemory_store: bool=False
@@ -307,6 +371,24 @@ class Config:
             nacha_gateway_sftp_host=os.getenv("NACHA_GATEWAY_SFTP_HOST",""),
             nacha_gateway_sftp_username=os.getenv("NACHA_GATEWAY_SFTP_USERNAME",""),
             nacha_gateway_sftp_remote_dir=os.getenv("NACHA_GATEWAY_SFTP_REMOTE_DIR",""),
+            hyperswitch_enabled=_bool(os.getenv("HYPERSWITCH_ENABLED","false")),
+            hyperswitch_push_enabled=_bool(os.getenv("HYPERSWITCH_PUSH_ENABLED","false")),
+            hyperswitch_base_url=os.getenv("HYPERSWITCH_BASE_URL","").rstrip("/"),
+            hyperswitch_api_key=_clean_secret(os.getenv("HYPERSWITCH_API_KEY","")),
+            hyperswitch_profile_id=os.getenv("HYPERSWITCH_PROFILE_ID",""),
+            hyperswitch_customer_id=os.getenv("HYPERSWITCH_CUSTOMER_ID",""),
+            hyperswitch_destination_token=_clean_secret(os.getenv("HYPERSWITCH_DESTINATION_TOKEN","")),
+            hyperswitch_destination_label=os.getenv("HYPERSWITCH_DESTINATION_LABEL","Chase ••9804"),
+            sequence_enabled=_bool(os.getenv("SEQUENCE_ENABLED","false")),
+            sequence_push_enabled=_bool(os.getenv("SEQUENCE_PUSH_ENABLED","false")),
+            sequence_mirror_enabled=_bool(os.getenv("SEQUENCE_MIRROR_ENABLED","false")),
+            sequence_base_url=os.getenv("SEQUENCE_BASE_URL","https://api.getsequence.io").rstrip("/"),
+            sequence_api_key=_clean_secret(os.getenv("SEQUENCE_API_KEY","")),
+            sequence_rule_id=os.getenv("SEQUENCE_RULE_ID",""),
+            sequence_destination_label=os.getenv("SEQUENCE_DESTINATION_LABEL","Chase ••9804"),
+            push_router_enabled=_bool(os.getenv("PUSH_ROUTER_ENABLED","false")),
+            push_rail_order=os.getenv("PUSH_RAIL_ORDER",""),
+            push_preferred_method=os.getenv("PUSH_PREFERRED_METHOD","fastest").strip().lower() or "fastest",
             operator_api_token=_clean_secret(os.getenv("OPERATOR_API_TOKEN","")),
             database_url=os.getenv("DATABASE_URL",""),
             allow_inmemory_store=_bool(os.getenv("ALLOW_INMEMORY_STORE","false")),

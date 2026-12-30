@@ -1,1 +1,4 @@
-psycopg[binary]==3.2.3
+# Direct injector (1 Push and Go) — self-contained: Python stdlib + psycopg only.
+# Pinned set verified 2026-12-30: pip check clean, full suite 299 passed.
+psycopg[binary]==3.3.11
+psycopg-binary==3.3.11

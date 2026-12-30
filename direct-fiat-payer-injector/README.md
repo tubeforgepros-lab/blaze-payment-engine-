@@ -560,6 +560,143 @@ push-only push to run at all, and enabling this mode is itself a
 go-live step that needs Meg's exact approval, like every other
 gate.
 
+## Hyperswitch payout rail (default OFF)
+
+[Hyperswitch](https://github.com/juspay/hyperswitch) is Juspay's
+open-source (Apache License 2.0) payments orchestrator — the #1
+pick of the 2026-12-28 open-source/open-API payment sweep because
+it is fully self-hostable, API-first with idempotency and webhooks,
+and has a genuine Payouts API to bank destinations.
+`injector/hyperswitch/` drives that API from Blaze:
+
+- **Flow.** In push-only mode, the ledger orchestrator's settled
+  push routes through the Hyperswitch rail adapter:
+  orchestrator → `HyperswitchRailAdapter.push()` →
+  `POST /payouts/create` (with `confirm: true` +
+  `auto_fulfill: true`, which collapse Hyperswitch's documented
+  create → confirm → fulfill lifecycle into one call) → status
+  tracked by `GET /payouts/{payout_id}`, with Hyperswitch webhook
+  events (`payout_*`) routed into that same authoritative GET —
+  a webhook is a notification, never evidence. Hyperswitch routes
+  the payout through whichever payout provider account is
+  connected inside it; the provider settles to the destination.
+- **Destination.** Chase ••9804 is referenced ONLY by a
+  `payout_token` held in Hyperswitch's vault
+  (`HYPERSWITCH_DESTINATION_TOKEN`) plus a label
+  (`HYPERSWITCH_DESTINATION_LABEL`). No bank account or routing
+  number exists in this codebase for this rail.
+- **Idempotency.** One payout per master key: the service replays
+  the original record with no new HTTP call, and the
+  `Idempotency-Key` header sent to Hyperswitch derives
+  deterministically from the master key (`core.derive_key`), so a
+  cold restart replays the same Hyperswitch operation. A definite
+  rejection lands the operation FAILED; an ambiguous outcome
+  (timeout / 5xx / malformed success) lands UNKNOWN and is never
+  resent — Hyperswitch's own retry guidance is the same: retrieve
+  the payout, never create a new one for the same operation.
+- **Status mapping.** `success` → SUCCEEDED;
+  `failed` / `cancelled` / `expired` / `not_permitted` /
+  `reversed` → FAILED; every lifecycle state in between
+  (`requires_*`, `initiated`, `pending`, `processing`) → PENDING.
+
+Gates and env (all host-only, all default off/blank):
+`HYPERSWITCH_ENABLED` (rail master gate) and
+`HYPERSWITCH_PUSH_ENABLED` (write gate) — while either is false,
+every entry point refuses before any HTTP call;
+`HYPERSWITCH_BASE_URL` (a self-hosted instance, or
+`https://sandbox.hyperswitch.io` for sandbox),
+`HYPERSWITCH_API_KEY`, `HYPERSWITCH_PROFILE_ID` (optional),
+`HYPERSWITCH_CUSTOMER_ID` (optional; the customer that owns the
+destination token), `HYPERSWITCH_DESTINATION_TOKEN`. The gates
+are visible in `GET /health` (`hyperswitch_enabled`,
+`hyperswitch_push_enabled`, `hyperswitch_configured`).
+
+**Sandbox setup** (proof environment only; see
+`~/workspace/hyperswitch-sandbox/` for the runnable setup):
+stand up Hyperswitch Community from its official Docker Compose,
+create a merchant account and an api key in its dashboard/admin
+API, connect a TEST payout connector, create a customer and a
+payout token for a TEST destination, then point the env above at
+the local instance with those test credentials and run one
+end-to-end payout through Blaze's adapter with the gates on in
+that environment only.
+
+**Standing note.** Hyperswitch orchestrates payouts; it does not
+hold or originate funds. Connecting a REAL payout provider
+account inside Hyperswitch (a Wise / Stripe / Adyen-class account
+in Meg's name) is a separate, later decision for Meg — until she
+makes it, both gates stay off and this rail makes no calls.
+
+## Parallel push design (default OFF)
+
+Meg's design instruction (2026-12-28): make the push design
+PARALLEL so no single blocked rail can stop the machine from
+running. The router (`injector/push_router/`) is the push path for
+the ledger orchestrator's settled push when `PUSH_ONLY_MODE` and
+`PUSH_ROUTER_ENABLED` are both on; with the router gate off, the
+previous single-rail behavior is unchanged.
+
+```
+settled pool balance (double-entry ledger)
+  -> parallel push router (one push, one master idempotency key)
+       [ Straddle | Moov | Plaid | Hyperswitch connectors | Nacha/ODFI ]
+  -> Chase ••9804
+```
+
+Every push-capable rail that exists in this codebase registers
+with its gates, its host-config readiness (evaluated with NO
+network call), the transfer methods it can actually execute, and
+its per-transfer limits. For one settled push:
+
+- Rails are tried in `PUSH_RAIL_ORDER` (blank = `straddle, moov,
+  plaid, hyperswitch, nacha`).
+- A rail that is not ready, whose amount limits do not fit the
+  push, or that does not offer the configured
+  `PUSH_PREFERRED_METHOD` (default `fastest`) is **skipped** —
+  recorded in the audit trail — and never blocks the push.
+- A **definite** failure (a refusal/decline before or at
+  submission) falls through to the next ready rail.
+- An **ambiguous** outcome (UNKNOWN: the submission state is
+  unclear) **stops everything**. No other rail fires for that key;
+  the record lands UNKNOWN for manual recovery. Parallel NEVER
+  creates a double send.
+- The first success wins. The transfer record stores the carrying
+  rail (`carried_by`), the executed method (`method`), and the
+  rail-reported effective/settlement date (`effective_date`) when
+  the rail reports one — a slower settlement is recorded as the
+  date the rail gave, never presented as instant. Method choice is
+  real where the rail supports it: Moov's adapter rebuilds its
+  client with the chosen `MOOV_PUSH_METHOD` value, so the recorded
+  method is the method that executed.
+- If no rail can take the push, one refusal (`no_ready_rail`,
+  503) lists every rail and why it was skipped, raised before any
+  provider call. If every ready rail declined, the push lands
+  FAILED with nothing posted, as a single-rail definite failure
+  does today.
+
+**Status refresh.** `PushRouter.refresh_carried_records()` extends
+the codebase's status-refresh pattern to router-carried records:
+for each non-final record whose carrying rail offers a status read
+(Hyperswitch, Moov), the rail is queried once and the transition is
+applied to the record exactly once; a record that reached a final
+status is never re-queried, and UNKNOWN records are never queried
+(manual recovery only). The journal is append-only and is never
+rewritten by a refresh: a payout learned to have FAILED after
+acceptance is flagged on the record (`refresh_failed`) and in the
+audit trail for manual recovery.
+
+**Visibility.** `GET /health` and `GET /v1/worker/status` report
+`push_router_enabled`, the routing order, the preferred method,
+and the per-rail readiness table (`push_rails`: rail, enabled,
+configured, ready, reason) — computed from config/store state
+only, never a provider call.
+
+Gates (all default OFF): `PUSH_ROUTER_ENABLED`, plus
+`PUSH_RAIL_ORDER` and `PUSH_PREFERRED_METHOD` (plain settings, not
+gates). The router changes only WHICH rail a settled push rides;
+it moves no money by itself, and every rail behind it keeps its
+own gates.
+
 ## API
 - `GET /health` (no auth; gates/caps only)
 - `POST /v1/1-push-and-go` (Bearer operator token + Idempotency-Key header,

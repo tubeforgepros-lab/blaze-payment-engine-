@@ -9,8 +9,11 @@ from injector.errors import ProviderAmbiguous, ProviderDefinite, ProviderStepErr
 from injector.ledger import PlaidLedgerClient
 from injector.mercury import MercuryClient
 from injector.moov import MoovClient
+from injector.hyperswitch import hyperswitch_configured
 from injector.nacha import nacha_configured
 from injector.plaid import PlaidAchPullClient
+from injector.push_router import parse_rail_order, push_rail_readiness
+from injector.sequence import sequence_configured
 from injector.store import InMemoryStore, PostgresStore
 from injector.straddle import StraddleClient
 from injector.webhooks import event_summary, verify_straddle_signature
@@ -152,6 +155,9 @@ class Handler(BaseHTTPRequestHandler):
                   "moov_enabled":cfg.moov_enabled,"moov_pull_enabled":cfg.moov_pull_enabled,"moov_configured":injector.moov_configured(),
                   "moov_sandbox_mode":cfg.moov_sandbox_mode,"moov_push_method":cfg.moov_push_method,
                   "nacha_enabled":cfg.nacha_enabled,"nacha_configured":nacha_configured(cfg),
+                  "hyperswitch_enabled":cfg.hyperswitch_enabled,"hyperswitch_push_enabled":cfg.hyperswitch_push_enabled,"hyperswitch_configured":hyperswitch_configured(cfg),
+                  "sequence_enabled":cfg.sequence_enabled,"sequence_push_enabled":cfg.sequence_push_enabled,"sequence_configured":sequence_configured(cfg),"sequence_mirror_enabled":cfg.sequence_mirror_enabled,"sequence_money_account":"Money Account",
+                  "push_router_enabled":cfg.push_router_enabled,"push_rail_order":parse_rail_order(cfg),"push_preferred_method":cfg.push_preferred_method,"push_rails":push_rail_readiness(cfg,assigned=injector.assigned),
                   "assigned_account_configured":injector.assigned_account_configured(),"assigned_account_enabled":cfg.assigned_account_enabled,
                   "per_transfer_cap_cents":cfg.per_transfer_cap_cents,"daily_cap_cents":cfg.daily_cap_cents})
             if not self._auth(): return self._send(401,{"error":"unauthorized"})
