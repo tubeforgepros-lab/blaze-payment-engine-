@@ -1,0 +1,24 @@
+# Local development only: the self-hosted moov-io/ach HTTP service
+# that injector/nacha talks to (MOOV_ACH_BASE_URL=http://localhost:8080).
+#
+# moov-io/ach is Apache License 2.0 (https://github.com/moov-io/ach).
+# The image is the project's official Docker image; the API listens
+# on 8080 and the admin/metrics server on 9090. The service keeps
+# files in memory only and moves no money -- it builds, validates and
+# renders Nacha files. Nothing here is deployed by Render; this file
+# exists so a developer can run the exact server the client targets:
+#
+#   docker compose -f docker-compose.nacha.yml up -d
+#   curl localhost:8080/ping        # -> PONG
+#   NACHA_TEST_MODE=true MOOV_ACH_BASE_URL=http://localhost:8080 \
+#     python3 -m unittest tests.test_nacha -v   # fixtures-only proof
+#
+# The companion uploader, moov-io/achgateway, is NOT run by this
+# compose file: it needs a real ODFI SFTP endpoint (an origination
+# agreement that does not exist yet). See the README's Nacha section.
+services:
+  moov-ach:
+    image: moov/ach:latest
+    ports:
+      - "8080:8080"
+      - "9090:9090"

@@ -49,6 +49,9 @@ key derived from the master key, so even a manual recovery replays
 the same Dwolla operation). Reads fail as Refusal before any write.
 Dwolla creates answer 201 with an empty body and the new resource URL
 in the Location header; a 201 without one is malformed success.
+Every failed call -- token fetch, read, or write -- carries Dwolla's
+parsed error code/message in the raised error (see _error_detail), so
+a rejection is diagnosable from the recorded message alone.
 Secrets/IDs are host-only env; none appear in code, logs or responses.
 
 SANDBOX MODE (DWOLLA_SANDBOX_MODE, default OFF, sandbox env only):
@@ -79,6 +82,36 @@ def _cents(value):
 
 def _resource_id(url):
     return str(url).rstrip("/").rsplit("/", 1)[-1] if url else None
+
+def _error_detail(text):
+    """Dwolla's own error code/message from a failed call's response
+    body, formatted as a parenthesized suffix ("" when the body
+    carries nothing parseable). API-style bodies use {"code",
+    "message"} and validation failures add {"_embedded": {"errors":
+    [{"code", "message", "path"}]}}; the OAuth token endpoint uses
+    {"error", "error_description"}. Only these parsed fields are
+    surfaced -- never the raw body, and never credentials or tokens
+    (Dwolla error bodies contain neither) -- so a rejection recorded
+    in a run or an enrollment result is diagnosable as-is."""
+    try: data = json.loads(text)
+    except Exception: return ""
+    if not isinstance(data, dict): return ""
+    parts = []
+    code = data.get("code") or data.get("error")
+    message = data.get("message") or data.get("error_description")
+    if code and message: parts.append(f"{code}: {message}")
+    elif code or message: parts.append(str(code or message))
+    errors = (data.get("_embedded") or {}).get("errors") or []
+    for err in errors:
+        if not isinstance(err, dict): continue
+        ecode, emsg, epath = err.get("code"), err.get("message"), err.get("path")
+        if ecode and emsg: part = f"{ecode}: {emsg}"
+        elif ecode or emsg: part = str(ecode or emsg)
+        else: continue
+        if epath: part += f" [path: {epath}]"
+        parts.append(part)
+    if not parts: return ""
+    return " (" + "; ".join(parts)[:400] + ")"
 
 class DwollaPullClient:
     def __init__(self, cfg, timeout=15):
@@ -123,18 +156,27 @@ class DwollaPullClient:
         basic = base64.b64encode(
             f"{self.cfg.dwolla_key}:{self.cfg.dwolla_secret}".encode()).decode()
         try:
+            # The OAuth token endpoint is NOT a HAL API resource: it
+            # answers only application/json and rejects the HAL Accept
+            # header with 406, so this request overrides Accept (the
+            # transport merges caller headers over its HAL default).
+            # Content-Type is the form type, set by the transport for
+            # form bodies. API resource calls keep the HAL Accept.
             status, text, _ = self._request(
                 "POST", self.accounts + "/token",
                 form={"grant_type": "client_credentials"},
-                headers={"Authorization": f"Basic {basic}"})
+                headers={"Authorization": f"Basic {basic}",
+                         "Accept": "application/json"})
         except (TimeoutError, socket.timeout, urllib.error.URLError, OSError) as e:
             raise Refusal("provider_read_failed",
                           f"Dwolla token fetch failed before any write: {type(e).__name__}", 502)
         try: data = json.loads(text)
         except Exception: data = None
         if status != 200 or not isinstance(data, dict) or not data.get("access_token"):
+            # Surface Dwolla's own error code/message (never the
+            # credentials) so a rejection is diagnosable.
             raise Refusal("provider_read_failed",
-                          f"Dwolla token fetch returned {status} before any write", 502)
+                          f"Dwolla token fetch returned {status} before any write{_error_detail(text)}", 502)
         self._token = data["access_token"]
         try: expires_in = int(data.get("expires_in") or 3600)
         except (TypeError, ValueError): expires_in = 3600
@@ -149,10 +191,13 @@ class DwollaPullClient:
             if write: raise ProviderAmbiguous(f"network/timeout during Dwolla write: {type(e).__name__}")
             raise Refusal("provider_read_failed", "Dwolla read failed before any write", 502)
         if write and status in REJECTED_HTTP:
-            raise ProviderDefinite(f"Dwolla rejected with {status}", status)
+            raise ProviderDefinite(
+                f"Dwolla rejected with {status}{_error_detail(text)}", status)
         if status < 200 or status >= 300:
-            if write: raise ProviderAmbiguous(f"Dwolla {status} during write")
-            raise Refusal("provider_read_failed", f"Dwolla read returned {status} before any write", 502)
+            if write: raise ProviderAmbiguous(
+                f"Dwolla {status} during write{_error_detail(text)}")
+            raise Refusal("provider_read_failed",
+                          f"Dwolla read returned {status} before any write{_error_detail(text)}", 502)
         return status, text, resp_headers
     def _read_json(self, url):
         _, text, _ = self._call("GET", url)
@@ -323,7 +368,7 @@ class DwollaPullClient:
                 "name": data.get("name")}
     def funding_sources(self, customer_id):
         """Read-only list of a Customer's funding sources (id/status/
-        type only)."""
+        type/name only)."""
         v = str(customer_id)
         url = v if v.startswith("http") else f"{self.base}/customers/{v}"
         data = self._read_json(url + "/funding-sources")
@@ -334,7 +379,27 @@ class DwollaPullClient:
                 out.append({"id": _resource_id(
                                 (fs.get("_links") or {}).get("self", {}).get("href")
                                 or fs.get("id")),
-                            "status": fs.get("status"), "type": fs.get("type")})
+                            "status": fs.get("status"), "type": fs.get("type"),
+                            "name": fs.get("name")})
+        return out
+    def search_customers(self, search):
+        """Read-only Customer list search (GET /customers?search=):
+        identifiers, email, name and status only. Used by the sandbox
+        enrollment tool to REUSE fixture Customers a previous run
+        already created instead of duplicating them."""
+        url = self.base + "/customers?search=" + urllib.parse.quote(str(search))
+        data = self._read_json(url)
+        items = (data.get("_embedded") or {}).get("customers") or []
+        out = []
+        for c in items:
+            if isinstance(c, dict):
+                out.append({"id": _resource_id(
+                                (c.get("_links") or {}).get("self", {}).get("href")
+                                or c.get("id")),
+                            "email": c.get("email"),
+                            "first_name": c.get("firstName"),
+                            "last_name": c.get("lastName"),
+                            "status": c.get("status"), "type": c.get("type")})
         return out
     def balance_funding_source_id(self, customer_id):
         """The verified balance funding source id of any Customer
@@ -342,6 +407,72 @@ class DwollaPullClient:
         v = str(customer_id)
         url = v if v.startswith("http") else f"{self.base}/customers/{v}"
         return self._balance_fs_id_for(url, "")
+    # -- account inspection (read-only; sandbox diagnosis) ----------------
+    def root_links(self):
+        """Read-only API root (GET /): the link RELATION NAMES present
+        and the account id from the `account` link. Relation names
+        only -- no hrefs beyond the account id are returned, so the
+        shape of the account/application is visible without exposing
+        anything else."""
+        data = self._read_json(self.base + "/")
+        links = data.get("_links") if isinstance(data, dict) else None
+        if not isinstance(links, dict) or not links:
+            raise Refusal("provider_read_failed",
+                          "Malformed Dwolla root read", 502)
+        account_href = (links.get("account") or {}).get("href")
+        return {"links": sorted(links.keys()),
+                "account_id": _resource_id(account_href)}
+    def account(self, account_id):
+        """Read-only Account resource: id, display name, any
+        status/type fields present, and its link relation names.
+        Nothing else on the resource is surfaced."""
+        v = str(account_id)
+        url = v if v.startswith("http") else f"{self.base}/accounts/{v}"
+        data = self._read_json(url)
+        if not isinstance(data, dict):
+            raise Refusal("provider_read_failed",
+                          "Malformed Dwolla account read", 502)
+        out = {"id": _resource_id(
+                   (data.get("_links") or {}).get("self", {}).get("href")
+                   or data.get("id") or v),
+               "name": data.get("name"),
+               "links": sorted((data.get("_links") or {}).keys())}
+        for field in ("status", "type"):
+            if data.get(field) is not None: out[field] = data.get(field)
+        return out
+    def account_funding_sources(self, account_id):
+        """Read-only list of the Account's own funding sources:
+        id/name/type/status plus is_balance (type == "balance").
+        Account/routing numbers are never read or returned."""
+        v = str(account_id)
+        url = v if v.startswith("http") else f"{self.base}/accounts/{v}"
+        data = self._read_json(url + "/funding-sources")
+        items = (data.get("_embedded") or {}).get("funding-sources") or []
+        out = []
+        for fs in items:
+            if isinstance(fs, dict):
+                out.append({"id": _resource_id(
+                                (fs.get("_links") or {}).get("self", {}).get("href")
+                                or fs.get("id")),
+                            "name": fs.get("name"), "type": fs.get("type"),
+                            "status": fs.get("status"),
+                            "is_balance": fs.get("type") == "balance"})
+        return out
+    def recent_customers(self, limit=5):
+        """Read-only most-recent Customers (GET /customers?limit=N):
+        id/type/status ONLY -- no emails, names or other personal
+        data (unlike search_customers, which the enrollment tool uses
+        to match its own fixtures)."""
+        data = self._read_json(f"{self.base}/customers?limit={int(limit)}")
+        items = (data.get("_embedded") or {}).get("customers") or []
+        out = []
+        for c in items:
+            if isinstance(c, dict):
+                out.append({"id": _resource_id(
+                                (c.get("_links") or {}).get("self", {}).get("href")
+                                or c.get("id")),
+                            "type": c.get("type"), "status": c.get("status")})
+        return out
     # -- enrollment creates (used by tools/dwolla_sandbox_enroll.py) ------
     def create_customer(self, payload, *, idempotency_key):
         """ONE Customer create write. The payload is caller-supplied

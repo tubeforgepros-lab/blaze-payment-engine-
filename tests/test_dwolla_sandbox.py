@@ -23,7 +23,7 @@ from unittest.mock import patch
 from injector.config import Config
 from injector.core import derive_key
 from injector.dwolla import DwollaPullClient
-from injector.errors import Refusal
+from injector.errors import ProviderStepError, Refusal
 from tests.test_injector import cycle, make
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -283,6 +283,8 @@ def _enroll_transport(calls):
                       "form": form, "headers": headers or {}})
         if url.endswith("/token"):
             return 200, '{"access_token":"tok-1","expires_in":3600}', {}
+        if method == "GET" and "/customers?" in url:
+            return 200, '{"_embedded":{"customers":[]}}', {}
         if method == "POST" and url.endswith("/customers"):
             cid = ("cust-primary" if "primary" in (body or {}).get("email", "")
                    else "cust-destination")
@@ -308,8 +310,13 @@ class EnrollmentToolTests(unittest.TestCase):
                                   side_effect=AssertionError("network escaped"))
         self.guard.start()
         self.enroll = _load_enroll()
+        # The TIMING retry really waits 20s in production code; no
+        # test may actually wait -- the mock also records the waits.
+        self.sleep_guard = patch.object(self.enroll, "_sleep")
+        self.mock_sleep = self.sleep_guard.start()
 
     def tearDown(self):
+        self.sleep_guard.stop()
         self.guard.stop()
 
     def test_enroll_request_shapes_and_ids_only_output(self):
@@ -331,6 +338,18 @@ class EnrollmentToolTests(unittest.TestCase):
             self.assertEqual(c["body"]["type"], "personal")
             self.assertEqual(c["body"]["ssn"], "123-45-6789")
             self.assertTrue(c["body"]["email"].endswith("@example.com"))
+            # Dwolla sandbox status rule: firstName `verified` is what
+            # makes a Verified Customer land in `verified` status.
+            self.assertEqual(c["body"]["firstName"], "verified")
+        # the primary Customer's status is read immediately after its
+        # creation -- before its funding source is created
+        status_read = next(i for i, c in enumerate(calls)
+                           if c["method"] == "GET"
+                           and c["url"].endswith("/customers/cust-primary"))
+        fs_create = next(i for i, c in enumerate(calls)
+                         if c["method"] == "POST"
+                         and c["url"].endswith("/funding-sources"))
+        self.assertLess(status_read, fs_create)
         # two bank funding sources with the sandbox test routing number
         sources = [c for c in calls
                    if c["method"] == "POST" and c["url"].endswith("/funding-sources")]
@@ -358,6 +377,277 @@ class EnrollmentToolTests(unittest.TestCase):
         self.assertNotIn("sekret-value", blob)
         self.assertNotIn("key-xyz", blob)
         self.assertNotIn("tok-1", blob)
+
+    def test_enroll_reuses_existing_primary_customer(self):
+        # A previous partial run already created the primary fixture:
+        # the search finds it by email and its bank source is reused --
+        # only the destination pair is created fresh.
+        def transport(calls):
+            def fake(method, url, body=None, form=None, headers=None):
+                calls.append({"method": method, "url": url, "body": body,
+                              "form": form, "headers": headers or {}})
+                if url.endswith("/token"):
+                    return 200, '{"access_token":"tok-1","expires_in":3600}', {}
+                if method == "GET" and "/customers?" in url:
+                    if "primary" in url:
+                        return 200, ('{"_embedded":{"customers":[{"email":'
+                                     '"tubeforge-sandbox-primary-reusetag@example.com",'
+                                     '"firstName":"verified","lastName":"Doe",'
+                                     '"status":"verified","type":"personal",'
+                                     '"_links":{"self":{"href":"https://api-sandbox.dwolla.com/customers/cust-existing"}}}]}}'), {}
+                    return 200, '{"_embedded":{"customers":[]}}', {}
+                if method == "POST" and url.endswith("/customers"):
+                    return 201, "", {"Location": "https://api-sandbox.dwolla.com/customers/cust-destination"}
+                if method == "POST" and url.endswith("/funding-sources"):
+                    return 201, "", {"Location": "https://api-sandbox.dwolla.com/funding-sources/fs-destination"}
+                if method == "GET" and url.endswith("/funding-sources"):
+                    if "cust-existing" in url:
+                        return 200, ('{"_embedded":{"funding-sources":['
+                                     '{"status":"verified","type":"bank","name":"TubeForge Sandbox Primary",'
+                                     '"_links":{"self":{"href":"https://api-sandbox.dwolla.com/funding-sources/fs-existing"}}},'
+                                     '{"status":"verified","type":"balance",'
+                                     '"_links":{"self":{"href":"https://api-sandbox.dwolla.com/funding-sources/fs-balance"}}}]}}'), {}
+                    return 200, ('{"_embedded":{"funding-sources":['
+                                 '{"status":"verified","type":"balance",'
+                                 '"_links":{"self":{"href":"https://api-sandbox.dwolla.com/funding-sources/fs-dest-bal"}}}]}}'), {}
+                if method == "GET" and "/customers/" in url:
+                    return 200, ('{"status":"verified","type":"personal",'
+                                 '"_links":{"self":{"href":"%s"}}}' % url), {}
+                raise AssertionError(f"unexpected Dwolla call: {method} {url}")
+            return fake
+        calls = []
+        cfg = Config(dwolla_key="key-xyz", dwolla_secret="sekret-value",
+                     dwolla_env="sandbox")
+        client = DwollaPullClient(cfg)
+        client._request = transport(calls)
+        out = self.enroll.enroll(client, "reusetag")
+        self.assertEqual(out["primary_customer_id"], "cust-existing")
+        self.assertEqual(out["primary_funding_source_id"], "fs-existing")
+        self.assertEqual(out["primary_balance_funding_source_id"], "fs-balance")
+        self.assertEqual(out["reused"], {"primary_customer": True,
+                                         "destination_customer": False})
+        self.assertEqual(out["destination_customer_id"], "cust-destination")
+        creates = [c for c in calls if c["method"] == "POST"
+                   and c["url"].endswith("/customers")]
+        self.assertEqual(len(creates), 1)  # destination only
+        fs_creates = [c for c in calls if c["method"] == "POST"
+                      and c["url"].endswith("/funding-sources")]
+        self.assertEqual(len(fs_creates), 1)  # destination only
+
+    def test_enroll_step_failure_pinpoints_the_call(self):
+        def fake(method, url, body=None, form=None, headers=None):
+            if url.endswith("/token"):
+                return 200, '{"access_token":"tok-1","expires_in":3600}', {}
+            if method == "GET" and "/customers?" in url:
+                return 200, '{"_embedded":{"customers":[]}}', {}
+            if method == "POST" and url.endswith("/customers"):
+                return 403, ('{"code":"InvalidResourceState",'
+                             '"message":"Resource cannot be modified."}'), {}
+            raise AssertionError(f"unexpected Dwolla call: {method} {url}")
+        cfg = Config(dwolla_key="key-xyz", dwolla_secret="sekret-value",
+                     dwolla_env="sandbox")
+        client = DwollaPullClient(cfg)
+        client._request = fake
+        with self.assertRaises(ProviderStepError) as ctx:
+            self.enroll.enroll(client, "failtag")
+        e = ctx.exception
+        self.assertEqual(e.step, "create_primary_customer")
+        self.assertEqual((e.method, e.path), ("POST", "/customers"))
+        self.assertEqual(e.status, 403)
+        self.assertIn("InvalidResourceState", str(e))
+        self.assertIn("Resource cannot be modified.", str(e))
+
+    def test_enroll_funding_source_failure_carries_customer_status(self):
+        # The pinpointed live failure shape: the primary Customer is
+        # created, its status is read, and Dwolla then refuses the
+        # funding-source create. The failure report must carry the
+        # Customer's status read just before the refused call.
+        def fake(method, url, body=None, form=None, headers=None):
+            if url.endswith("/token"):
+                return 200, '{"access_token":"tok-1","expires_in":3600}', {}
+            if method == "GET" and "/customers?" in url:
+                return 200, '{"_embedded":{"customers":[]}}', {}
+            if method == "POST" and url.endswith("/customers"):
+                return 201, "", {"Location": "https://api-sandbox.dwolla.com/customers/cust-primary"}
+            if method == "GET" and url.endswith("/customers/cust-primary"):
+                return 200, '{"status":"verified","type":"personal"}', {}
+            if method == "GET" and url.endswith("/funding-sources"):
+                return 200, '{"_embedded":{"funding-sources":[]}}', {}
+            if method == "POST" and url.endswith("/funding-sources"):
+                return 403, ('{"code":"InvalidResourceState",'
+                             '"message":"Resource cannot be modified."}'), {}
+            raise AssertionError(f"unexpected Dwolla call: {method} {url}")
+        cfg = Config(dwolla_key="key-xyz", dwolla_secret="sekret-value",
+                     dwolla_env="sandbox")
+        client = DwollaPullClient(cfg)
+        client._request = fake
+        with self.assertRaises(ProviderStepError) as ctx:
+            self.enroll.enroll(client, "fsfailtag")
+        e = ctx.exception
+        self.assertEqual(e.step, "create_primary_funding_source")
+        self.assertEqual(e.status, 403)
+        self.assertEqual(e.customer_status, "verified")
+        self.assertIn("InvalidResourceState", str(e))
+        self.assertIn("customer_status=verified", str(e))
+
+    def test_enroll_funding_source_retry_after_403_succeeds(self):
+        # TIMING TEST: the primary funding-source create is refused
+        # once with 403 InvalidResourceState, the enroll waits 20s
+        # and retries that ONE create, and the retry succeeds --
+        # attempt 2 is recorded and the ISOLATION diagnostic never
+        # runs.
+        calls = []
+        base = _enroll_transport(calls)
+        state = {"primary_fs_posts": 0}
+
+        def fake(method, url, body=None, form=None, headers=None):
+            if (method == "POST" and url.endswith("/funding-sources")
+                    and (body or {}).get("accountNumber") == "123456789"):
+                state["primary_fs_posts"] += 1
+                if state["primary_fs_posts"] == 1:
+                    return 403, ('{"code":"InvalidResourceState",'
+                                 '"message":"Resource cannot be modified."}'), {}
+            return base(method, url, body=body, form=form, headers=headers)
+
+        cfg = Config(dwolla_key="key-xyz", dwolla_secret="sekret-value",
+                     dwolla_env="sandbox")
+        client = DwollaPullClient(cfg)
+        client._request = fake
+        out = self.enroll.enroll(client, "retrytag")
+        self.assertEqual(out["primary_funding_source_id"], "fs-primary")
+        self.assertEqual(out["funding_source_attempts"],
+                         {"primary": 2, "destination": 1})
+        self.assertEqual(state["primary_fs_posts"], 2)
+        self.mock_sleep.assert_called_once_with(20)
+        # no diagnostic Customer was created
+        self.assertFalse(any(
+            c["method"] == "POST" and c["url"].endswith("/customers")
+            and (c["body"] or {}).get("type") == "unverified"
+            for c in calls))
+
+    def test_enroll_diagnostic_runs_after_primary_retry_exhausted(self):
+        # ISOLATION TEST: both primary funding-source attempts fail
+        # with 403 InvalidResourceState, so the same enroll call
+        # probes an UNVERIFIED-type Customer with the same create and
+        # records the outcome on the raised step error.
+        calls = []
+
+        def fake(method, url, body=None, form=None, headers=None):
+            calls.append({"method": method, "url": url, "body": body})
+            if url.endswith("/token"):
+                return 200, '{"access_token":"tok-1","expires_in":3600}', {}
+            if method == "GET" and "/customers?" in url:
+                return 200, '{"_embedded":{"customers":[]}}', {}
+            if method == "POST" and url.endswith("/customers"):
+                cid = ("cust-diagnostic"
+                       if (body or {}).get("type") == "unverified"
+                       else "cust-primary")
+                return 201, "", {"Location":
+                                 f"https://api-sandbox.dwolla.com/customers/{cid}"}
+            if method == "GET" and url.endswith("/customers/cust-primary"):
+                return 200, '{"status":"verified","type":"personal"}', {}
+            if method == "GET" and url.endswith("/funding-sources"):
+                return 200, '{"_embedded":{"funding-sources":[]}}', {}
+            if method == "POST" and url.endswith("/funding-sources"):
+                if "cust-diagnostic" in url:
+                    return 201, "", {"Location":
+                                     "https://api-sandbox.dwolla.com/funding-sources/fs-diagnostic"}
+                return 403, ('{"code":"InvalidResourceState",'
+                             '"message":"Resource cannot be modified."}'), {}
+            raise AssertionError(f"unexpected Dwolla call: {method} {url}")
+
+        cfg = Config(dwolla_key="key-xyz", dwolla_secret="sekret-value",
+                     dwolla_env="sandbox")
+        client = DwollaPullClient(cfg)
+        client._request = fake
+        with self.assertRaises(ProviderStepError) as ctx:
+            self.enroll.enroll(client, "diagtag")
+        e = ctx.exception
+        self.assertEqual(e.step, "create_primary_funding_source")
+        self.assertEqual(e.status, 403)
+        self.assertEqual(e.customer_status, "verified")
+        # both attempts' exact Dwolla errors are in the message
+        self.assertIn("attempt 1: Dwolla rejected with 403 "
+                      "(InvalidResourceState: Resource cannot be modified.)",
+                      str(e))
+        self.assertIn("attempt 2: Dwolla rejected with 403 "
+                      "(InvalidResourceState: Resource cannot be modified.)",
+                      str(e))
+        primary_posts = [c for c in calls
+                         if c["method"] == "POST"
+                         and c["url"].endswith("/funding-sources")
+                         and "cust-primary" in c["url"]]
+        self.assertEqual(len(primary_posts), 2)
+        self.mock_sleep.assert_called_once_with(20)
+        # the diagnostic ran and its success is recorded verbatim
+        diag = e.diagnostic_unverified_funding_source
+        self.assertEqual(diag, {"customer_id": "cust-diagnostic",
+                                "customer_created": True,
+                                "funding_source_created": True,
+                                "funding_source_id": "fs-diagnostic"})
+        diag_creates = [c for c in calls
+                        if c["method"] == "POST"
+                        and c["url"].endswith("/customers")
+                        and (c["body"] or {}).get("type") == "unverified"]
+        self.assertEqual(len(diag_creates), 1)
+        self.assertEqual(diag_creates[0]["body"]["email"],
+                         "tubeforge-sandbox-diagnostic-diagtag@example.com")
+
+    def test_enroll_diagnostic_skipped_for_other_failures(self):
+        # The diagnostic runs ONLY after the primary funding-source
+        # create exhausts its retry: a customer-create failure and a
+        # non-InvalidResourceState funding-source failure both raise
+        # without any retry, wait, or diagnostic Customer.
+        def make_fake(fs_error=None):
+            def fake(method, url, body=None, form=None, headers=None):
+                fake.customer_posts = getattr(fake, "customer_posts", 0)
+                if url.endswith("/token"):
+                    return 200, '{"access_token":"tok-1","expires_in":3600}', {}
+                if method == "GET" and "/customers?" in url:
+                    return 200, '{"_embedded":{"customers":[]}}', {}
+                if method == "POST" and url.endswith("/customers"):
+                    fake.customer_posts += 1
+                    if fs_error is None:
+                        return 403, ('{"code":"InvalidResourceState",'
+                                     '"message":"Resource cannot be modified."}'), {}
+                    return 201, "", {"Location":
+                                     "https://api-sandbox.dwolla.com/customers/cust-primary"}
+                if method == "GET" and url.endswith("/customers/cust-primary"):
+                    return 200, '{"status":"verified","type":"personal"}', {}
+                if method == "GET" and url.endswith("/funding-sources"):
+                    return 200, '{"_embedded":{"funding-sources":[]}}', {}
+                if method == "POST" and url.endswith("/funding-sources"):
+                    fake.fs_posts = getattr(fake, "fs_posts", 0) + 1
+                    return fs_error
+                raise AssertionError(f"unexpected Dwolla call: {method} {url}")
+            return fake
+
+        cfg = Config(dwolla_key="key-xyz", dwolla_secret="sekret-value",
+                     dwolla_env="sandbox")
+        # (a) the primary CUSTOMER create fails: no diagnostic.
+        client = DwollaPullClient(cfg)
+        fake_a = make_fake()
+        client._request = fake_a
+        with self.assertRaises(ProviderStepError) as ctx:
+            self.enroll.enroll(client, "diagskipa")
+        self.assertEqual(ctx.exception.step, "create_primary_customer")
+        self.assertIsNone(getattr(
+            ctx.exception, "diagnostic_unverified_funding_source", None))
+        self.assertEqual(fake_a.customer_posts, 1)  # primary only
+        # (b) the funding-source create fails with a DIFFERENT
+        # definite error: no retry (one post, no wait), no diagnostic.
+        client = DwollaPullClient(cfg)
+        fake_b = make_fake(fs_error=(
+            400, '{"code":"ValidationError","message":"Validation error."}', {}))
+        client._request = fake_b
+        with self.assertRaises(ProviderStepError) as ctx:
+            self.enroll.enroll(client, "diagskipb")
+        self.assertEqual(ctx.exception.step, "create_primary_funding_source")
+        self.assertIsNone(getattr(
+            ctx.exception, "diagnostic_unverified_funding_source", None))
+        self.assertEqual(fake_b.fs_posts, 1)
+        self.assertEqual(fake_b.customer_posts, 1)  # primary only
+        self.mock_sleep.assert_not_called()
 
     def test_enroll_main_refuses_production(self):
         env = {"DWOLLA_ENV": "production", "DWOLLA_KEY": "k",
