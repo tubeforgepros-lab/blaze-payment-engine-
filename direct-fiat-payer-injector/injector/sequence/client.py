@@ -53,6 +53,26 @@ Endpoints used:
                            409 means an execution with the same key
                            is still in flight (ambiguous here,
                            never blindly resent).
+  - POST /transfers      create one transfer between two of the
+                           account holder's own Sequence accounts.
+                           Body (OpenAPI CreateTransferRequest):
+                           {"sourceAccountId", "destinationAccountId",
+                           "amountInCents" (integer, minimum 100),
+                           optional "description" (a <=10-char ACH
+                           label -- never sent by this client),
+                           optional "simulation" (boolean dry-run
+                           flag)}. This is the push rail's DIRECT
+                           path, used when no rule id is configured:
+                           the source is the configured source pod
+                           and the destination is the configured
+                           destination account id (host config only;
+                           no default, no fallback). Same failure
+                           semantics as the trigger: definite 4xx is
+                           ProviderDefinite, timeout / 409 / 429 /
+                           5xx / malformed success is
+                           ProviderAmbiguous, and the
+                           Idempotency-Key header carries the same
+                           derived, 36-char-capped leg key.
   - GET  /accounts       account summaries (no balances).
     GET  /accounts/{id}  one account WITH its balance object:
                            balance = {"balanceInCents",
@@ -69,10 +89,14 @@ Endpoints used:
                            Reads used by injector/sequence/
                            mirror.py only, plus rule inspection.
 
-The destination is configured INSIDE the Sequence rule (the
-linked Chase account); this client sends no bank account or
-routing number in any request -- the Platform API only ever
-returns those masked, and nothing here reads them.
+For the rule trigger, the destination is configured INSIDE the
+Sequence rule (the linked Chase account). For a direct transfer,
+the source and destination are Sequence account ids held in host
+config -- the destination id has no default and no fallback, and
+is the Chase ••9804 account's id once that account is linked.
+Either way this client sends no bank account or routing number
+in any request -- the Platform API only ever returns those
+masked, and nothing here reads them.
 
 Failure semantics match injector/hyperswitch/client.py and
 injector/straddle.py: a definite 4xx on a write is
@@ -95,6 +119,12 @@ REJECTED_HTTP = {400, 401, 403, 404, 422}
 # write: the trigger may have fired).
 RUN_ID_FIELDS = ("executionId", "execution_id", "id", "run_id",
                  "rule_run_id", "transfer_id")
+
+# Response fields that can carry a created transfer's identifier.
+# create_transfer() normalizes it into every alias below, and a
+# success body without one is malformed evidence (ambiguous on a
+# write: the transfer may exist).
+TRANSFER_ID_FIELDS = ("id", "transferId", "transfer_id")
 
 
 def _default_transport(method, url, body, headers, timeout):
@@ -231,6 +261,41 @@ class SequenceClient:
         return {"id": execution_id,
                 "execution_id": execution_id,
                 "executionId": execution_id,
+                "status": status if isinstance(status, str) else ""}
+
+    # -- direct transfer (the other write) ------------------------------
+    def create_transfer(self, body, *, idempotency_key):
+        """POST /transfers on the Platform base. Returns the
+        transfer object normalized to {"id", "transfer_id",
+        "status"} from the envelope's data. The Idempotency-Key
+        header carries the stable derived leg key under the same
+        36-character spec cap as the rule trigger, so a replayed
+        create is the same Sequence operation, never a second
+        transfer."""
+        text = self._call("POST", "/transfers", body=body,
+                          write=True,
+                          idempotency_key=idempotency_key[:36])
+        try:
+            payload = json.loads(text)
+        except Exception:
+            raise ProviderAmbiguous(
+                "Malformed Sequence transfer response")
+        data = payload.get("data") if isinstance(payload, dict) \
+            else None
+        if not isinstance(data, dict):
+            raise ProviderAmbiguous(
+                "Malformed Sequence transfer evidence: no data "
+                "envelope")
+        transfer_id = next(
+            (data[f] for f in TRANSFER_ID_FIELDS
+             if isinstance(data.get(f), str) and data[f]), None)
+        if transfer_id is None:
+            raise ProviderAmbiguous(
+                "Malformed Sequence transfer evidence: no transfer "
+                "id")
+        status = data.get("status")
+        return {"id": transfer_id,
+                "transfer_id": transfer_id,
                 "status": status if isinstance(status, str) else ""}
 
     # -- reads (mirror + inspection) --------------------------------------

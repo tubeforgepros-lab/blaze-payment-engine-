@@ -30,10 +30,22 @@ Gates (Config.from_env, both default false): LEDGER_ENABLED is the
 ledger master gate; LEDGER_ORCHESTRATOR_ENABLED lets the
 orchestrator drive lifecycles. LEDGER_ALLOW_OVERDRAFT (default
 false) is the only way a posting may take the pool negative.
+
+GENERAL LEDGER (Meg, 2026-12-31: "Gawin mo siyang general
+ledger"): the chart (accounts.py) is a full GL chart -- ASSET /
+LIABILITY / EQUITY / INCOME / EXPENSE categories with their normal
+balance sides, including the Sequence pods' own GL asset accounts
+-- and gl.GeneralLedger derives the GL reports from the journal's
+postings: accounting periods, trial balance, per-account ledgers
+with running balances, balance-sheet and income summaries, and
+read-only CSV exports. The journal itself is unchanged: balanced,
+hash-chained, append-only, idempotent.
 """
-from .accounts import ACCOUNTS, account as get_account
+from .accounts import ACCOUNTS, CATEGORIES, account as get_account
+from .gl import GeneralLedger
 from .journal import InMemoryJournal, Ledger
 from .orchestrator import LedgerOrchestrator, RailExecutor
 
-__all__ = ["ACCOUNTS", "get_account", "InMemoryJournal", "Ledger",
-           "LedgerOrchestrator", "RailExecutor"]
+__all__ = ["ACCOUNTS", "CATEGORIES", "get_account", "GeneralLedger",
+           "InMemoryJournal", "Ledger", "LedgerOrchestrator",
+           "RailExecutor"]

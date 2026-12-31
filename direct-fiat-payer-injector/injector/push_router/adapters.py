@@ -124,13 +124,15 @@ class HyperswitchRouterAdapter(RailExecutor):
 
 
 class SequenceRouterAdapter(RailExecutor):
-    """The Sequence rule-trigger rail for the router: push delegates
-    to the existing SequenceRailAdapter (orchestrator -> service ->
-    POST /rules/{rule_id}/trigger on the Platform API). The adapter
-    offers NO status hook: no authoritative Sequence run-status
-    read is wired in this codebase, so an accepted trigger is never
-    re-queried by the router's refresh pass (the same discipline
-    as the Nacha rail, which offers none either)."""
+    """The Sequence push rail for the router: push delegates to
+    the existing SequenceRailAdapter (orchestrator -> service ->
+    the configured Platform API write: POST /rules/{rule_id}/
+    trigger when a rule id is configured, else the direct
+    POST /transfers). The adapter offers NO status hook: no
+    authoritative Sequence run-status read is wired in this
+    codebase, so an accepted push is never re-queried by the
+    router's refresh pass (the same discipline as the Nacha rail,
+    which offers none either)."""
 
     accepts_method = False
 

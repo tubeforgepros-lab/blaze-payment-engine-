@@ -26,7 +26,11 @@ is that mirror, and it is strictly read-only against Sequence:
     the generic rail_settlement subaccounts. No parallel ledger
     or second journal is invented; postings are balanced and
     hash-chained by the ledger itself, exactly like every other
-    rail's settlement evidence.
+    rail's settlement evidence. Since the GL upgrade (2026-12-31),
+    a POD account's sync also books the general-ledger pod leg
+    (Ledger.record_sequence_pod_settlement) so the settled pod
+    position stands in the pod's own GL asset account; external
+    accounts book the replenishment entry alone, as before.
 
 Mirror semantics (a balance snapshot is a LEVEL, not a flow):
   - For each account, the mirror tracks how much settled balance
@@ -170,11 +174,27 @@ class SequenceAccountReader:
         return out
 
 
+# Sequence account type -> GL pod name (journal.Ledger's
+# SEQUENCE_POD_SOURCES). Meg's Sequence holds exactly one pod of
+# each kind: the INCOME_SOURCE is the Income pod; the POD is the
+# Chase pod. External accounts are not pods and book no pod leg.
+_POD_BY_ACCOUNT_TYPE = {"INCOME_SOURCE": "income", "POD": "chase"}
+
+
 class MirrorSync:
     """One-way sync: Sequence balance snapshots -> ledger
     settlement postings, through
     Ledger.record_mirror_replenishment (Dr blaze_pool /
-    Cr money_account, the "Money Account")."""
+    Cr money_account, the "Money Account").
+
+    For POD accounts the sync additionally books the GL pod leg
+    (Ledger.record_sequence_pod_settlement): the settled position
+    is recorded in the pod's own GL asset account against the GL
+    account it was observed to come from, so a settled Sequence
+    movement books through the general ledger end-to-end. The
+    replenishment posting itself is unchanged in shape and count:
+    external accounts book exactly the one replenishment entry,
+    exactly as before."""
 
     def __init__(self, cfg, ledger, reader=None, audit_store=None):
         self.cfg = cfg
@@ -237,21 +257,38 @@ class MirrorSync:
                       "available_cents": snap["available_cents"],
                       "mirrored_cents": already,
                       "delta_cents": delta,
-                      "entry_id": None}
+                      "entry_id": None,
+                      "pod_entry_id": None}
             if delta > 0:
                 master_key = (f"{MIRROR_KEY_PREFIX}:{account_id}:"
                               f"{snap['snapshot_seq']}")
+                evidence = (f"sequence mirror snapshot "
+                            f"{snap['snapshot_seq']} account "
+                            f"{account_id} settled_cents {settled}")
                 entry = self.ledger.record_mirror_replenishment(
                     amount_cents=delta, master_key=master_key,
-                    evidence=(f"sequence mirror snapshot "
-                              f"{snap['snapshot_seq']} account "
-                              f"{account_id} settled_cents {settled}"))
+                    evidence=evidence)
                 result["outcome"] = "posted"
                 result["entry_id"] = entry["entry_id"]
                 self._audit("sequence_mirror_posted", master_key,
                             f"account:{account_id} "
                             f"settled_cents:{settled} "
                             f"delta_cents:{delta}")
+                # GL pod leg (pods only): book the settled
+                # position into the pod's GL asset account. Same
+                # master key, distinct posting type -- its own
+                # idempotency, independent of the replenishment.
+                pod = _POD_BY_ACCOUNT_TYPE.get(snap["account_type"])
+                if pod is not None:
+                    pod_entry = \
+                        self.ledger.record_sequence_pod_settlement(
+                            amount_cents=delta, master_key=master_key,
+                            pod=pod, evidence=evidence)
+                    result["pod_entry_id"] = pod_entry["entry_id"]
+                    self._audit("sequence_pod_settlement_posted",
+                                master_key,
+                                f"account:{account_id} pod:{pod} "
+                                f"delta_cents:{delta}")
             elif delta == 0:
                 result["outcome"] = "unchanged"
             else:

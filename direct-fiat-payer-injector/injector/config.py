@@ -228,14 +228,19 @@ class Config:
     # https://www.getsequence.io -- an API for money movement built
     # for agents), host-only. Talks to the VERIFIED Platform API
     # (base https://api.getsequence.io/platform/v1, Bearer key;
-    # re-pointed 2026-12-31). PUSH leg: Blaze fires a pre-configured
-    # Sequence RULE with a manual trigger (POST
-    # /rules/{rule_id}/trigger under the Platform base); Sequence
-    # executes the rule's transfer over ACH and enforces the rule's
-    # caps server-side. The rule -- source, destination (the linked
-    # Chase ••9804 account) and caps -- lives inside Sequence; this
-    # code passes only the amount (the spec's executeAmount) and
-    # the derived Idempotency-Key, never bank details. MIRROR: a
+    # re-pointed 2026-12-31). PUSH leg, two execution paths, chosen
+    # by configuration: (a) Blaze fires a pre-configured Sequence
+    # RULE with a manual trigger (POST /rules/{rule_id}/trigger
+    # under the Platform base) when SEQUENCE_RULE_ID is set --
+    # Sequence executes the rule's transfer over ACH and enforces
+    # the rule's caps server-side; the rule -- source, destination
+    # (the linked Chase ••9804 account) and caps -- lives inside
+    # Sequence, and this code passes only the amount (the spec's
+    # executeAmount) and the derived Idempotency-Key; or (b) a
+    # DIRECT transfer (POST /transfers) from
+    # SEQUENCE_SOURCE_ACCOUNT_ID to
+    # SEQUENCE_DESTINATION_ACCOUNT_ID when no rule id is set.
+    # Either way this code never sends bank details. MIRROR: a
     # strictly read-only feed (GET account list + per-account
     # balance detail + history only) that records observed settled
     # balances in the double-entry ledger as settlement evidence;
@@ -249,6 +254,30 @@ class Config:
     sequence_api_key: str=""            # scoped API key (host-only secret)
     sequence_rule_id: str=""            # the rule the push rail triggers
     sequence_destination_label: str="Chase ••9804"  # label only
+    sequence_source_account_id: str=""  # SEQUENCE_SOURCE_ACCOUNT_ID:
+                                        # direct-transfer path only --
+                                        # the Sequence account id the
+                                        # push debits (the source pod,
+                                        # e.g. the Income pod)
+    sequence_destination_account_id: str=""  # SEQUENCE_DESTINATION_ACCOUNT_ID:
+                                        # direct-transfer path only --
+                                        # the Sequence account id the
+                                        # push credits. NO default and
+                                        # NO fallback: the host sets it
+                                        # to the Sequence id of the
+                                        # Chase ••9804 account once that
+                                        # account is linked in
+                                        # Sequence. Meg's other Chase
+                                        # account (the one currently
+                                        # linked) is a DIFFERENT
+                                        # account and its id must
+                                        # never be used as this value.
+    sequence_simulation: bool=False     # SEQUENCE_SIMULATION: when on,
+                                        # trigger and transfer calls
+                                        # carry the Platform API's
+                                        # simulation flag -- a dry run
+                                        # in which Sequence moves no
+                                        # real money. Default OFF.
     # Parallel push router (injector/push_router/), default OFF.
     # Meg's design instruction (2026-12-28): make the push design
     # PARALLEL so no single blocked rail can stop the machine. When
@@ -389,6 +418,9 @@ class Config:
             sequence_api_key=_clean_secret(os.getenv("SEQUENCE_API_KEY","")),
             sequence_rule_id=os.getenv("SEQUENCE_RULE_ID",""),
             sequence_destination_label=os.getenv("SEQUENCE_DESTINATION_LABEL","Chase ••9804"),
+            sequence_source_account_id=os.getenv("SEQUENCE_SOURCE_ACCOUNT_ID",""),
+            sequence_destination_account_id=os.getenv("SEQUENCE_DESTINATION_ACCOUNT_ID",""),
+            sequence_simulation=_bool(os.getenv("SEQUENCE_SIMULATION","false")),
             push_router_enabled=_bool(os.getenv("PUSH_ROUTER_ENABLED","false")),
             push_rail_order=os.getenv("PUSH_RAIL_ORDER",""),
             push_preferred_method=os.getenv("PUSH_PREFERRED_METHOD","fastest").strip().lower() or "fastest",

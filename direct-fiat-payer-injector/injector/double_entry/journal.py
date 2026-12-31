@@ -26,7 +26,12 @@ Rules enforced here, in code, on every posting:
 Funding postings originate on the Blaze side only: "opening"
 (equity -> pool) and "replenishment" (settled rail funds -> pool,
 recorded against settled evidence). There is no deposit posting
-type and no code path that takes a deposit from anyone.
+type and no code path that takes a deposit from anyone. The GL
+pod booking (record_sequence_pod_settlement) is records-only: it
+books a settled Sequence pod position between GL accounts and
+never funds the pool. GL reporting (periods, trial balance,
+statements, CSV export) lives in gl.py and only reads this
+journal.
 
 Persistence follows the codebase's store style: the journal writes
 through a journal store with append/list/last methods --
@@ -231,6 +236,59 @@ class Ledger:
                               "credit_cents": 0},
                              {"account": "money_account",
                               "debit_cents": 0, "credit_cents": amount_cents}])
+
+    # -- GL booking: Sequence pod positions ---------------------------
+    # Where each Sequence pod's settled funds are observed to come
+    # FROM, as GL accounts: the Income pod is funded by Sequence's
+    # sweep of the linked external Chase account; the Chase pod is
+    # funded out of the Income pod (Meg's "Chase Account Saving"
+    # rule: Income -> Chase pod). pod name -> (pod GL account,
+    # source GL account).
+    SEQUENCE_POD_SOURCES = {
+        "income": ("sequence_income_pod", "external_chase_3894"),
+        "chase": ("sequence_chase_pod", "sequence_income_pod"),
+    }
+
+    def record_sequence_pod_settlement(self, *, amount_cents, master_key,
+                                       pod, evidence):
+        """Book a settled Sequence pod position into the GL.
+
+        The pod leg of a settled Sequence movement, companion to
+        record_mirror_replenishment (whose Dr blaze_pool /
+        Cr money_account semantics are unchanged): funds observed
+        settled in a Sequence pod are recorded as held in that
+        pod's GL asset account, against the GL account they were
+        observed to come from:
+
+            income pod:  Dr sequence_income_pod / Cr external_chase_3894
+            chase pod:   Dr sequence_chase_pod  / Cr sequence_income_pod
+
+        Records only: this posting moves nothing anywhere -- it
+        books the settled position the read-only mirror observed,
+        against the same settled-evidence standard as every
+        replenishment. Posting type "sequence_pod_settlement", so
+        its idempotency (same master key as the mirror's
+        replenishment entry) is independent of that entry's.
+        """
+        if not evidence or len(str(evidence)) < 10:
+            raise Refusal("evidence_required",
+                          "Settled evidence (>=10 chars) required for "
+                          "a Sequence pod settlement booking")
+        pair = self.SEQUENCE_POD_SOURCES.get(pod or "")
+        if pair is None:
+            raise Refusal("unknown_sequence_pod",
+                          f"Unknown Sequence pod: {pod!r} "
+                          "(expected 'income' or 'chase')")
+        pod_account, source_account = pair
+        return self.post(
+            master_key=master_key, posting_type="sequence_pod_settlement",
+            memo=f"settled Sequence {pod} pod position: "
+                 f"{str(evidence)[:120]}",
+            postings=[
+                {"account": pod_account, "debit_cents": amount_cents,
+                 "credit_cents": 0},
+                {"account": source_account, "debit_cents": 0,
+                 "credit_cents": amount_cents}])
 
     # -- derived reads ------------------------------------------------
     def entries(self, master_key=None):
