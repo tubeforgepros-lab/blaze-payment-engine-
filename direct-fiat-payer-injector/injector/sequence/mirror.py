@@ -5,10 +5,11 @@ rail, Sequence PARSES/MIRRORS her linked bank account into the
 Blaze double-entry ledger as the ledger's source feed. This module
 is that mirror, and it is strictly read-only against Sequence:
 
-  - SequenceAccountReader issues GET requests ONLY (the account
-    list with balance snapshots, and per-account transactions). It
-    has no trigger, transfer, or rule call of any kind -- the
-    trigger endpoint is never referenced here.
+  - SequenceAccountReader issues GET requests ONLY (the Platform
+    account list, the per-account detail that carries the balance,
+    and per-account history). It has no rule-firing, transfer, or
+    rule call of any kind -- the rule-firing endpoint is never
+    referenced here.
   - MirrorSync converts each observed SETTLED balance snapshot
     into a settlement posting in the EXISTING double-entry ledger
     (injector/double_entry/journal.py) through its mirror
@@ -60,20 +61,8 @@ from .client import SequenceClient
 MIRROR_KEY_PREFIX = "sequence-mirror"
 
 
-def _snapshot_seq(acct):
-    for field in ("snapshot_seq", "snapshot_id", "as_of", "updated_at"):
-        v = acct.get(field)
-        if isinstance(v, str) and v:
-            return v
-    return None
-
-
-def _cents(acct, *fields):
-    for field in fields:
-        v = acct.get(field)
-        if isinstance(v, int) and not isinstance(v, bool):
-            return v
-    return None
+def _int_or_none(v):
+    return v if isinstance(v, int) and not isinstance(v, bool) else None
 
 
 class SequenceAccountReader:
@@ -84,40 +73,59 @@ class SequenceAccountReader:
         self.client = client or SequenceClient(cfg)
 
     def list_accounts(self):
-        """GET /api/v1/accounts -> validated balance snapshots:
-        [{account_id, label, settled_cents, available_cents,
-        snapshot_seq}]. A snapshot without a stable identity
-        (account id + snapshot sequence) or without an integer
-        settled balance cannot be mirrored idempotently and is a
+        """Platform reads -> validated balance snapshots:
+        [{account_id, label, account_type, institution_name,
+        settled_cents, available_cents, snapshot_seq}].
+
+        The Platform account LIST carries summaries only (no
+        balances), so each account's settled balance comes from
+        its DETAIL read: balance.balanceInCents is the settled
+        (current) balance and balance.availableBalanceInCents the
+        available balance. The snapshot sequence is the detail's
+        updatedAt -- the stamp that changes when the account's
+        observed state changes. A snapshot without a stable
+        identity (account id + snapshot sequence) or without an
+        integer settled balance (the Platform balance object is
+        null, or its balanceInCents is null, when balance data is
+        unavailable) cannot be mirrored idempotently and is a
         Refusal, never a guess."""
-        data = self.client.get_json("/api/v1/accounts")
-        raw = data.get("accounts") if isinstance(data, dict) else data
-        if not isinstance(raw, list):
-            raise Refusal("sequence_malformed",
-                          "Sequence accounts response carries no "
-                          "account list", 502)
         out = []
-        for acct in raw:
-            if not isinstance(acct, dict):
+        for summary in self.client.list_account_summaries():
+            if not isinstance(summary, dict):
                 raise Refusal("sequence_malformed",
                               "Sequence account entry is not an object",
                               502)
-            account_id = acct.get("id") or acct.get("account_id")
-            settled = _cents(acct, "settled_cents",
-                             "settled_balance_cents", "balance_cents")
-            seq = _snapshot_seq(acct)
-            if not isinstance(account_id, str) or not account_id \
-                    or settled is None or settled < 0 or seq is None:
+            account_id = summary.get("id")
+            if not isinstance(account_id, str) or not account_id:
+                raise Refusal("sequence_malformed",
+                              "Sequence account summary lacks an id",
+                              502)
+            detail = self.client.get_account(account_id)
+            balance = detail.get("balance")
+            if not isinstance(balance, dict):
                 raise Refusal(
                     "sequence_malformed",
-                    "Sequence account snapshot lacks an id, an "
-                    "integer settled balance, or a snapshot sequence",
-                    502)
-            available = _cents(acct, "available_cents",
-                               "available_balance_cents")
+                    "Sequence account detail carries no balance "
+                    "object", 502)
+            settled = _int_or_none(balance.get("balanceInCents"))
+            seq = detail.get("updatedAt") or summary.get("updatedAt")
+            if settled is None or settled < 0 \
+                    or not isinstance(seq, str) or not seq:
+                raise Refusal(
+                    "sequence_malformed",
+                    "Sequence account snapshot lacks an integer "
+                    "settled balance or a snapshot sequence", 502)
+            available = _int_or_none(
+                balance.get("availableBalanceInCents"))
             out.append({
                 "account_id": account_id,
-                "label": str(acct.get("label") or acct.get("name") or ""),
+                "label": str(detail.get("name")
+                             or summary.get("name") or ""),
+                "account_type": str(detail.get("type")
+                                    or summary.get("type") or ""),
+                "institution_name": str(
+                    detail.get("institutionName")
+                    or summary.get("institutionName") or ""),
                 "settled_cents": settled,
                 "available_cents": settled if available is None
                                    else available,
@@ -125,16 +133,41 @@ class SequenceAccountReader:
         return out
 
     def list_transactions(self, account_id):
-        """GET /api/v1/accounts/{id}/transactions -> the account's
-        transactions as returned by Sequence (read-only evidence;
-        the mirror posts from balance snapshots, not from
-        individual transactions)."""
-        data = self.client.get_json(
-            f"/api/v1/accounts/{account_id}/transactions")
+        """GET /accounts/{id}/history -> the account's history as
+        returned by Sequence (read-only evidence; the mirror posts
+        from balance snapshots, not from individual history
+        entries). The Platform API has no per-account transactions
+        endpoint; account history is its evidence feed."""
+        data = self.client.get_json(f"/accounts/{account_id}/history")
         if isinstance(data, dict):
-            txns = data.get("transactions")
-            return txns if isinstance(txns, list) else data
+            inner = data.get("data")
+            if isinstance(inner, dict) \
+                    and isinstance(inner.get("items"), list):
+                return inner["items"]
+            return inner if inner is not None else data
         return data
+
+    def list_rules(self):
+        """GET /rules -> validated rule summaries:
+        [{rule_id, name, description, status, is_supported}].
+        Read-only inspection (which rules exist, whether the
+        configured rule is ENABLED); firing a rule lives in the
+        push service, never here."""
+        out = []
+        for rule in self.client.list_rules():
+            if not isinstance(rule, dict) \
+                    or not isinstance(rule.get("id"), str) \
+                    or not rule.get("id"):
+                raise Refusal("sequence_malformed",
+                              "Sequence rule summary lacks an id",
+                              502)
+            out.append({
+                "rule_id": rule["id"],
+                "name": str(rule.get("name") or ""),
+                "description": str(rule.get("description") or ""),
+                "status": str(rule.get("status") or ""),
+                "is_supported": bool(rule.get("isSupported"))})
+        return out
 
 
 class MirrorSync:

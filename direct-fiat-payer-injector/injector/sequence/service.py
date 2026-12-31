@@ -12,16 +12,21 @@ host-configured id and passes only the amount, a destination
 LABEL, and the master key as metadata. No bank account or routing
 number exists anywhere in this module, its tests, or its fixtures.
 
-Status mapping (Sequence run status -> this codebase's status
-vocabulary):
+Status mapping (Sequence Platform execution status -> this
+codebase's status vocabulary). The trigger answers 202 with the
+execution's status; the full enum (OpenAPI RuleExecutionStatus)
+is EXECUTED / PARTIAL / IN_PROGRESS / FAILED / APPROVAL_PENDING
+/ ON_HOLD / APPROVAL_DENIED:
 
-  succeeded / success / completed / complete / executed /
-    transferred / settled                            -> SUCCEEDED (final)
-  failed / failure / error / rejected / cancelled /
-    canceled / declined                              -> FAILED (final)
+  EXECUTED                                           -> SUCCEEDED (final)
+  FAILED / APPROVAL_DENIED                           -> FAILED (final)
+  PARTIAL (some transfers moved, some failed -- NOT a
+    clean failure: money may have partly moved, so it
+    is never reported as a definite failure),
+  IN_PROGRESS / ON_HOLD / APPROVAL_PENDING, and
   anything else (including no status in the trigger
-    response: the trigger was accepted and the run is
-    in flight)                                       -> PENDING
+    response: the trigger was accepted and the
+    execution is in flight)                          -> PENDING
 
 Gates (injector/config.py, all default OFF/false):
   - SEQUENCE_ENABLED is the rail master gate and
@@ -69,10 +74,18 @@ RECORD_FIELDS = ("master_key", "run_id", "amount_cents", "state",
                  "sequence_status", "destination_label",
                  "created_at", "updated_at")
 
-TERMINAL_SUCCESS = {"succeeded", "success", "completed", "complete",
-                    "executed", "transferred", "settled"}
-TERMINAL_FAILED = {"failed", "failure", "error", "rejected",
+TERMINAL_SUCCESS = {"executed",
+                    # legacy words kept for safety; the Platform
+                    # enum's only success status is EXECUTED.
+                    "succeeded", "success", "completed", "complete",
+                    "transferred", "settled"}
+TERMINAL_FAILED = {"failed", "approval_denied",
+                   "failure", "error", "rejected",
                    "cancelled", "canceled", "declined"}
+# Deliberately NOT terminal: "partial" (PARTIAL -- some transfers
+# completed, some failed; the execution is not a clean failure and
+# must stay PENDING for manual review, never a definite FAILED),
+# "in_progress", "on_hold", "approval_pending".
 
 
 def map_status(sequence_status):
@@ -152,13 +165,15 @@ class SequenceRuleService:
 
     # -- trigger ---------------------------------------------------------
     def _trigger_body(self, master_key, amount_cents):
-        """The rule-trigger body. The rule inside Sequence owns the
-        source, the destination and the caps; the body carries only
-        the amount, the destination LABEL and the master key as
-        metadata -- never bank details."""
-        return {"amount_cents": amount_cents,
-                "destination_label": self.cfg.sequence_destination_label,
-                "metadata": {"blaze_master_key": master_key}}
+        """The Platform TriggerRuleRequest body. The rule inside
+        Sequence owns the source, the destination and the caps;
+        per the OpenAPI spec the body carries ONLY executeAmount
+        (the amount, in cents, injected as the execution's
+        TRANSFER_AMOUNT) -- no destination label, no metadata, and
+        never bank details. The destination label stays a local
+        record field, and the master key travels only as the
+        derived Idempotency-Key header."""
+        return {"executeAmount": amount_cents}
 
     def trigger_push(self, record):
         """Trigger the rule for one injection record

@@ -226,21 +226,24 @@ class Config:
     hyperswitch_destination_label: str="Chase ••9804"  # label only
     # Sequence rail + account mirror (Sequence,
     # https://www.getsequence.io -- an API for money movement built
-    # for agents), host-only. PUSH leg: Blaze fires a pre-configured
+    # for agents), host-only. Talks to the VERIFIED Platform API
+    # (base https://api.getsequence.io/platform/v1, Bearer key;
+    # re-pointed 2026-12-31). PUSH leg: Blaze fires a pre-configured
     # Sequence RULE with a manual trigger (POST
-    # /api/v1/rules/{rule_id}/trigger); Sequence executes the rule's
-    # transfer over ACH and enforces the rule's caps server-side.
-    # The rule -- source, destination (the linked Chase ••9804
-    # account) and caps -- lives inside Sequence; this code passes
-    # only an amount, a destination LABEL and the master key, never
-    # bank details. MIRROR: a strictly read-only feed (GET accounts/
-    # balances/transactions only) that records observed settled
+    # /rules/{rule_id}/trigger under the Platform base); Sequence
+    # executes the rule's transfer over ACH and enforces the rule's
+    # caps server-side. The rule -- source, destination (the linked
+    # Chase ••9804 account) and caps -- lives inside Sequence; this
+    # code passes only the amount (the spec's executeAmount) and
+    # the derived Idempotency-Key, never bank details. MIRROR: a
+    # strictly read-only feed (GET account list + per-account
+    # balance detail + history only) that records observed settled
     # balances in the double-entry ledger as settlement evidence;
     # gated separately, and it can never trigger a rule.
     sequence_enabled: bool=False        # Sequence rail master gate
     sequence_push_enabled: bool=False   # Sequence rail may write (trigger rules)
     sequence_mirror_enabled: bool=False  # Sequence account mirror may read + post
-    sequence_base_url: str=""           # default https://api.getsequence.io
+    sequence_base_url: str=""           # default https://api.getsequence.io/platform/v1
                                         # (from_env); simulation or
                                         # another host may override
     sequence_api_key: str=""            # scoped API key (host-only secret)
@@ -382,7 +385,7 @@ class Config:
             sequence_enabled=_bool(os.getenv("SEQUENCE_ENABLED","false")),
             sequence_push_enabled=_bool(os.getenv("SEQUENCE_PUSH_ENABLED","false")),
             sequence_mirror_enabled=_bool(os.getenv("SEQUENCE_MIRROR_ENABLED","false")),
-            sequence_base_url=os.getenv("SEQUENCE_BASE_URL","https://api.getsequence.io").rstrip("/"),
+            sequence_base_url=os.getenv("SEQUENCE_BASE_URL","https://api.getsequence.io/platform/v1").rstrip("/"),
             sequence_api_key=_clean_secret(os.getenv("SEQUENCE_API_KEY","")),
             sequence_rule_id=os.getenv("SEQUENCE_RULE_ID",""),
             sequence_destination_label=os.getenv("SEQUENCE_DESTINATION_LABEL","Chase ••9804"),

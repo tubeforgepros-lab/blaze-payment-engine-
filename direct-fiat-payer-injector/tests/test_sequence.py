@@ -8,10 +8,15 @@ Covered here:
     fields blank;
   - gate-off refusals at every service entry point with zero HTTP
     calls;
-  - the trigger payload shape (amount in cents, destination by
-    LABEL only, the derived Idempotency-Key header, Bearer auth)
-    and idempotent replay returning the original record;
-  - the Sequence -> codebase status mapping;
+  - the trigger payload shape on the VERIFIED Platform API
+    (base https://api.getsequence.io/platform/v1, body =
+    {"executeAmount": cents} per the OpenAPI TriggerRuleRequest,
+    the destination configured inside the rule itself, the derived
+    Idempotency-Key header capped at the spec's 36 chars, Bearer
+    auth, the 202 envelope's data.executionId) and idempotent
+    replay returning the original record;
+  - the Sequence Platform -> codebase status mapping (EXECUTED /
+    FAILED / APPROVAL_DENIED terminal, PARTIAL stays PENDING);
   - failure semantics: definite 4xx -> ProviderDefinite, ambiguous
     outcomes (409 / 429 / 5xx / timeout / malformed) ->
     ProviderAmbiguous -> the orchestrator's UNKNOWN, never resent;
@@ -55,9 +60,13 @@ from injector.sequence import (MirrorSync, SequenceAccountReader,
 from injector.store import InMemoryStore
 
 MASTER = "seq-master-key-001"
-RUN_ID = "run_test_0001"
+# The Platform trigger answers 202 with data.executionId (a uuid);
+# RUN_ID is that execution id in the fixtures below.
+RUN_ID = "9b7f2c1e-0000-4000-8000-000000000001"
 ACCOUNT_ID = "acct_test_1"
+RULE_ID_2 = "rule_test_0002"
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+PLATFORM_BASE = "https://api.getsequence.io/platform/v1"
 
 BANK_FIELD_NAMES = {"account_number", "routing_number",
                     "bank_account_number", "bank_routing_number",
@@ -77,22 +86,91 @@ def all_keys(obj):
     return keys
 
 
-def accounts_payload(settled=100_000, seq="snap-0001",
-                     account_id=ACCOUNT_ID):
-    return [{"id": account_id, "label": "Chase ••9804 (TEST)",
-             "settled_cents": settled, "available_cents": settled,
-             "snapshot_seq": seq}]
+def accounts_payload(settled=100_000, seq="2026-12-31T08:54:51.298Z",
+                     account_id=ACCOUNT_ID, available=None,
+                     name="Meg", account_type="EXTERNAL_ACCOUNT",
+                     institution="Chase"):
+    """One account spec for the fake, shaped after Meg's real
+    Platform accounts (names/types only; test ids, test stamps).
+    The fake renders it as a list summary plus a balance-bearing
+    detail, exactly like the Platform API. A spec without
+    "settled" renders a null balance (balance data unavailable)."""
+    spec = {"id": account_id, "name": name, "type": account_type,
+            "institutionName": institution, "updatedAt": seq}
+    if settled is not None:
+        spec["settled"] = settled
+        spec["available"] = settled if available is None else available
+    return [spec]
+
+
+def _summary(spec):
+    return {"id": spec["id"], "name": spec["name"],
+            "type": spec["type"], "description": None,
+            "externalAccountType":
+                "DEPOSITORY" if spec["type"] == "EXTERNAL_ACCOUNT"
+                else None,
+            "beneficiaryName": "TEST USER",
+            "institutionName": spec["institutionName"],
+            "canBeSource": True, "canBeDestination": True,
+            "backupSourceApproval": None,
+            "backupSourceCapInCents": None, "oneTimeRecipient": False,
+            "linkedAccount": None,
+            "createdAt": "2026-12-31T08:54:36.032Z",
+            "updatedAt": spec["updatedAt"], "deletedAt": None}
+
+
+def _detail(spec):
+    acct = _summary(spec)
+    if "settled" in spec:
+        acct["balance"] = {
+            "balanceInCents": spec["settled"],
+            "availableBalanceInCents": spec["available"],
+            "holdInCents": spec["settled"] - spec["available"],
+            "balanceLastUpdatedAt": spec["updatedAt"],
+            "error": None}
+    else:
+        acct["balance"] = None
+    acct["routingNumber"] = None
+    acct["bankAccountNumber"] = None
+    acct["savingsTargetInCents"] = None
+    return acct
+
+
+def _envelope(data):
+    return {"data": data, "requestId": "req_test_1"}
+
+
+def _page(items):
+    return {"items": items,
+            "pagination": {"page": 1, "pageSize": 10,
+                           "hasNextPage": False}}
+
+
+# Meg's real rule NAMES with test ids (fixtures only).
+RULES_PAYLOAD = [
+    {"id": "rule_test_0001", "name": "Chase Account Saving",
+     "description": "Income -> Chase account pod, 100%",
+     "status": "ENABLED", "isSupported": True,
+     "createdAt": "2026-12-31T08:52:00.000Z",
+     "updatedAt": "2026-12-31T08:52:00.000Z", "deletedAt": None},
+    {"id": RULE_ID_2, "name": "Income Allocation",
+     "description": "Meg -> Income, 100%",
+     "status": "ENABLED", "isSupported": True,
+     "createdAt": "2026-12-31T08:52:00.000Z",
+     "updatedAt": "2026-12-31T08:52:00.000Z", "deletedAt": None}]
 
 
 class FakeSequenceTransport:
-    """Mock Sequence API responses. POST is the rule trigger;
-    GETs serve the account list and per-account transactions.
-    trigger_http forces an HTTP error status on the trigger;
-    raise_on_trigger simulates a network failure."""
+    """Mock Sequence Platform API responses. POST is the rule
+    trigger (202 envelope with data.executionId); GETs serve the
+    account list (summaries), per-account detail (with balance),
+    per-account history, and the rules list -- the verified
+    Platform shapes. trigger_http forces an HTTP error status on
+    the trigger; raise_on_trigger simulates a network failure."""
 
-    def __init__(self, trigger_status="pending", trigger_http=None,
+    def __init__(self, trigger_status="IN_PROGRESS", trigger_http=None,
                  raise_on_trigger=None, malformed_trigger=False,
-                 accounts=None):
+                 accounts=None, rules=None):
         self.calls = []  # (method, url, body_bytes, headers)
         self.trigger_status = trigger_status
         self.trigger_http = trigger_http
@@ -100,6 +178,7 @@ class FakeSequenceTransport:
         self.malformed_trigger = malformed_trigger
         self.accounts = accounts if accounts is not None \
             else accounts_payload()
+        self.rules = rules if rules is not None else RULES_PAYLOAD
 
     def __call__(self, method, url, body, headers, timeout):
         self.calls.append((method, url, body, headers))
@@ -111,14 +190,25 @@ class FakeSequenceTransport:
                     {"error": {"code": "test_error",
                                "message": "test rejection"}})
             if self.malformed_trigger:
-                return 200, json.dumps({"unexpected": True})
-            return 200, json.dumps({"id": RUN_ID,
-                                    "status": self.trigger_status})
-        if url.endswith("/transactions"):
-            return 200, json.dumps(
-                {"transactions": [{"id": "txn_test_1",
-                                   "amount_cents": 500}]})
-        return 200, json.dumps({"accounts": self.accounts})
+                return 202, json.dumps({"unexpected": True})
+            return 202, json.dumps(_envelope(
+                {"executionId": RUN_ID, "status": self.trigger_status,
+                 "holdReason": None}))
+        if url.endswith("/rules"):
+            return 200, json.dumps(_envelope(_page(self.rules)))
+        if url.endswith("/history"):
+            return 200, json.dumps(_envelope(_page(
+                [{"id": "txn_test_1", "amount_cents": 500}])))
+        if url.endswith("/accounts"):
+            return 200, json.dumps(_envelope(
+                _page([_summary(s) for s in self.accounts])))
+        # GET /accounts/{id} -> balance-bearing detail.
+        account_id = url.rsplit("/", 1)[-1]
+        for spec in self.accounts:
+            if spec["id"] == account_id:
+                return 200, json.dumps(_envelope(_detail(spec)))
+        return 404, json.dumps(
+            {"error": {"code": "not_found", "message": "no account"}})
 
     def posts(self):
         return [c for c in self.calls if c[0] == "POST"]
@@ -155,7 +245,7 @@ class FakeHyperswitchTransport:
 
 def seq_cfg(**over):
     base = dict(sequence_enabled=True, sequence_push_enabled=True,
-                sequence_base_url="https://api.getsequence.io",
+                sequence_base_url=PLATFORM_BASE,
                 sequence_api_key="test-api-key",
                 sequence_rule_id="rule_test_0001",
                 sequence_destination_label="Chase ••9804 (TEST)")
@@ -211,7 +301,7 @@ class SequenceConfigTests(SocketGuard):
         self.assertTrue(cfg.sequence_push_enabled)
         self.assertTrue(cfg.sequence_mirror_enabled)
         self.assertEqual(cfg.sequence_base_url,
-                         "https://api.getsequence.io")
+                         "https://api.getsequence.io/platform/v1")
         self.assertTrue(sequence_configured(cfg))
 
     def test_health_reports_the_gates(self):
@@ -261,24 +351,27 @@ class SequenceTriggerTests(SocketGuard):
         rec = svc.trigger_push({"idempotency_key": MASTER,
                                 "amount_cents": 2500})
         self.assertEqual(rec["state"], "PENDING")
-        self.assertEqual(rec["sequence_status"], "pending")
+        self.assertEqual(rec["sequence_status"], "IN_PROGRESS")
         self.assertEqual(rec["run_id"], RUN_ID)
         self.assertEqual(rec["destination_label"], "Chase ••9804 (TEST)")
         self.assertEqual(len(transport.posts()), 1)
         method, url, body, headers = transport.posts()[0]
         self.assertEqual(
-            url, "https://api.getsequence.io/api/v1/rules/"
+            url, "https://api.getsequence.io/platform/v1/rules/"
                  "rule_test_0001/trigger")
         self.assertEqual(headers["Authorization"], "Bearer test-api-key")
+        # The spec caps Idempotency-Key at 36 chars; the header is
+        # the derived leg key truncated to that cap (still a stable
+        # function of the master key).
         self.assertEqual(headers["Idempotency-Key"],
-                         derive_key(MASTER, "sequence-rule-trigger"))
+                         derive_key(MASTER, "sequence-rule-trigger")[:36])
+        self.assertLessEqual(len(headers["Idempotency-Key"]), 36)
         parsed = json.loads(body)
-        self.assertEqual(parsed["amount_cents"], 2500)
-        self.assertEqual(parsed["destination_label"],
-                         "Chase ••9804 (TEST)")
-        self.assertEqual(parsed["metadata"]["blaze_master_key"], MASTER)
-        # Destination by label only -- never bank details, anywhere
+        # The Platform TriggerRuleRequest carries ONLY the amount,
+        # as executeAmount. The destination lives inside the rule;
+        # no label, no metadata, and never bank details, anywhere
         # in the body, at any depth.
+        self.assertEqual(parsed, {"executeAmount": 2500})
         self.assertFalse(all_keys(parsed) & BANK_FIELD_NAMES)
         self.assertIn("sequence_rule_triggered",
                       [a["event"] for a in store.audits])
@@ -300,25 +393,39 @@ class SequenceTriggerTests(SocketGuard):
 
     def test_trigger_synchronous_terminal_states(self):
         svc = seq_service(seq_cfg(), FakeSequenceTransport(
-            trigger_status="completed"))
+            trigger_status="EXECUTED"))
         rec = svc.trigger_push({"idempotency_key": MASTER,
                                 "amount_cents": 100})
         self.assertEqual(rec["state"], "SUCCEEDED")
-        svc2 = seq_service(seq_cfg(), FakeSequenceTransport(
-            trigger_status="failed"))
-        rec2 = svc2.trigger_push({"idempotency_key": MASTER,
+        for status in ("FAILED", "APPROVAL_DENIED"):
+            svc2 = seq_service(seq_cfg(), FakeSequenceTransport(
+                trigger_status=status))
+            rec2 = svc2.trigger_push({"idempotency_key": MASTER,
+                                      "amount_cents": 100})
+            self.assertEqual(rec2["state"], "FAILED", status)
+        # PARTIAL moved some money and failed some: never a clean
+        # FAILED -- it stays PENDING for manual review.
+        svc3 = seq_service(seq_cfg(), FakeSequenceTransport(
+            trigger_status="PARTIAL"))
+        rec3 = svc3.trigger_push({"idempotency_key": MASTER,
                                   "amount_cents": 100})
-        self.assertEqual(rec2["state"], "FAILED")
+        self.assertEqual(rec3["state"], "PENDING")
 
     def test_status_mapping(self):
+        # The Platform RuleExecutionStatus enum.
+        self.assertEqual(map_status("EXECUTED"), "SUCCEEDED")
+        for s in ("FAILED", "APPROVAL_DENIED"):
+            self.assertEqual(map_status(s), "FAILED", s)
+        for s in ("PARTIAL", "IN_PROGRESS", "ON_HOLD",
+                  "APPROVAL_PENDING", "", None):
+            self.assertEqual(map_status(s), "PENDING", s)
+        # Legacy words still map as before.
         for s in ("succeeded", "success", "completed", "complete",
                   "executed", "transferred", "settled"):
             self.assertEqual(map_status(s), "SUCCEEDED", s)
         for s in ("failed", "failure", "error", "rejected",
                   "cancelled", "canceled", "declined"):
             self.assertEqual(map_status(s), "FAILED", s)
-        for s in ("pending", "processing", "queued", "", None):
-            self.assertEqual(map_status(s), "PENDING", s)
 
 
 class SequenceFailureTests(SocketGuard):
@@ -501,7 +608,7 @@ class SequenceRouterTests(SocketGuard):
 
 def mirror_cfg(**over):
     base = dict(sequence_mirror_enabled=True,
-                sequence_base_url="https://api.getsequence.io",
+                sequence_base_url=PLATFORM_BASE,
                 sequence_api_key="test-api-key",
                 ledger_enabled=True)
     base.update(over)
@@ -551,7 +658,7 @@ class SequenceMirrorTests(SocketGuard):
         e = entries[0]
         self.assertEqual(e["posting_type"], "replenishment")
         self.assertEqual(e["master_key"],
-                         f"sequence-mirror:{ACCOUNT_ID}:snap-0001")
+                         f"sequence-mirror:{ACCOUNT_ID}:2026-12-31T08:54:51.298Z")
         debits = sum(p["debit_cents"] for p in e["postings"])
         credits = sum(p["credit_cents"] for p in e["postings"])
         self.assertEqual(debits, credits)
@@ -613,8 +720,11 @@ class SequenceMirrorTests(SocketGuard):
         self.assertEqual(led.balance("money_account"), 100_000)
 
     def test_malformed_snapshot_refused(self):
+        # The Platform detail for this account carries a null
+        # balance (balance data unavailable): no integer settled
+        # balance exists to mirror, so the sync refuses.
         transport = FakeSequenceTransport(
-            accounts=[{"id": ACCOUNT_ID, "settled_cents": 100}])
+            accounts=accounts_payload(settled=None))
         sync, led = mirror_sync(mirror_cfg(), transport)
         with self.assertRaises(Refusal) as c:
             sync.sync_once()
@@ -641,6 +751,74 @@ class SequenceMirrorTests(SocketGuard):
         src = (ROOT / "injector" / "sequence" / "mirror.py").read_text()
         self.assertNotIn("/trigger", src)
         self.assertNotIn('"POST"', src)
+
+
+class SequencePlatformReadTests(SocketGuard):
+    """The verified Platform read shapes: account summaries carry
+    no balance, the balance lives on the per-account detail, and
+    the rules list parses into validated summaries. Fixtures use
+    Meg's real account/rule NAMES and types with test ids only."""
+
+    def _reader(self, transport):
+        cfg = mirror_cfg()
+        return SequenceAccountReader(
+            cfg, client=SequenceClient(cfg, transport=transport))
+
+    def test_rules_list_parsing(self):
+        transport = FakeSequenceTransport()
+        rules = self._reader(transport).list_rules()
+        self.assertEqual([r["name"] for r in rules],
+                         ["Chase Account Saving", "Income Allocation"])
+        self.assertTrue(all(r["status"] == "ENABLED" for r in rules))
+        self.assertTrue(all(r["is_supported"] for r in rules))
+        self.assertEqual(rules[0]["rule_id"], "rule_test_0001")
+        # A read-only GET, nothing else.
+        self.assertEqual(len(transport.calls), 1)
+        self.assertEqual(transport.calls[0][0], "GET")
+        self.assertTrue(transport.calls[0][1].endswith("/rules"))
+
+    def test_account_snapshots_parse_platform_balance(self):
+        specs = accounts_payload(
+            settled=25_000, available=20_000,
+            seq="2026-12-31T08:51:47.867Z", account_id="acct_test_income",
+            name="Income", account_type="INCOME_SOURCE",
+            institution="Thread Bank")
+        specs += accounts_payload(
+            settled=100_000, seq="2026-12-31T08:54:51.298Z")
+        transport = FakeSequenceTransport(accounts=specs)
+        accounts = self._reader(transport).list_accounts()
+        self.assertEqual(len(accounts), 2)
+        income, meg = accounts
+        # settled = balanceInCents; available keeps its own value
+        # (balanceInCents == available + hold on the Platform).
+        self.assertEqual(income["settled_cents"], 25_000)
+        self.assertEqual(income["available_cents"], 20_000)
+        self.assertEqual(income["account_type"], "INCOME_SOURCE")
+        self.assertEqual(income["institution_name"], "Thread Bank")
+        self.assertEqual(income["snapshot_seq"],
+                         "2026-12-31T08:51:47.867Z")
+        self.assertEqual(meg["label"], "Meg")
+        self.assertEqual(meg["settled_cents"], 100_000)
+        self.assertEqual(meg["available_cents"], 100_000)
+        # One list GET + one detail GET per account; all reads.
+        self.assertTrue(all(c[0] == "GET" for c in transport.calls))
+        self.assertEqual(len(transport.calls), 3)
+
+    def test_client_trigger_uses_platform_rule_path(self):
+        # The client alone, no service: the write goes to the
+        # Platform base + /rules/{id}/trigger and the execution id
+        # comes out of the 202 envelope's data.
+        transport = FakeSequenceTransport()
+        client = SequenceClient(seq_cfg(), transport=transport)
+        run = client.trigger_rule({"executeAmount": 500},
+                                  idempotency_key="k" * 40)
+        self.assertEqual(run["id"], RUN_ID)
+        self.assertEqual(run["executionId"], RUN_ID)
+        self.assertEqual(run["status"], "IN_PROGRESS")
+        method, url, body, headers = transport.posts()[0]
+        self.assertEqual(url, PLATFORM_BASE
+                         + "/rules/rule_test_0001/trigger")
+        self.assertEqual(headers["Idempotency-Key"], "k" * 36)
 
 
 class SequenceMoneyAccountTests(SocketGuard):

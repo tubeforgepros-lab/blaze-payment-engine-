@@ -6,7 +6,8 @@ route through Sequence:
 
     orchestrator push -> SequenceRailAdapter.push()
                       -> SequenceRuleService.trigger_push()
-                      -> POST /api/v1/rules/{rule_id}/trigger
+                      -> POST /rules/{rule_id}/trigger
+                         (Sequence Platform API base)
                       -> Sequence executes the rule's ACH transfer
                          to the linked Chase ••9804 account.
 

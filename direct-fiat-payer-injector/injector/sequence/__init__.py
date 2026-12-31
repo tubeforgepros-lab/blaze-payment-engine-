@@ -6,18 +6,21 @@ the two ways Meg directed (2026-12-30):
 
   - injector/sequence/client.py + service.py + adapter.py: the
     PUSH rail. Blaze fires a pre-configured Sequence rule with a
-    MANUAL trigger (POST /api/v1/rules/{rule_id}/trigger) -- the
-    push happens on demand when the injector calls it, never
-    waiting for an incoming-funds event. Sequence executes the
-    rule's transfer over ACH to the linked Chase ••9804 account
-    and enforces the rule's caps server-side. The destination is
-    configured inside the rule; this package sends a label only,
-    never bank details.
+    MANUAL trigger (POST /rules/{rule_id}/trigger on the verified
+    Platform API, base https://api.getsequence.io/platform/v1,
+    Bearer key) -- the push happens on demand when the injector
+    calls it, never waiting for an incoming-funds event. Sequence
+    executes the rule's transfer over ACH to the linked
+    Chase ••9804 account and enforces the rule's caps server-side.
+    The destination is configured inside the rule; this package
+    sends only the spec's executeAmount and the derived
+    Idempotency-Key, never bank details.
   - injector/sequence/mirror.py: the READ-ONLY account mirror.
-    SequenceAccountReader issues GET requests only (accounts,
-    balances, transactions -- never the trigger endpoint), and
-    MirrorSync records each observed settled balance snapshot in
-    the double-entry ledger as settlement evidence through
+    SequenceAccountReader issues GET requests only (account list,
+    per-account balance detail, account history, rule list --
+    never the trigger endpoint), and MirrorSync records each
+    observed settled balance snapshot in the double-entry ledger
+    as settlement evidence through
     Ledger.record_mirror_replenishment() (Dr blaze_pool /
     Cr money_account -- the "Money Account", the dedicated
     Sequence money-ledger account in the chart), idempotent per
@@ -26,9 +29,11 @@ the two ways Meg directed (2026-12-30):
 
 Until Meg enables them, SEQUENCE_ENABLED, SEQUENCE_PUSH_ENABLED
 and SEQUENCE_MIRROR_ENABLED all stay off and this package makes no
-calls at all. There is a free Sequence simulation mode; no live
-account, key, or rule id exists in this package, its tests, or its
-fixtures.
+calls at all. The Platform trigger also supports a simulation
+(dry-run) mode, unused here. No live account, key, or rule id
+exists in this package, its tests, or its fixtures; account and
+rule NAMES in the tests mirror Meg's real Sequence setup, with
+test ids only.
 """
 from .adapter import SequenceRailAdapter
 from .client import SequenceClient

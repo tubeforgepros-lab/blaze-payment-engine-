@@ -1,4 +1,4 @@
-"""HTTP client for the Sequence API.
+"""HTTP client for the Sequence Platform API.
 
 Sequence (https://www.getsequence.io) is an API for money
 movement built for agents: the account holder describes how money
@@ -8,27 +8,71 @@ banking rails (external transfers run over ACH) and enforces the
 rule's caps server-side. Sequence is the execution layer, not the
 brain and not the bank (see the README's Sequence section).
 
+This client targets the VERIFIED Platform API (re-pointed
+2026-12-31 from the earlier unverified /api/v1 surface, after a
+live read-only verification against Meg's real account):
+
+  - Base URL: https://api.getsequence.io/platform/v1
+    (SEQUENCE_BASE_URL host config; the path layout below is
+    relative to that base).
+  - Auth: a scoped API key in the Authorization header
+    ("Bearer <key>"); the key is host-only config
+    (SEQUENCE_API_KEY) and never appears in code, logs, or
+    responses.
+  - Every response wraps its payload in an envelope:
+    {"data": ..., "requestId": ...}. List endpoints return
+    data = {"items": [...], "pagination": {...}}.
+
 Endpoints used:
 
-  - POST /api/v1/rules/{rule_id}/trigger
-                           fire one rule NOW (a MANUAL trigger).
+  - POST /rules/{rule_id}/trigger
+                           fire one rule NOW (a manual trigger).
                            This rail never waits for an
                            incoming-funds event: the push happens
                            when the injector calls the trigger.
-                           The Idempotency-Key header carries the
-                           caller's stable key, derived from the
-                           master key, so a replayed trigger is the
-                           same Sequence operation.
-  - GET  /api/v1/accounts, GET /api/v1/accounts/{id}/transactions
-                           READ-ONLY account mirror reads (used by
-                           injector/sequence/mirror.py only).
+                           Per the public OpenAPI spec
+                           (GET /platform/openapi.json), the
+                           request body is a TriggerRuleRequest:
+                           {"executeAmount": <cents>} injects the
+                           amount as the execution's
+                           TRANSFER_AMOUNT; the rule's own actions
+                           decide what actually moves. Success is
+                           202 with data = {"executionId",
+                           "status", "holdReason"}; execution
+                           statuses are EXECUTED / PARTIAL /
+                           IN_PROGRESS / FAILED / APPROVAL_PENDING
+                           / ON_HOLD / APPROVAL_DENIED. The
+                           Idempotency-Key header (spec: at most
+                           36 chars, returned as the original
+                           response when replayed within 24 hours)
+                           carries the caller's stable key, derived
+                           from the master key, so a replayed
+                           trigger is the same Sequence operation.
+                           A 400 with IDEMPOTENCY_KEY_MISMATCH and
+                           the other definite 4xx are rejections; a
+                           409 means an execution with the same key
+                           is still in flight (ambiguous here,
+                           never blindly resent).
+  - GET  /accounts       account summaries (no balances).
+    GET  /accounts/{id}  one account WITH its balance object:
+                           balance = {"balanceInCents",
+                           "availableBalanceInCents",
+                           "holdInCents", ...} (balanceInCents
+                           can be null when balance data is in an
+                           error state -- the mirror refuses such
+                           a snapshot rather than guessing).
+    GET  /accounts/{id}/history
+                           READ-ONLY account history (evidence).
+    GET  /rules          rule summaries: {"id", "name",
+                           "description", "status" ("ENABLED" /
+                           "DISABLED"), "isSupported", ...}.
+                           Reads used by injector/sequence/
+                           mirror.py only, plus rule inspection.
 
-Authentication is a scoped API key in the Authorization header
-("Bearer <key>"); the key is host-only config (SEQUENCE_API_KEY)
-and never appears in code, logs, or responses. The destination is
-configured INSIDE the Sequence rule (the linked Chase ••9804
-account); this client sends no bank account or routing number in
-any request -- the destination travels as a label only.
+The destination is configured INSIDE the Sequence rule (the
+linked Chase account); this client sends no bank account or
+routing number in any request -- the Platform API only ever
+returns those masked, and nothing here reads them.
 
 Failure semantics match injector/hyperswitch/client.py and
 injector/straddle.py: a definite 4xx on a write is
@@ -44,12 +88,13 @@ from ..errors import ProviderAmbiguous, ProviderDefinite, Refusal
 
 REJECTED_HTTP = {400, 401, 403, 404, 422}
 
-# Response fields that can carry the trigger run's identifier. The
-# run id is the provider transaction id the adapter reports; a
+# Response fields that can carry the trigger execution's
+# identifier. On the Platform API the id is data.executionId;
+# trigger_rule() normalizes it into every alias below, and a
 # success body without one is malformed evidence (ambiguous on a
 # write: the trigger may have fired).
-RUN_ID_FIELDS = ("id", "run_id", "rule_run_id", "execution_id",
-                 "transfer_id")
+RUN_ID_FIELDS = ("executionId", "execution_id", "id", "run_id",
+                 "rule_run_id", "transfer_id")
 
 
 def _default_transport(method, url, body, headers, timeout):
@@ -81,6 +126,31 @@ def _error_text(text):
         if isinstance(data.get("message"), str):
             return data["message"][:200]
     return text[:200]
+
+
+def _envelope_data(text, what):
+    """Unwrap the Platform envelope {"data": ..., "requestId": ...}
+    for a READ. A malformed read is a Refusal before any write."""
+    try:
+        data = json.loads(text)
+    except Exception:
+        raise Refusal("sequence_malformed",
+                      f"Malformed Sequence {what} response", 502)
+    if not isinstance(data, dict) or "data" not in data:
+        raise Refusal("sequence_malformed",
+                      f"Sequence {what} response carries no data "
+                      f"envelope", 502)
+    return data["data"]
+
+
+def _items(text, what):
+    data = _envelope_data(text, what)
+    if not isinstance(data, dict) \
+            or not isinstance(data.get("items"), list):
+        raise Refusal("sequence_malformed",
+                      f"Sequence {what} response carries no item "
+                      f"list", 502)
+    return data["items"]
 
 
 class SequenceClient:
@@ -127,32 +197,45 @@ class SequenceClient:
 
     # -- rule trigger (the write) ---------------------------------------
     def trigger_rule(self, body, *, idempotency_key):
-        """POST /api/v1/rules/{rule_id}/trigger. Returns the
-        validated run object. The Idempotency-Key header carries the
+        """POST /rules/{rule_id}/trigger on the Platform base.
+        Returns the run object normalized to
+        {"id", "execution_id", "executionId", "status"} from the
+        202 envelope's data. The Idempotency-Key header carries the
         stable derived leg key, so a replayed trigger is the same
-        Sequence operation, never a second rule firing."""
+        Sequence operation, never a second rule firing. The spec
+        caps the header at 36 characters while core.derive_key
+        returns 50, so the header carries the derived key's first
+        36 characters -- still a stable, deterministic function of
+        the master key."""
         text = self._call(
-            "POST", f"/api/v1/rules/{self.cfg.sequence_rule_id}/trigger",
-            body=body, write=True, idempotency_key=idempotency_key)
+            "POST", f"/rules/{self.cfg.sequence_rule_id}/trigger",
+            body=body, write=True,
+            idempotency_key=idempotency_key[:36])
         try:
-            data = json.loads(text)
+            payload = json.loads(text)
         except Exception:
             raise ProviderAmbiguous(
                 "Malformed Sequence trigger response")
-        run_id = None
-        if isinstance(data, dict):
-            for field in RUN_ID_FIELDS:
-                if isinstance(data.get(field), str) and data[field]:
-                    run_id = data[field]
-                    break
-        if run_id is None:
+        data = payload.get("data") if isinstance(payload, dict) \
+            else None
+        if not isinstance(data, dict):
             raise ProviderAmbiguous(
-                "Malformed Sequence trigger evidence: no run id")
-        return data
+                "Malformed Sequence trigger evidence: no data "
+                "envelope")
+        execution_id = data.get("executionId")
+        if not isinstance(execution_id, str) or not execution_id:
+            raise ProviderAmbiguous(
+                "Malformed Sequence trigger evidence: no execution "
+                "id")
+        status = data.get("status")
+        return {"id": execution_id,
+                "execution_id": execution_id,
+                "executionId": execution_id,
+                "status": status if isinstance(status, str) else ""}
 
-    # -- reads (mirror only) ---------------------------------------------
+    # -- reads (mirror + inspection) --------------------------------------
     def get_json(self, path):
-        """GET one Sequence API path and return the parsed JSON.
+        """GET one Platform API path and return the parsed JSON.
         Read-only; a failure is a Refusal before any write."""
         text = self._call("GET", path)
         try:
@@ -160,3 +243,30 @@ class SequenceClient:
         except Exception:
             raise Refusal("sequence_malformed",
                           "Malformed Sequence read response", 502)
+
+    def list_account_summaries(self):
+        """GET /accounts -> the raw account summary dicts
+        (id, name, type, institutionName, beneficiaryName,
+        canBeSource, canBeDestination, externalAccountType,
+        createdAt, updatedAt). Summaries carry NO balance; use
+        get_account() for the balance-bearing detail."""
+        return _items(self._call("GET", "/accounts"), "accounts")
+
+    def get_account(self, account_id):
+        """GET /accounts/{id} -> the full account dict, including
+        its balance object ({"balanceInCents",
+        "availableBalanceInCents", "holdInCents", ...}) or a null
+        balance when Sequence has no balance data for it."""
+        data = _envelope_data(
+            self._call("GET", f"/accounts/{account_id}"), "account")
+        if not isinstance(data, dict):
+            raise Refusal("sequence_malformed",
+                          "Sequence account response is not an "
+                          "object", 502)
+        return data
+
+    def list_rules(self):
+        """GET /rules -> the raw rule summary dicts (id, name,
+        description, status, isSupported, createdAt, updatedAt).
+        Read-only inspection; triggering stays in trigger_rule()."""
+        return _items(self._call("GET", "/rules"), "rules")
