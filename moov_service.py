@@ -65,6 +65,8 @@ def account_status(pool_id: str = "pool_01") -> dict:
                         p for p in [individual.get("name", {}).get("firstName"), individual.get("name", {}).get("lastName")] if p
                     ) or None,
                     "verification_status": (acct.get("verification") or {}).get("verificationStatus"),
+                    "mode_fields": {k: acct.get(k) for k in ("mode", "testMode", "status", "environment", "foreignID") if k in acct},
+                    "top_level_keys": sorted(acct.keys()),
                     "capabilities": [
                         c.get("capability") for c in (acct.get("capabilities") or []) if c.get("status") == "enabled"
                     ],
