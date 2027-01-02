@@ -107,6 +107,7 @@ def list_payment_methods(pool_id: str = "pool_01") -> dict:
                 methods.append({
                     "payment_method_id": p.get("paymentMethodID"),
                     "type": p.get("paymentMethodType"),
+                    "wallet_id": (p.get("moovWallet") or {}).get("walletID"),
                     "bank_name": bank.get("bankName"),
                     "bank_last4": bank.get("lastFourAccountNumber"),
                     "bank_status": bank.get("status"),
@@ -270,5 +271,5 @@ def create_moov_payment_link(
     with httpx.Client(base_url=MOOV_API_BASE, auth=(pub, sec), headers=headers, timeout=20.0) as client:
         resp = client.post(f"/accounts/{partner_id}/payment-links", json=payload)
         if resp.status_code >= 400:
-            raise RuntimeError(f"Moov payment-link error {resp.status_code}: {resp.text}")
+            raise RuntimeError(f"Moov payment-link error {resp.status_code}: {resp.text} [partner={partner_id} merchant_pm={merchant_pm_id} wallet={wallet.get('walletID')}]")
         return resp.json()
