@@ -565,6 +565,7 @@ async def hosted_dashboard():
       <button type="button" onclick="createMoovPaymentLink()" style="background:#8957e5;color:#fff;border:none;padding:8px 14px;border-radius:6px;cursor:pointer;">Create Payment Link (Card)</button>
       <button type="button" onclick="fundMoovWallet()" style="background:#1f6feb;color:#fff;border:none;padding:8px 14px;border-radius:6px;cursor:pointer;">Fund Moov Wallet (ACH)</button>
       <button type="button" onclick="executeMoovPayout()" style="background:#238636;color:#fff;border:none;padding:8px 14px;border-radius:6px;cursor:pointer;">Execute Moov Payout</button>
+      <button type="button" onclick="executeNativeLedgerSourcePayout()" style="background:#d29922;color:#0d1117;font-weight:700;border:none;padding:8px 14px;border-radius:6px;cursor:pointer;">Native Ledger Source Payout (JIT)</button>
     </div>
     <pre id="moov-payout-log" style="margin-top:12px;">Ready.</pre>
   </section>
@@ -630,6 +631,29 @@ async def hosted_dashboard():
       log.textContent = `Initiating $${{amount.toFixed(2)}} ACH pull into Moov wallet...`;
       try {{
         const res = await fetch('/v1/moov/fund', {{
+          method: 'POST',
+          headers: {{ 'Content-Type': 'application/json', ...(apiKey ? {{ 'X-API-Key': apiKey }} : {{}}) }},
+          body: JSON.stringify({{ job_id: jobId, amount, pool_id: poolId, description }})
+        }});
+        const d = await res.json();
+        log.textContent = JSON.stringify({{ http_status: res.status, ...d }}, null, 2);
+        refreshMoovBalance();
+      }} catch (e) {{
+        log.textContent = `Error: ${{e.message}}`;
+      }}
+    }}
+    
+    async function executeNativeLedgerSourcePayout() {{
+      const log = document.getElementById('moov-payout-log');
+      const poolId = document.getElementById('moov-pool-id').value.trim() || 'pool_01';
+      const jobId = document.getElementById('moov-job-id').value.trim() || (crypto.randomUUID ? crypto.randomUUID() : 'jit_' + Date.now());
+      const amount = parseFloat(document.getElementById('moov-amount').value);
+      const description = document.getElementById('moov-desc').value.trim() || 'Native Ledger JIT Source Payout';
+      const keyInput = document.querySelector('input[type="password"], input[id*="key" i]');
+      const apiKey = (keyInput && keyInput.value.trim()) || localStorage.getItem('blaze_api_key') || '';
+      log.textContent = `Authorizing $${{amount.toFixed(2)}} from native_ledger (${{poolId}}) -> JIT Leg 1 Pull...`;
+      try {{
+        const res = await fetch('/v1/native-ledger/source-payout', {{
           method: 'POST',
           headers: {{ 'Content-Type': 'application/json', ...(apiKey ? {{ 'X-API-Key': apiKey }} : {{}}) }},
           body: JSON.stringify({{ job_id: jobId, amount, pool_id: poolId, description }})
