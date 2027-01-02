@@ -585,6 +585,14 @@ async def create_moov_ledger_payout(req: MoovPayoutRequest, request: Request):
 
         amount_cents = int(round(req.amount * 100))
 
+        import db as _db
+        from init_ledgers import setup_database as _setup_db
+        try:
+            with get_db_connection() as _chk:
+                _chk.cursor().execute("SELECT 1 FROM native_ledger LIMIT 1")
+        except Exception:
+            _setup_db(_db.SQLITE_PATH)
+
         with get_db_connection() as conn:
             cur = conn.cursor()
             cur.execute(q("SELECT balance FROM native_ledger WHERE account_id = ?"), (req.pool_id,))
