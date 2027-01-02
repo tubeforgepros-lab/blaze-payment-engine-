@@ -1285,3 +1285,94 @@ async def moov_webhook(request: Request):
                                     print(f"AUTO_PAYOUT: native_ledger balance insufficient for {payout_job}, skipping")
 
     return {"received": True}
+
+
+# --- HYPERSWITCH CARD PAYMENT ROUTES ---
+# Hyperswitch (juspay/hyperswitch) is the card-routing source for Blaze.
+# It runs as its own service; these routes are a thin, key-gated client.
+# The integration is flag-off by default (HYPERSWITCH_ENABLED): while the
+# flag is off, payment routes return 503 and no card traffic moves.
+# Moov, Plaid, JPM and the native ledger are untouched by this section.
+
+import hyperswitch_service
+
+
+class HyperswitchPaymentRequest(BaseModel):
+    payment_id: str | None = Field(default=None, max_length=128)
+    amount_cents: int = Field(gt=0, le=100_000_000)
+    currency: str = Field(default="USD", min_length=3, max_length=3)
+    description: str | None = Field(default=None, max_length=255)
+    return_url: str | None = Field(default=None, max_length=1024)
+    customer_id: str | None = Field(default=None, max_length=128)
+    confirm: bool = False
+    payment_method: str | None = Field(default=None, max_length=64)
+    payment_method_data: dict | None = None
+    metadata: dict | None = None
+
+
+class HyperswitchRefundRequest(BaseModel):
+    payment_id: str = Field(min_length=1, max_length=128)
+    amount_cents: int | None = Field(default=None, gt=0, le=100_000_000)
+    refund_id: str | None = Field(default=None, max_length=128)
+    metadata: dict | None = None
+
+
+def _hyperswitch_http_error(exc: hyperswitch_service.HyperswitchServiceError) -> HTTPException:
+    return HTTPException(
+        status_code=exc.status, detail={"code": exc.code, "message": exc.message}
+    )
+
+
+@app.get("/v1/hyperswitch/health")
+async def hyperswitch_health(x_api_key: str | None = Header(default=None)):
+    require_api_key(x_api_key)
+    return hyperswitch_service.healthcheck()
+
+
+@app.post("/v1/hyperswitch/payments")
+async def create_hyperswitch_payment(
+    payload: HyperswitchPaymentRequest, x_api_key: str | None = Header(default=None)
+):
+    require_api_key(x_api_key)
+    try:
+        return hyperswitch_service.create_payment(
+            amount_cents=payload.amount_cents,
+            currency=payload.currency,
+            payment_id=payload.payment_id,
+            description=payload.description,
+            return_url=payload.return_url,
+            customer_id=payload.customer_id,
+            confirm=payload.confirm,
+            payment_method=payload.payment_method,
+            payment_method_data=payload.payment_method_data,
+            metadata=payload.metadata,
+        )
+    except hyperswitch_service.HyperswitchServiceError as exc:
+        raise _hyperswitch_http_error(exc)
+
+
+@app.get("/v1/hyperswitch/payments/{payment_id}")
+async def get_hyperswitch_payment(
+    payment_id: str, x_api_key: str | None = Header(default=None)
+):
+    require_api_key(x_api_key)
+    try:
+        return hyperswitch_service.get_payment(payment_id)
+    except hyperswitch_service.HyperswitchServiceError as exc:
+        raise _hyperswitch_http_error(exc)
+
+
+@app.post("/v1/hyperswitch/refunds")
+async def create_hyperswitch_refund(
+    payload: HyperswitchRefundRequest, x_api_key: str | None = Header(default=None)
+):
+    require_api_key(x_api_key)
+    try:
+        return hyperswitch_service.create_refund(
+            payment_id=payload.payment_id,
+            amount_cents=payload.amount_cents,
+            refund_id=payload.refund_id,
+            metadata=payload.metadata,
+        )
+    except hyperswitch_service.HyperswitchServiceError as exc:
+        raise _hyperswitch_http_error(exc)

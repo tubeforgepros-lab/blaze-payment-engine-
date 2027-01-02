@@ -115,6 +115,49 @@ curl -s -X POST https://<host>/v1/payments/onboard-and-payout \
 | `STRIPE_RATE_LIMITED` | Too many requests | Retry after backoff. |
 | `STRIPE_IDEMPOTENCY_CONFLICT` | Key reused with different params | Use a unique `agent_job_id`. |
 
+## Hyperswitch (card routing)
+
+Blaze uses [Hyperswitch](https://github.com/juspay/hyperswitch) (Apache-2.0)
+as the open-source routing layer for **card payments only**. Hyperswitch
+runs as its own service (Rust, with its own Postgres + Redis); Blaze calls
+it over HTTPS from `hyperswitch_service.py`. Moov, Plaid, JPM and the
+native ledger are not routed through Hyperswitch and are unchanged.
+
+- Stripe is configured as the first connector *inside* Hyperswitch, so the
+  existing card flow gains routing/fallback to a second PSP later without
+  changing Blaze's callers.
+- The integration is **flag-off by default** (`HYPERSWITCH_ENABLED=false`).
+  While off, the payment routes below return `503 HYPERSWITCH_DISABLED`
+  and no network call is made.
+- Idempotency: Hyperswitch does not dedupe on an `Idempotency-Key` header.
+  Retries of `POST /v1/hyperswitch/payments` MUST reuse the same
+  `payment_id` to avoid a double charge.
+
+| Variable | Purpose | Notes |
+| --- | --- | --- |
+| `HYPERSWITCH_ENABLED` | Master flag for the card-routing routes | Defaults to `false`. |
+| `HYPERSWITCH_BASE_URL` | Base URL of the Hyperswitch Router service | Defaults to `http://localhost:8080`. |
+| `HYPERSWITCH_API_KEY` | Merchant secret API key for Hyperswitch | Sent in the `api-key` header, server-side only. |
+| `HYPERSWITCH_PROFILE_ID` | Business profile to route under | Optional; sent as `profile_id` on payment create. |
+
+Routes (all require `X-API-Key`, same as the other Blaze routes):
+
+| Route | Purpose |
+| --- | --- |
+| `GET /v1/hyperswitch/health` | Reports enabled/configured state and Router `/health` round-trip. Never reports healthy while disabled or unconfigured. |
+| `POST /v1/hyperswitch/payments` | Create a payment (`amount_cents` in minor units, `payment_id` optional). |
+| `GET /v1/hyperswitch/payments/{payment_id}` | Retrieve a payment. |
+| `POST /v1/hyperswitch/refunds` | Create a refund for a payment. |
+
+Error codes: `HYPERSWITCH_DISABLED`, `HYPERSWITCH_NOT_CONFIGURED`,
+`HYPERSWITCH_UNREACHABLE`, `HYPERSWITCH_TIMEOUT`,
+`HYPERSWITCH_INVALID_AMOUNT`, plus Hyperswitch's own error codes passed
+through on upstream 4xx responses.
+
+`tests/test_hyperswitch.py` covers the flag-off safety property, the
+not-configured state, request shape, upstream error mapping, and the
+routes with mocked network calls.
+
 ## Tests
 
 `tests/test_integrations.py` covers the flow with mocked providers:
