@@ -220,20 +220,38 @@ def create_moov_payment_link(
     # connected account's ID returned 403. The partner ID is read from the
     # wallet object itself (partnerAccountID). Docs: Moov quick start,
     # "Create a payment link" (POST /accounts/{partnerAccountID}/payment-links).
-    partner_id = None
+    wallet = {}
     try:
-        partner_id = get_moov_wallet_balance(pool_id).get("partnerAccountID")
+        wallet = get_moov_wallet_balance(pool_id)
     except Exception:  # noqa: BLE001
-        partner_id = None
-    if not partner_id:
-        partner_id = binding["account_id"]
+        wallet = {}
+    partner_id = wallet.get("partnerAccountID") or binding["account_id"]
+    # TWEAK (Bless, 2027-01-02): the configured wallet PM was rejected by Moov
+    # ("the specified merchant payment method is invalid") - the account holds
+    # more than one moov-wallet PM. Resolve the PM that actually belongs to
+    # this wallet (match moovWallet.walletID) instead of trusting the env var.
+    merchant_pm_id = binding["source_wallet_pm_id"]
+    try:
+        with httpx.Client(base_url=MOOV_API_BASE, auth=(pub, sec), headers={"X-Moov-Version": MOOV_VERSION}, timeout=15.0) as c:
+            pms = c.get(f"/accounts/{binding['account_id']}/payment-methods").json()
+            wallet_pms = [p for p in pms if p.get("paymentMethodType") == "moov-wallet"]
+            match = next(
+                (p for p in wallet_pms if (p.get("moovWallet") or {}).get("walletID") == wallet.get("walletID")),
+                None,
+            )
+            if match:
+                merchant_pm_id = match["paymentMethodID"]
+            elif len(wallet_pms) == 1:
+                merchant_pm_id = wallet_pms[0]["paymentMethodID"]
+    except Exception:  # noqa: BLE001
+        pass
     headers = {
         "X-Moov-Version": MOOV_VERSION,
         "Content-Type": "application/json",
     }
     payload = {
         "partnerAccountID": partner_id,
-        "merchantPaymentMethodID": binding["source_wallet_pm_id"],
+        "merchantPaymentMethodID": merchant_pm_id,
         "amount": {
             "currency": "USD",
             "value": int(amount_cents),
