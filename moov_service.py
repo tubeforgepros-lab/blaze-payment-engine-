@@ -7,6 +7,13 @@ MOOV_VERSION = "v2026.10.00"
 DB_PATH = os.getenv("BLAZE_DB_PATH", "blaze_ledgers.db")
 
 def get_pool_binding(pool_id: str = "pool_01") -> dict:
+    if os.getenv("MOOV_ACCOUNT_ID") and os.getenv("MOOV_WALLET_PM_ID") and os.getenv("MOOV_BANK_PM_ID"):
+        return {
+            "provider": "moov",
+            "account_id": os.getenv("MOOV_ACCOUNT_ID"),
+            "source_wallet_pm_id": os.getenv("MOOV_WALLET_PM_ID"),
+            "destination_bank_pm_id": os.getenv("MOOV_BANK_PM_ID"),
+        }
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
     row = cur.execute(
