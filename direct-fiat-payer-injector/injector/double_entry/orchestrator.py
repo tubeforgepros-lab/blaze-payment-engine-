@@ -70,6 +70,7 @@ before.
 """
 from ..core import derive_key
 from ..errors import ProviderAmbiguous, ProviderDefinite, Refusal
+from .master import MasterLedger
 
 STATES = ("RESERVED", "PULL_PENDING", "SETTLED", "PUSH_PENDING",
           "PUSHED", "COMPLETED", "FAILED", "UNKNOWN")
@@ -97,6 +98,11 @@ class LedgerOrchestrator:
         self.rail = rail if rail is not None else RailExecutor()
         self.audit_store = audit_store
         self.records = {}
+        # The Master Ledger facade (master.py): the settled-push
+        # balance read goes through it. Its balance_cents() is the
+        # settled pool balance -- the identical number this
+        # orchestrator has always read from the journal.
+        self.master_ledger = MasterLedger(cfg, ledger)
 
     # -- gates / helpers ---------------------------------------------
     def _require_orchestrator(self):
@@ -309,7 +315,7 @@ class LedgerOrchestrator:
                 raise Refusal("idempotency_hash_mismatch",
                               "Idempotency key was used with a different request", 409)
             return self._public(existing)  # original record; never a second push
-        settled = self.ledger.balance("blaze_pool")
+        settled = self.master_ledger.balance_cents()
         if amount_cents > settled:
             raise Refusal("insufficient_settled_balance",
                           f"Push of {amount_cents} exceeds the settled pool "

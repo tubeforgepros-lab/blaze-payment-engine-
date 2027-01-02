@@ -14,7 +14,10 @@ push-capable rail that genuinely exists in this codebase:
     NachaOriginator.generate();
   - Sequence -- the rule-trigger adapter (injector/sequence/),
     registered after the default order so it never displaces an
-    existing rail.
+    existing rail;
+  - Lithic -- the Payments API adapter (injector/lithic/),
+    registered after Sequence, last, with its authoritative
+    status refresh.
 
 Routing rules (push_router/router.py has the full statement):
 rails are tried in PUSH_RAIL_ORDER; a rail that is not ready, whose
@@ -32,14 +35,15 @@ both on (select_push_rail); with the router gate off, the previous
 single-rail behavior is unchanged. All gates default OFF.
 """
 from .adapters import (AssignedRailAdapter, HyperswitchRouterAdapter,
-                       MoovRailAdapter, NachaRailAdapter,
-                       SequenceRouterAdapter)
+                       LithicRouterAdapter, MoovRailAdapter,
+                       NachaRailAdapter, SequenceRouterAdapter)
 from .router import (DEFAULT_RAIL_ORDER, PushRouter, RailRegistration,
                      build_push_router, normalize_status,
                      parse_rail_order, push_rail_readiness,
                      select_push_rail)
 
 __all__ = ["AssignedRailAdapter", "HyperswitchRouterAdapter",
+           "LithicRouterAdapter",
            "MoovRailAdapter", "NachaRailAdapter", "SequenceRouterAdapter",
            "PushRouter", "RailRegistration", "build_push_router",
            "normalize_status", "parse_rail_order", "push_rail_readiness",

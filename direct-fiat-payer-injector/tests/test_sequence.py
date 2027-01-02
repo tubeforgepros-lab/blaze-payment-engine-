@@ -913,7 +913,7 @@ class SequenceRouterTests(SocketGuard):
         table = push_rail_readiness(Config())
         self.assertEqual([r["rail"] for r in table],
                          ["straddle", "moov", "plaid", "hyperswitch",
-                          "nacha", "sequence"])
+                          "nacha", "sequence", "lithic"])
         seq = table[-1]
         self.assertFalse(seq["ready"])
         self.assertEqual(seq["reason"], "gate_off")

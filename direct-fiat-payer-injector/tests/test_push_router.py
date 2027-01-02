@@ -543,7 +543,7 @@ class FactoryAndReadinessTests(SocketGuard):
         table = push_rail_readiness(Config())
         self.assertEqual([r["rail"] for r in table],
                          ["straddle", "moov", "plaid", "hyperswitch",
-                          "nacha", "sequence"])
+                          "nacha", "sequence", "lithic"])
         self.assertTrue(all(not r["ready"] and r["reason"] == "gate_off"
                             for r in table))
 
@@ -574,7 +574,7 @@ class FactoryAndReadinessTests(SocketGuard):
         self.assertIn("push_router_enabled", status)
         self.assertEqual([r["rail"] for r in status["push_rails"]],
                          ["straddle", "moov", "plaid", "hyperswitch",
-                          "nacha", "sequence"])
+                          "nacha", "sequence", "lithic"])
 
     def test_normalize_status(self):
         self.assertEqual(normalize_status("processed"), "SUCCEEDED")

@@ -278,6 +278,42 @@ class Config:
                                         # simulation flag -- a dry run
                                         # in which Sequence moves no
                                         # real money. Default OFF.
+    # Lithic rail + account mirror (Lithic,
+    # https://www.lithic.com -- card issuing + financial accounts
+    # with a double-entry ledger and ACH originations), host-only.
+    # PUSH leg only: Blaze drives Lithic's Payments API
+    # (POST /payments) to originate an ACH credit out of the
+    # program's OPERATING financial account to the configured
+    # external bank account (the Chase ••9804 destination record).
+    # Both accounts travel as Lithic TOKENS held in host config;
+    # the external account's raw bank details exist only inside
+    # Lithic (entered at enrollment, verified by micro-deposits)
+    # and never pass through this code. MIRROR: a strictly
+    # read-only feed (GET financial accounts + balances only) that
+    # records the OPERATING account's observed settled (available)
+    # balance in the double-entry ledger as settlement evidence;
+    # gated separately, and it can never create a payment.
+    lithic_enabled: bool=False          # Lithic rail master gate
+    lithic_push_enabled: bool=False     # Lithic rail may write (payments)
+    lithic_mirror_enabled: bool=False   # Lithic account mirror may read + post
+    lithic_base_url: str=""             # default https://sandbox.lithic.com/v1
+                                        # (from_env); production is
+                                        # https://api.lithic.com/v1
+    lithic_api_key: str=""              # API key (host-only secret); sent
+                                        # as the RAW Authorization header
+                                        # value, no Bearer prefix
+    lithic_operating_account_token: str=""  # LITHIC_OPERATING_ACCOUNT_TOKEN:
+                                        # the program OPERATING financial
+                                        # account the push debits and the
+                                        # mirror reads. NO default.
+    lithic_external_bank_account_token: str=""  # LITHIC_EXTERNAL_BANK_ACCOUNT_TOKEN:
+                                        # the external bank account record
+                                        # the push credits (the Chase
+                                        # ••9804 destination, enrolled +
+                                        # micro-deposit-verified inside
+                                        # Lithic). NO default and NO
+                                        # fallback.
+    lithic_destination_label: str="Chase ••9804"  # label only
     # Parallel push router (injector/push_router/), default OFF.
     # Meg's design instruction (2026-12-28): make the push design
     # PARALLEL so no single blocked rail can stop the machine. When
@@ -421,6 +457,14 @@ class Config:
             sequence_source_account_id=os.getenv("SEQUENCE_SOURCE_ACCOUNT_ID",""),
             sequence_destination_account_id=os.getenv("SEQUENCE_DESTINATION_ACCOUNT_ID",""),
             sequence_simulation=_bool(os.getenv("SEQUENCE_SIMULATION","false")),
+            lithic_enabled=_bool(os.getenv("LITHIC_ENABLED","false")),
+            lithic_push_enabled=_bool(os.getenv("LITHIC_PUSH_ENABLED","false")),
+            lithic_mirror_enabled=_bool(os.getenv("LITHIC_MIRROR_ENABLED","false")),
+            lithic_base_url=os.getenv("LITHIC_BASE_URL","https://sandbox.lithic.com/v1").rstrip("/"),
+            lithic_api_key=_clean_secret(os.getenv("LITHIC_API_KEY","")),
+            lithic_operating_account_token=os.getenv("LITHIC_OPERATING_ACCOUNT_TOKEN",""),
+            lithic_external_bank_account_token=os.getenv("LITHIC_EXTERNAL_BANK_ACCOUNT_TOKEN",""),
+            lithic_destination_label=os.getenv("LITHIC_DESTINATION_LABEL","Chase ••9804"),
             push_router_enabled=_bool(os.getenv("PUSH_ROUTER_ENABLED","false")),
             push_rail_order=os.getenv("PUSH_RAIL_ORDER",""),
             push_preferred_method=os.getenv("PUSH_PREFERRED_METHOD","fastest").strip().lower() or "fastest",

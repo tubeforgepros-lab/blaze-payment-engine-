@@ -11,8 +11,9 @@ single-rail behavior is unchanged.
 Every push-capable rail that genuinely exists in this codebase
 registers here -- Straddle, Moov, Plaid (the assigned-account push
 clients), Hyperswitch (the payout adapter), Nacha (the credit leg),
-Sequence (the rule-trigger adapter, registered AFTER the default
-order so it never displaces an existing rail) -- with three
+Sequence (the rule-trigger adapter), Lithic (the Payments API
+adapter) -- the post-default rails registered AFTER the default
+order so they never displace an existing rail -- with three
 declarations:
 
   - readiness: its gates are on AND its host config is present,
@@ -59,12 +60,13 @@ exactly the discipline UNKNOWN outcomes already follow.
 """
 from ..errors import ProviderAmbiguous, ProviderDefinite, Refusal
 from ..hyperswitch import hyperswitch_configured
+from ..lithic import lithic_configured
 from ..moov import MoovClient
 from ..nacha import nacha_configured
 from ..sequence import sequence_configured
 from .adapters import (AssignedRailAdapter, HyperswitchRouterAdapter,
-                       MoovRailAdapter, NachaRailAdapter,
-                       SequenceRouterAdapter)
+                       LithicRouterAdapter, MoovRailAdapter,
+                       NachaRailAdapter, SequenceRouterAdapter)
 
 # Fastest first. Instant rails (RTP / FedNow) outrank same-day ACH,
 # which outranks standard ACH.
@@ -377,12 +379,12 @@ def _moov_methods(cfg):
 def _specs(cfg, assigned=None):
     """(name, enabled_fn, configured_fn, methods_fn) for every rail:
     the five default rails in DEFAULT_RAIL_ORDER, then "sequence"
-    appended after them (parse_rail_order keeps it last unless
-    PUSH_RAIL_ORDER names it explicitly). `assigned` is the
-    AssignedAccountPusher; without it, the assigned-account rails
-    fall back to host-config presence (the account itself is then
-    checked at push time by the adapter, definitely, before any
-    provider write)."""
+    and "lithic" appended after them, in that order (parse_rail_order
+    keeps them last unless PUSH_RAIL_ORDER names them explicitly).
+    `assigned` is the AssignedAccountPusher; without it, the
+    assigned-account rails fall back to host-config presence (the
+    account itself is then checked at push time by the adapter,
+    definitely, before any provider write)."""
     def assigned_configured(provider, fallback):
         if assigned is not None:
             return lambda: assigned.configured(provider)
@@ -419,12 +421,17 @@ def _specs(cfg, assigned=None):
          lambda: cfg.sequence_enabled and cfg.sequence_push_enabled,
          lambda: sequence_configured(cfg),
          lambda: ("ach",)),
+        ("lithic",
+         lambda: cfg.lithic_enabled and cfg.lithic_push_enabled,
+         lambda: lithic_configured(cfg),
+         lambda: ("ach",)),
     ]
 
 
 def build_push_router(cfg, *, straddle=None, moov=None, plaid=None,
                       assigned=None, hyperswitch_service=None,
                       nacha_originator=None, sequence_service=None,
+                      lithic_service=None,
                       audit_store=None, extra_registrations=()):
     """Build the router with an adapter for every rail component the
     caller supplies. Rails whose component is not supplied are not
@@ -449,6 +456,8 @@ def build_push_router(cfg, *, straddle=None, moov=None, plaid=None,
         adapters["nacha"] = NachaRailAdapter(nacha_originator)
     if sequence_service is not None:
         adapters["sequence"] = SequenceRouterAdapter(sequence_service)
+    if lithic_service is not None:
+        adapters["lithic"] = LithicRouterAdapter(lithic_service)
     status_fns = {}
     for name, adapter in adapters.items():
         fn = getattr(adapter, "status", None)

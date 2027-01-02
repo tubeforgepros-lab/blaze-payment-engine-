@@ -40,12 +40,25 @@ postings: accounting periods, trial balance, per-account ledgers
 with running balances, balance-sheet and income summaries, and
 read-only CSV exports. The journal itself is unchanged: balanced,
 hash-chained, append-only, idempotent.
+
+MASTER LEDGER (Meg, 2026-12-31: "Master ledger is the
+representative of external account that has the same
+functionality"): master.MasterLedger is a facade bound to the
+money_account chart account -- the one representative account
+that stands in for the external account Chase ••9804 inside the
+system, with an external account's function set (details,
+balances, credit, debit, transfer execution through the
+orchestrator, history/statement), all backed by this journal's
+existing balanced, idempotent postings. Every transfer call it
+executes requires an idempotency key (Meg's rule); its reads
+require none.
 """
 from .accounts import ACCOUNTS, CATEGORIES, account as get_account
 from .gl import GeneralLedger
 from .journal import InMemoryJournal, Ledger
+from .master import MasterLedger
 from .orchestrator import LedgerOrchestrator, RailExecutor
 
 __all__ = ["ACCOUNTS", "CATEGORIES", "get_account", "GeneralLedger",
-           "InMemoryJournal", "Ledger", "LedgerOrchestrator",
-           "RailExecutor"]
+           "InMemoryJournal", "Ledger", "MasterLedger",
+           "LedgerOrchestrator", "RailExecutor"]

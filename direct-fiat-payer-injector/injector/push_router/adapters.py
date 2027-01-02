@@ -13,8 +13,8 @@ optional capabilities the router uses when a rail offers them:
   - status(*, idempotency_key, provider_transaction_id): a
     read-only status query for the router's refresh pass, offered
     only by rails whose client has an authoritative status read
-    (Hyperswitch, Moov). Rails without one simply do not offer it;
-    their accepted pushes are never re-queried.
+    (Hyperswitch, Moov, Lithic). Rails without one simply do not
+    offer it; their accepted pushes are never re-queried.
 
 Every adapter here is a PUSH-ONLY rail: pull() refuses
 unconditionally, exactly like the Hyperswitch adapter.
@@ -25,6 +25,7 @@ from datetime import datetime, timedelta, timezone
 from ..double_entry.orchestrator import RailExecutor
 from ..errors import ProviderAmbiguous, ProviderDefinite, Refusal
 from ..hyperswitch.adapter import HyperswitchRailAdapter
+from ..lithic.adapter import LithicRailAdapter
 from ..sequence.adapter import SequenceRailAdapter
 
 
@@ -108,6 +109,35 @@ class HyperswitchRouterAdapter(RailExecutor):
     def __init__(self, service):
         self.service = service
         self._delegate = HyperswitchRailAdapter(service)
+
+    def pull(self, *, amount_cents, idempotency_key):
+        return self._delegate.pull(amount_cents=amount_cents,
+                                   idempotency_key=idempotency_key)
+
+    def push(self, *, amount_cents, idempotency_key):
+        return self._delegate.push(amount_cents=amount_cents,
+                                   idempotency_key=idempotency_key)
+
+    def status(self, *, idempotency_key, provider_transaction_id):
+        rec = self.service.refresh_status(idempotency_key)
+        return {"provider_status": rec["state"].lower(),
+                "effective_date": None}
+
+
+class LithicRouterAdapter(RailExecutor):
+    """The Lithic push rail for the router: push delegates to the
+    existing LithicRailAdapter (orchestrator -> service ->
+    POST /payments, the ACH credit origination out of the
+    OPERATING account), and the status hook is the service's
+    authoritative GET refresh, keyed by the same key the payment
+    was created with (the same shape as the Hyperswitch router
+    adapter)."""
+
+    accepts_method = False
+
+    def __init__(self, service):
+        self.service = service
+        self._delegate = LithicRailAdapter(service)
 
     def pull(self, *, amount_cents, idempotency_key):
         return self._delegate.pull(amount_cents=amount_cents,
