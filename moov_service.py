@@ -33,6 +33,51 @@ def get_pool_binding(pool_id: str = "pool_01") -> dict:
         "destination_bank_pm_id": row[3],
     }
 
+def account_status(pool_id: str = "pool_01") -> dict:
+    """TWEAK (Bless, 2027-01-02): report which Moov account the configured keys
+    actually belong to - name, type, verification and capabilities - plus the
+    wallet. Defensive: never raises, so diagnostics and the balance route can
+    always render. Returns no secrets, only account metadata."""
+    pub = os.getenv("MOOV_PUBLIC_KEY")
+    sec = os.getenv("MOOV_SECRET_KEY")
+    if not pub or not sec:
+        return {"configured": False, "error": "MOOV_PUBLIC_KEY / MOOV_SECRET_KEY not set"}
+    try:
+        binding = get_pool_binding(pool_id)
+    except Exception as exc:  # noqa: BLE001
+        return {"configured": True, "error": f"pool binding: {exc}"}
+    out: dict = {"configured": True, "account_id": binding["account_id"]}
+    try:
+        with httpx.Client(base_url=MOOV_API_BASE, auth=(pub, sec), headers={"X-Moov-Version": MOOV_VERSION}, timeout=15.0) as client:
+            resp = client.get(f"/accounts/{binding['account_id']}")
+            if resp.status_code >= 400:
+                out["account_error"] = f"HTTP {resp.status_code}: {resp.text[:200]}"
+            else:
+                acct = resp.json()
+                profile = acct.get("profile") or {}
+                business = profile.get("business") or {}
+                individual = profile.get("individual") or {}
+                out["account"] = {
+                    "display_name": acct.get("displayName"),
+                    "account_type": acct.get("accountType"),
+                    "business_name": business.get("legalBusinessName"),
+                    "individual_name": " ".join(
+                        p for p in [individual.get("name", {}).get("firstName"), individual.get("name", {}).get("lastName")] if p
+                    ) or None,
+                    "verification_status": (acct.get("verification") or {}).get("verificationStatus"),
+                    "capabilities": [
+                        c.get("capability") for c in (acct.get("capabilities") or []) if c.get("status") == "enabled"
+                    ],
+                }
+    except Exception as exc:  # noqa: BLE001
+        out["account_error"] = str(exc)[:200]
+    try:
+        out["wallet"] = get_moov_wallet_balance(pool_id)
+    except Exception as exc:  # noqa: BLE001
+        out["wallet_error"] = str(exc)[:200]
+    return out
+
+
 def execute_moov_payout(
     amount_cents: int,
     idempotency_key: str,

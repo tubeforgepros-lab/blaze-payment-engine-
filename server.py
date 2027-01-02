@@ -177,10 +177,12 @@ async def diagnostics_integrations(x_api_key: str | None = Header(default=None))
     require_api_key(x_api_key)  # FIX: endpoint documented as authenticated but never checked the key
     plaid = plaid_service.healthcheck()
     stripe_result = stripe_service.healthcheck()
+    moov_status = moov_service.account_status()
     return {
         "ready": bool(plaid["ok"] and stripe_result["ok"]),
         "plaid": plaid,
         "stripe": stripe_result,
+        "moov": moov_status,
         "config": {
             "plaid_env": plaid_service.plaid_env(),
             "plaid_configured": plaid_service.is_configured(),
@@ -736,7 +738,10 @@ class MoovPayoutRequest(BaseModel):
 async def moov_live_balance(pool_id: str = "pool_01"):
     try:
         wallet = moov_service.get_moov_wallet_balance(pool_id)
-        return {"pool_id": pool_id, "moov_wallet": wallet}
+        # TWEAK (Bless, 2027-01-02): include which Moov account this service is
+        # bound to, so the ledger -> Moov path is verifiable at a glance.
+        status = moov_service.account_status(pool_id)
+        return {"pool_id": pool_id, "moov_wallet": wallet, "moov_account": status.get("account"), "moov_account_id": status.get("account_id")}
     except Exception as e:
         raise HTTPException(status_code=502, detail=str(e))
 
