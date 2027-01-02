@@ -875,6 +875,91 @@ async def create_moov_wallet_payment_link(req: MoovPayoutRequest, request: Reque
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"Moov payment link failed: {e}")
 
+
+@app.post("/v1/native-ledger/source-payout")
+async def native_ledger_as_source_payout(req: MoovPayoutRequest, request: Request):
+    """
+    Uses native_ledger (pool_01) as the master source of funds:
+    Leg 1: Debits native_ledger & pulls exact amount from external bank into Moov wallet.
+    Leg 2: Automatically pushes from Moov wallet to final bank when Leg 1 webhook settles.
+    """
+    try:
+        expected_key = os.getenv("BLAZE_API_KEY")
+        if expected_key and request.headers.get("X-API-Key") != expected_key:
+            raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key")
+
+        max_payout = float(os.getenv("MAX_SINGLE_PAYOUT_USD", "1000.00"))
+        if req.amount > max_payout:
+            raise HTTPException(status_code=400, detail=f"Exceeds MAX_SINGLE_PAYOUT_USD (${max_payout:,.2f})")
+
+        amount_cents = int(round(req.amount * 100))
+
+        # 1. Authorize & reserve funds directly against native_ledger
+        with get_db_connection() as conn:
+            cur = conn.cursor()
+            cur.execute(q("SELECT balance FROM native_ledger WHERE account_id = ?"), (req.pool_id,))
+            row = cur.fetchone()
+            if not row or float(row[0]) < req.amount:
+                raise HTTPException(status_code=400, detail="Insufficient balance in native_ledger")
+
+            cur.execute(
+                q("UPDATE native_ledger SET balance = balance - ?, updated_at = CURRENT_TIMESTAMP WHERE account_id = ?"),
+                (req.amount, req.pool_id),
+            )
+            audit_hash = hashlib.sha256(f"JIT|{req.job_id}|{req.pool_id}|{amount_cents}".encode()).hexdigest()
+            cur.execute(
+                q(
+                    """
+                    INSERT INTO track_ledger (job_id, source_pool, target_dda, amount_cents, state, jpm_end_to_end_id, audit_hash, updated_at)
+                    VALUES (?, ?, 'jit_pull_to_push', ?, 'JIT_LEG1_PULLING', ?, ?, CURRENT_TIMESTAMP)
+                    """
+                ),
+                (req.job_id, req.pool_id, amount_cents, req.job_id, audit_hash),
+            )
+            conn.commit()
+
+        # 2. Fire Leg 1: Pull exact amount from external bank into Moov wallet
+        try:
+            leg1 = moov_service.fund_moov_wallet(
+                amount_cents=amount_cents,
+                idempotency_key=f"{req.job_id}-leg1",
+                pool_id=req.pool_id,
+                description=f"JIT Leg 1 Pull for {req.job_id}",
+            )
+            leg1_tx_id = leg1.get("transferID")
+            with get_db_connection() as conn:
+                cur = conn.cursor()
+                cur.execute(
+                    q("UPDATE track_ledger SET bank_tx_id = ?, updated_at = CURRENT_TIMESTAMP WHERE job_id = ?"),
+                    (leg1_tx_id, req.job_id),
+                )
+                conn.commit()
+            return {
+                "status": "JIT_LEG1_PULLING",
+                "source_of_funds": f"native_ledger:{req.pool_id}",
+                "job_id": req.job_id,
+                "leg1_pull_transfer_id": leg1_tx_id,
+                "next_step": "Webhook will automatically fire Leg 2 push once Leg 1 ACH debit settles.",
+            }
+        except Exception as e:
+            # Roll back native_ledger if Leg 1 pull cannot start
+            with get_db_connection() as conn:
+                cur = conn.cursor()
+                cur.execute(
+                    q("UPDATE native_ledger SET balance = balance + ?, updated_at = CURRENT_TIMESTAMP WHERE account_id = ?"),
+                    (req.amount, req.pool_id),
+                )
+                cur.execute(
+                    q("UPDATE track_ledger SET state = 'FAILED_ROLLED_BACK', error_detail = ?, updated_at = CURRENT_TIMESTAMP WHERE job_id = ?"),
+                    (str(e)[:250], req.job_id),
+                )
+                conn.commit()
+            raise HTTPException(status_code=502, detail=f"JIT Leg 1 pull failed and rolled back: {e}")
+    except HTTPException:
+        raise
+    except Exception as top_err:
+        raise HTTPException(status_code=500, detail=str(top_err))
+
 @app.post("/v1/webhooks/moov")
 async def moov_webhook(request: Request):
     payload = await request.json()
@@ -891,7 +976,30 @@ async def moov_webhook(request: Request):
                 (transfer_id,),
             )
             row = cur.fetchone()
-            if row and row[3] == "MOOV_PENDING":
+            if row and row[3] == "JIT_LEG1_PULLING":
+                job_id, source_pool, amount_cents, _ = row
+                if status == "completed":
+                    leg2 = moov_service.execute_moov_payout(
+                        amount_cents=amount_cents,
+                        idempotency_key=f"{job_id}-leg2",
+                        pool_id=source_pool,
+                        description=f"JIT Leg 2 Push for {job_id}",
+                    )
+                    cur.execute(
+                        q("UPDATE track_ledger SET state = 'MOOV_PENDING', bank_tx_id = ?, updated_at = CURRENT_TIMESTAMP WHERE job_id = ?"),
+                        (leg2.get("transferID"), job_id),
+                    )
+                elif status in ("failed", "reversed"):
+                    cur.execute(
+                        q("UPDATE native_ledger SET balance = balance + ?, updated_at = CURRENT_TIMESTAMP WHERE account_id = ?"),
+                        (amount_cents / 100.0, source_pool),
+                    )
+                    cur.execute(
+                        q("UPDATE track_ledger SET state = 'FAILED_ROLLED_BACK', error_detail = ?, updated_at = CURRENT_TIMESTAMP WHERE job_id = ?"),
+                        (f"JIT Leg 1 failed: {status}", job_id),
+                    )
+                conn.commit()
+            elif row and row[3] == "MOOV_PENDING":
                 job_id, source_pool, amount_cents, _ = row
                 if status == "completed":
                     cur.execute(
