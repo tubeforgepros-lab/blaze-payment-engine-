@@ -115,3 +115,44 @@ def fund_moov_wallet(
         if resp.status_code >= 400:
             raise RuntimeError(f"Moov funding error {resp.status_code}: {resp.text}")
         return resp.json()
+
+
+def create_moov_payment_link(
+    amount_cents: int,
+    pool_id: str = "pool_01",
+    title: str = "Blaze Pool 01 Wallet Top-Up",
+    description: str = "Card payment settling directly into Blaze Moov Wallet",
+) -> dict:
+    pub = os.getenv("MOOV_PUBLIC_KEY")
+    sec = os.getenv("MOOV_SECRET_KEY")
+    if not pub or not sec:
+        raise RuntimeError("MOOV_PUBLIC_KEY and MOOV_SECRET_KEY must be set")
+
+    binding = get_pool_binding(pool_id)
+    headers = {
+        "X-Moov-Version": MOOV_VERSION,
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "partnerAccountID": binding["account_id"],
+        "merchantPaymentMethodID": binding["source_wallet_pm_id"],
+        "amount": {
+            "currency": "USD",
+            "value": int(amount_cents),
+        },
+        "maxUses": 1,
+        "display": {
+            "title": title,
+            "description": description,
+            "callToAction": "pay",
+        },
+        "payment": {
+            "allowedMethods": ["card-payment"],
+        },
+    }
+
+    with httpx.Client(base_url=MOOV_API_BASE, auth=(pub, sec), headers=headers, timeout=20.0) as client:
+        resp = client.post(f"/accounts/{binding['account_id']}/payment-links", json=payload)
+        if resp.status_code >= 400:
+            raise RuntimeError(f"Moov payment-link error {resp.status_code}: {resp.text}")
+        return resp.json()

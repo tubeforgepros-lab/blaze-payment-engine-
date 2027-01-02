@@ -562,7 +562,8 @@ async def hosted_dashboard():
       <div><label>Description</label><input id="moov-desc" value="Blaze Pool 01 Bank Cash-Out" /></div>
     </div>
     <div style="display:flex;gap:10px;flex-wrap:wrap;">
-      <button type="button" onclick="fundMoovWallet()" style="background:#1f6feb;color:#fff;border:none;padding:8px 14px;border-radius:6px;cursor:pointer;">Fund Moov Wallet</button>
+      <button type="button" onclick="createMoovPaymentLink()" style="background:#8957e5;color:#fff;border:none;padding:8px 14px;border-radius:6px;cursor:pointer;">Create Payment Link (Card)</button>
+      <button type="button" onclick="fundMoovWallet()" style="background:#1f6feb;color:#fff;border:none;padding:8px 14px;border-radius:6px;cursor:pointer;">Fund Moov Wallet (ACH)</button>
       <button type="button" onclick="executeMoovPayout()" style="background:#238636;color:#fff;border:none;padding:8px 14px;border-radius:6px;cursor:pointer;">Execute Moov Payout</button>
     </div>
     <pre id="moov-payout-log" style="margin-top:12px;">Ready.</pre>
@@ -584,6 +585,40 @@ async def hosted_dashboard():
       }}
     }}
     
+    
+    async function createMoovPaymentLink() {{
+      const log = document.getElementById('moov-payout-log');
+      const poolId = document.getElementById('moov-pool-id').value.trim() || 'pool_01';
+      const jobId = document.getElementById('moov-job-id').value.trim() || (crypto.randomUUID ? crypto.randomUUID() : 'link_' + Date.now());
+      const amount = parseFloat(document.getElementById('moov-amount').value);
+      const description = document.getElementById('moov-desc').value.trim() || 'Blaze Pool 01 Wallet Top-Up';
+      const keyInput = document.querySelector('input[type="password"], input[id*="key" i]');
+      const apiKey = (keyInput && keyInput.value.trim()) || localStorage.getItem('blaze_api_key') || '';
+      log.textContent = `Creating $${{amount.toFixed(2)}} Moov card payment link...`;
+      try {{
+        const res = await fetch('/v1/moov/payment-link', {{
+          method: 'POST',
+          headers: {{ 'Content-Type': 'application/json', ...(apiKey ? {{ 'X-API-Key': apiKey }} : {{}}) }},
+          body: JSON.stringify({{ job_id: jobId, amount, pool_id: poolId, description }})
+        }});
+        const d = await res.json();
+        log.innerHTML = '';
+        if (d.payment_link_url) {{
+          const a = document.createElement('a');
+          a.href = d.payment_link_url;
+          a.target = '_blank';
+          a.rel = 'noopener noreferrer';
+          a.style.cssText = 'display:inline-block;margin-bottom:8px;color:#58a6ff;font-weight:bold;';
+          a.textContent = `Open Hosted Payment Link: ${{d.payment_link_url}}`;
+          log.appendChild(a);
+          log.appendChild(document.createTextNode('\n' + JSON.stringify({{ http_status: res.status, ...d }}, null, 2)));
+        }} else {{
+          log.textContent = JSON.stringify({{ http_status: res.status, ...d }}, null, 2);
+        }}
+      }} catch (e) {{
+        log.textContent = `Error: ${{e.message}}`;
+      }}
+    }}
     async function fundMoovWallet() {{
       const log = document.getElementById('moov-payout-log');
       const poolId = document.getElementById('moov-pool-id').value.trim() || 'pool_01';
@@ -812,6 +847,33 @@ async def fund_moov_ledger_wallet(req: MoovPayoutRequest, request: Request):
         raise
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"Moov wallet funding failed: {e}")
+
+
+@app.post("/v1/moov/payment-link")
+async def create_moov_wallet_payment_link(req: MoovPayoutRequest, request: Request):
+    try:
+        expected_key = os.getenv("BLAZE_API_KEY")
+        if expected_key and request.headers.get("X-API-Key") != expected_key:
+            raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key")
+
+        amount_cents = int(round(req.amount * 100))
+        link_data = moov_service.create_moov_payment_link(
+            amount_cents=amount_cents,
+            pool_id=req.pool_id,
+            title=req.description or "Blaze Pool 01 Wallet Top-Up",
+            description=f"Job {req.job_id} - Card funding into {req.pool_id}",
+        )
+        return {
+            "status": "LINK_CREATED",
+            "job_id": req.job_id,
+            "payment_link_url": link_data.get("link"),
+            "payment_link_code": link_data.get("code"),
+            "moov": link_data,
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Moov payment link failed: {e}")
 
 @app.post("/v1/webhooks/moov")
 async def moov_webhook(request: Request):
