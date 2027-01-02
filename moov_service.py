@@ -120,6 +120,46 @@ def list_payment_methods(pool_id: str = "pool_01") -> dict:
     return out
 
 
+def list_transfers(pool_id: str = "pool_01", payment_link_code: str | None = None, count: int = 10) -> dict:
+    """TWEAK (Bless, 2027-01-02): list recent transfers on the bound account
+    (optionally filtered by payment link code) with rail status, so a paid
+    link's settlement into the wallet can be verified instead of guessed."""
+    pub = os.getenv("MOOV_PUBLIC_KEY")
+    sec = os.getenv("MOOV_SECRET_KEY")
+    if not pub or not sec:
+        return {"configured": False, "error": "MOOV_PUBLIC_KEY / MOOV_SECRET_KEY not set"}
+    try:
+        binding = get_pool_binding(pool_id)
+    except Exception as exc:  # noqa: BLE001
+        return {"configured": True, "error": f"pool binding: {exc}"}
+    out: dict = {"configured": True, "account_id": binding["account_id"]}
+    try:
+        params = {"count": count}
+        if payment_link_code:
+            params["paymentLinkCode"] = payment_link_code
+        with httpx.Client(base_url=MOOV_API_BASE, auth=(pub, sec), headers={"X-Moov-Version": MOOV_VERSION}, timeout=15.0) as client:
+            resp = client.get(f"/accounts/{binding['account_id']}/transfers", params=params)
+            if resp.status_code >= 400:
+                out["error"] = f"HTTP {resp.status_code}: {resp.text[:200]}"
+                return out
+            transfers = []
+            for t in resp.json():
+                transfers.append({
+                    "transfer_id": t.get("transferID"),
+                    "status": t.get("status"),
+                    "amount": t.get("amount"),
+                    "source_type": (t.get("source") or {}).get("paymentMethodType"),
+                    "destination_type": (t.get("destination") or {}).get("paymentMethodType"),
+                    "created_on": t.get("createdOn"),
+                    "processing_status": ((t.get("cardDetails") or {}).get("status")
+                                          or ((t.get("achDetails") or {}).get("status"))),
+                })
+            out["transfers"] = transfers
+    except Exception as exc:  # noqa: BLE001
+        out["error"] = str(exc)[:200]
+    return out
+
+
 def execute_moov_payout(
     amount_cents: int,
     idempotency_key: str,
