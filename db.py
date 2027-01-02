@@ -7,7 +7,7 @@ except ImportError:
     psycopg = None
 
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-SQLITE_PATH = os.getenv("LEDGER_DB_PATH", "blaze_ledgers.db")
+SQLITE_PATH = os.getenv("BLAZE_DB_PATH") or os.getenv("LEDGER_DB_PATH", "blaze_ledgers.db")  # FIX: was LEDGER_DB_PATH only, while server.py/render.yaml use BLAZE_DB_PATH - the Moov/JIT routes could write to a different SQLite file than the main ledger
 
 def is_postgres() -> bool:
     return bool(DATABASE_URL)

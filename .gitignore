@@ -9,3 +9,7 @@ __pycache__/
 *.sqlite3
 .env
 .pytest_cache/
+# FIX: never commit private keys (certs/jpm_mtls.key and certs/jpm_sig.key are already in history - rotate/revoke them and purge history as a separate step)
+certs/*.key
+*.key
+*.pem

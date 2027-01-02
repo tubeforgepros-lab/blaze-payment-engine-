@@ -5,9 +5,10 @@ python-dotenv==1.2.4
 requests==2.34.2
 stripe==17.0.0
 plaid-python==46.0.0
-cryptography==44.0.0
+cryptography==46.0.5  # FIX: 44.0.0 has known vulnerabilities; 46.0.5 is the fixed line
 celery==5.7.0
 redis==8.1.0
 packaging==26.3
 setuptools==79.0.1
-httpx
+httpx==0.28.1
+psycopg[binary]==3.3.11  # FIX: db.py imports psycopg when DATABASE_URL is set; it was missing

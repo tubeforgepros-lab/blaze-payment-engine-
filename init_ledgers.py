@@ -96,7 +96,7 @@ def setup_database(db_path: str = DB_PATH) -> None:
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_track_bank_tx ON track_ledger(bank_tx_id);")
 
     # Seed the operational pool. Override with BLAZE_SEED_BALANCE in non-prod.
-    seed = float(os.getenv("BLAZE_SEED_BALANCE", "100000.00"))
+    seed = float(os.getenv("BLAZE_SEED_BALANCE", "0.00"))  # FIX: code default was 100000.00 - any environment without BLAZE_SEED_BALANCE (e.g. the Dockerfile) started with a fictional $100,000 pool. render.yaml already sets 0.00; the code now matches.
     cursor.execute(
         """
         INSERT OR IGNORE INTO native_ledger (account_id, account_type, balance)

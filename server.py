@@ -53,7 +53,13 @@ def _db():
 
 def require_api_key(x_api_key: str | None) -> None:
     expected = os.getenv("BLAZE_API_KEY")
-    if expected and x_api_key != expected:
+    if not expected:
+        # FIX: fail closed in production. Previously, an unset BLAZE_API_KEY
+        # silently disabled authentication on every protected endpoint.
+        if os.getenv("BLAZE_ENV", "production").lower() == "production":
+            raise HTTPException(status_code=401, detail="BLAZE_API_KEY is not configured; refusing unauthenticated request.")
+        return
+    if x_api_key != expected:
         raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key.")
 
 
@@ -147,8 +153,9 @@ async def health():
 
 
 @app.get("/v1/diagnostics/integrations")
-async def diagnostics_integrations():
+async def diagnostics_integrations(x_api_key: str | None = Header(default=None)):
     """Authenticated health check for both payment integrations."""
+    require_api_key(x_api_key)  # FIX: endpoint documented as authenticated but never checked the key
     plaid = plaid_service.healthcheck()
     stripe_result = stripe_service.healthcheck()
     return {
@@ -201,7 +208,8 @@ async def sandbox_public_token(
 
 
 @app.get("/v1/ledger/balances")
-async def get_ledger_balances():
+async def get_ledger_balances(x_api_key: str | None = Header(default=None)):
+    require_api_key(x_api_key)  # FIX: ledger balances and recent jobs were publicly readable
     conn = _db()
     try:
         cursor = conn.cursor()
@@ -717,6 +725,8 @@ async def moov_live_balance(pool_id: str = "pool_01"):
 async def create_moov_ledger_payout(req: MoovPayoutRequest, request: Request):
     try:
         expected_key = os.getenv("BLAZE_API_KEY")
+        if not expected_key and os.getenv("BLAZE_ENV", "production").lower() == "production":
+            raise HTTPException(status_code=401, detail="BLAZE_API_KEY is not configured; refusing unauthenticated request.")
         if expected_key and request.headers.get("X-API-Key") != expected_key:
             raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key")
 
@@ -815,6 +825,8 @@ async def create_moov_ledger_payout(req: MoovPayoutRequest, request: Request):
 async def fund_moov_ledger_wallet(req: MoovPayoutRequest, request: Request):
     try:
         expected_key = os.getenv("BLAZE_API_KEY")
+        if not expected_key and os.getenv("BLAZE_ENV", "production").lower() == "production":
+            raise HTTPException(status_code=401, detail="BLAZE_API_KEY is not configured; refusing unauthenticated request.")
         if expected_key and request.headers.get("X-API-Key") != expected_key:
             raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key")
 
@@ -878,6 +890,8 @@ async def fund_moov_ledger_wallet(req: MoovPayoutRequest, request: Request):
 async def create_moov_wallet_payment_link(req: MoovPayoutRequest, request: Request):
     try:
         expected_key = os.getenv("BLAZE_API_KEY")
+        if not expected_key and os.getenv("BLAZE_ENV", "production").lower() == "production":
+            raise HTTPException(status_code=401, detail="BLAZE_API_KEY is not configured; refusing unauthenticated request.")
         if expected_key and request.headers.get("X-API-Key") != expected_key:
             raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key")
 
@@ -910,6 +924,8 @@ async def native_ledger_as_source_payout(req: MoovPayoutRequest, request: Reques
     """
     try:
         expected_key = os.getenv("BLAZE_API_KEY")
+        if not expected_key and os.getenv("BLAZE_ENV", "production").lower() == "production":
+            raise HTTPException(status_code=401, detail="BLAZE_API_KEY is not configured; refusing unauthenticated request.")
         if expected_key and request.headers.get("X-API-Key") != expected_key:
             raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key")
 
