@@ -1212,4 +1212,68 @@ async def moov_webhook(request: Request):
                     )
                     conn.commit()
 
+                    # TWEAK (Bless, 2027-01-02, Meg directed - "klaro at direcho"):
+                    # AUTO-PUSH. When a settled credit lands in the Moov wallet,
+                    # immediately push the same amount out to the linked bank -
+                    # no human step in between. Guarded by MOOV_AUTO_PAYOUT=true
+                    # and by a deterministic job id per inbound transfer, so a
+                    # redelivered webhook can never push twice. Mirrors the
+                    # /v1/moov/payout ledger pattern (debit -> SUBMITTED_MOOV ->
+                    # MOOV_PENDING, rollback on failure).
+                    if os.getenv("MOOV_AUTO_PAYOUT", "false").lower() == "true":
+                        payout_job = f"{job_id}-autopayout"
+                        max_payout = float(os.getenv("MAX_SINGLE_PAYOUT_USD", "1000.00"))
+                        if _existing_job(payout_job):
+                            print(f"AUTO_PAYOUT: already recorded for {payout_job}, skipping")
+                        elif cents / 100.0 > max_payout:
+                            print(f"AUTO_PAYOUT: amount {cents / 100.0} exceeds MAX_SINGLE_PAYOUT_USD, skipping")
+                        else:
+                            amount_usd = cents / 100.0
+                            with get_db_connection() as conn2:
+                                cur2 = conn2.cursor()
+                                cur2.execute(q("SELECT balance FROM native_ledger WHERE account_id = 'pool_01'"))
+                                bal_row = cur2.fetchone()
+                                if bal_row and float(bal_row[0]) >= amount_usd:
+                                    cur2.execute(
+                                        q("UPDATE native_ledger SET balance = balance - ?, updated_at = CURRENT_TIMESTAMP WHERE account_id = 'pool_01'"),
+                                        (amount_usd,),
+                                    )
+                                    audit2 = hashlib.sha256(f"{payout_job}|pool_01|{cents}".encode()).hexdigest()
+                                    cur2.execute(
+                                        q(
+                                            """
+                                            INSERT INTO track_ledger (job_id, source_pool, target_dda, amount_cents, state, jpm_end_to_end_id, audit_hash, updated_at)
+                                            VALUES (?, 'pool_01', 'moov_linked_bank', ?, 'SUBMITTED_MOOV', ?, ?, CURRENT_TIMESTAMP)
+                                            """
+                                        ),
+                                        (payout_job, cents, payout_job, audit2),
+                                    )
+                                    conn2.commit()
+                                    try:
+                                        transfer2 = moov_service.execute_moov_payout(
+                                            amount_cents=cents,
+                                            idempotency_key=payout_job,
+                                            pool_id="pool_01",
+                                            description=f"Auto-payout of settled inbound {transfer_id}",
+                                        )
+                                        cur2.execute(
+                                            q("UPDATE track_ledger SET state = 'MOOV_PENDING', bank_tx_id = ?, updated_at = CURRENT_TIMESTAMP WHERE job_id = ?"),
+                                            (transfer2.get("transferID"), payout_job),
+                                        )
+                                        conn2.commit()
+                                        print(f"AUTO_PAYOUT: {payout_job} submitted as Moov transfer {transfer2.get('transferID')}")
+                                    except Exception as auto_err:  # noqa: BLE001
+                                        cur2.execute(
+                                            q("UPDATE native_ledger SET balance = balance + ?, updated_at = CURRENT_TIMESTAMP WHERE account_id = 'pool_01'"),
+                                            (amount_usd,),
+                                        )
+                                        cur2.execute(
+                                            q("UPDATE track_ledger SET state = 'FAILED_ROLLED_BACK', error_detail = ?, updated_at = CURRENT_TIMESTAMP WHERE job_id = ?"),
+                                            (str(auto_err)[:250], payout_job),
+                                        )
+                                        conn2.commit()
+                                        print(f"AUTO_PAYOUT: {payout_job} failed and rolled back: {auto_err}")
+                                else:
+                                    print(f"AUTO_PAYOUT: native_ledger balance insufficient for {payout_job}, skipping")
+
     return {"received": True}
