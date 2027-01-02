@@ -215,12 +215,24 @@ def create_moov_payment_link(
         raise RuntimeError("MOOV_PUBLIC_KEY and MOOV_SECRET_KEY must be set")
 
     binding = get_pool_binding(pool_id)
+    # TWEAK (Bless, 2027-01-02): Moov creates payment links under the PARTNER
+    # (facilitator) account, not the connected account - posting under the
+    # connected account's ID returned 403. The partner ID is read from the
+    # wallet object itself (partnerAccountID). Docs: Moov quick start,
+    # "Create a payment link" (POST /accounts/{partnerAccountID}/payment-links).
+    partner_id = None
+    try:
+        partner_id = get_moov_wallet_balance(pool_id).get("partnerAccountID")
+    except Exception:  # noqa: BLE001
+        partner_id = None
+    if not partner_id:
+        partner_id = binding["account_id"]
     headers = {
         "X-Moov-Version": MOOV_VERSION,
         "Content-Type": "application/json",
     }
     payload = {
-        "partnerAccountID": binding["account_id"],
+        "partnerAccountID": partner_id,
         "merchantPaymentMethodID": binding["source_wallet_pm_id"],
         "amount": {
             "currency": "USD",
@@ -238,7 +250,7 @@ def create_moov_payment_link(
     }
 
     with httpx.Client(base_url=MOOV_API_BASE, auth=(pub, sec), headers=headers, timeout=20.0) as client:
-        resp = client.post(f"/accounts/{binding['account_id']}/payment-links", json=payload)
+        resp = client.post(f"/accounts/{partner_id}/payment-links", json=payload)
         if resp.status_code >= 400:
             raise RuntimeError(f"Moov payment-link error {resp.status_code}: {resp.text}")
         return resp.json()
