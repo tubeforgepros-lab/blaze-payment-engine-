@@ -1,3 +1,4 @@
+import hmac
 import hashlib
 from fastapi.responses import HTMLResponse, RedirectResponse
 import os
@@ -986,6 +987,21 @@ async def native_ledger_as_source_payout(req: MoovPayoutRequest, request: Reques
 
 @app.post("/v1/webhooks/moov")
 async def moov_webhook(request: Request):
+    raw_body = await request.body()
+
+    # 1. Verify Moov HMAC-SHA512 signature if MOOV_WEBHOOK_SECRET is set
+    wh_secret = os.getenv("MOOV_WEBHOOK_SECRET", "").strip()
+    if wh_secret:
+        sig_header = request.headers.get("X-Signature", "")
+        ts_header = request.headers.get("X-Timestamp", "")
+        nonce_header = request.headers.get("X-Nonce", "")
+        if not sig_header or not ts_header or not nonce_header:
+            raise HTTPException(status_code=401, detail="Missing Moov webhook signature headers")
+        signed_payload = f"{ts_header}|{nonce_header}|{raw_body.decode('utf-8')}".encode("utf-8")
+        expected_sig = hmac.new(wh_secret.encode("utf-8"), signed_payload, hashlib.sha512).hexdigest()
+        if not hmac.compare_digest(expected_sig, sig_header):
+            raise HTTPException(status_code=401, detail="Invalid Moov webhook signature")
+
     payload = await request.json()
     event_type = payload.get("type", "")
     data = payload.get("data", {})
@@ -1000,6 +1016,7 @@ async def moov_webhook(request: Request):
                 (transfer_id,),
             )
             row = cur.fetchone()
+
             if row and row[3] == "JIT_LEG1_PULLING":
                 job_id, source_pool, amount_cents, _ = row
                 if status == "completed":
@@ -1023,6 +1040,25 @@ async def moov_webhook(request: Request):
                         (f"JIT Leg 1 failed: {status}", job_id),
                     )
                 conn.commit()
+
+            elif row and row[3] == "FUNDING_PENDING":
+                job_id, source_pool, amount_cents, _ = row
+                if status == "completed":
+                    cur.execute(
+                        q("UPDATE native_ledger SET balance = balance + ?, updated_at = CURRENT_TIMESTAMP WHERE account_id = ?"),
+                        (amount_cents / 100.0, source_pool),
+                    )
+                    cur.execute(
+                        q("UPDATE track_ledger SET state = 'FUNDED_COMPLETED', updated_at = CURRENT_TIMESTAMP WHERE job_id = ?"),
+                        (job_id,),
+                    )
+                elif status in ("failed", "reversed"):
+                    cur.execute(
+                        q("UPDATE track_ledger SET state = 'FUNDING_FAILED', error_detail = ?, updated_at = CURRENT_TIMESTAMP WHERE job_id = ?"),
+                        (f"Funding status: {status}", job_id),
+                    )
+                conn.commit()
+
             elif row and row[3] == "MOOV_PENDING":
                 job_id, source_pool, amount_cents, _ = row
                 if status == "completed":
@@ -1040,4 +1076,30 @@ async def moov_webhook(request: Request):
                         (f"Moov webhook status: {status}", job_id),
                     )
                 conn.commit()
+
+            elif not row and status == "completed":
+                # Auto-credit native_ledger when an inbound Payment Link settles into our Moov wallet
+                dest_pm = (data.get("destination") or {}).get("paymentMethodID", "")
+                wallet_pm = os.getenv("MOOV_WALLET_PM_ID", "")
+                amt_obj = data.get("amount") or {}
+                cents = int(amt_obj.get("value") or round(float(amt_obj.get("valueDecimal", 0)) * 100))
+                if wallet_pm and dest_pm == wallet_pm and cents > 0:
+                    job_id = f"moov_inbound_{transfer_id}"
+                    audit_hash = hashlib.sha256(f"INBOUND|{transfer_id}|{cents}".encode()).hexdigest()
+                    cur.execute(
+                        q("UPDATE native_ledger SET balance = balance + ?, updated_at = CURRENT_TIMESTAMP WHERE account_id = 'pool_01'"),
+                        (cents / 100.0,),
+                    )
+                    cur.execute(
+                        q(
+                            """
+                            INSERT INTO track_ledger (job_id, source_pool, target_dda, amount_cents, state, jpm_end_to_end_id, audit_hash, bank_tx_id, updated_at)
+                            VALUES (?, 'pool_01', 'moov_payment_link', ?, 'LINK_FUNDED', ?, ?, ?, CURRENT_TIMESTAMP)
+                            ON CONFLICT (job_id) DO NOTHING
+                            """
+                        ),
+                        (job_id, cents, transfer_id, audit_hash, transfer_id),
+                    )
+                    conn.commit()
+
     return {"received": True}
