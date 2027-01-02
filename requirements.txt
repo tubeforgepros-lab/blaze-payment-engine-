@@ -10,3 +10,4 @@ celery==5.7.0
 redis==8.1.0
 packaging==26.3
 setuptools==79.0.1
+httpx
