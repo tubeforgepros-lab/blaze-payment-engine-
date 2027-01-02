@@ -585,13 +585,32 @@ async def create_moov_ledger_payout(req: MoovPayoutRequest, request: Request):
 
         amount_cents = int(round(req.amount * 100))
 
-        import db as _db
-        from init_ledgers import setup_database as _setup_db
-        try:
-            with get_db_connection() as _chk:
-                _chk.cursor().execute("SELECT 1 FROM native_ledger LIMIT 1")
-        except Exception:
-            _setup_db(_db.SQLITE_PATH)
+        with get_db_connection() as _init_conn:
+            _ic = _init_conn.cursor()
+            _ic.execute("""
+                CREATE TABLE IF NOT EXISTS native_ledger (
+                    account_id TEXT PRIMARY KEY,
+                    balance REAL NOT NULL DEFAULT 0,
+                    updated_at TEXT
+                )
+            """)
+            _ic.execute("""
+                CREATE TABLE IF NOT EXISTS track_ledger (
+                    job_id TEXT PRIMARY KEY,
+                    source_pool TEXT NOT NULL,
+                    target_dda TEXT NOT NULL,
+                    amount_cents BIGINT NOT NULL,
+                    state TEXT NOT NULL,
+                    jpm_end_to_end_id TEXT,
+                    audit_hash TEXT NOT NULL,
+                    error_detail TEXT,
+                    updated_at TEXT NOT NULL,
+                    bank_tx_id TEXT,
+                    destination_acct_id TEXT
+                )
+            """)
+            _ic.execute(q("INSERT INTO native_ledger (account_id, balance, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP) ON CONFLICT (account_id) DO NOTHING"), ("pool_01", 100000.0))
+            _init_conn.commit()
 
         with get_db_connection() as conn:
             cur = conn.cursor()
