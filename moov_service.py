@@ -73,3 +73,45 @@ def get_moov_wallet_balance(pool_id: str = "pool_01") -> dict:
         resp.raise_for_status()
         wallets = resp.json()
         return wallets[0] if wallets else {}
+
+
+def fund_moov_wallet(
+    amount_cents: int,
+    idempotency_key: str,
+    pool_id: str = "pool_01",
+    description: str = "Blaze Pool 01 Wallet Funding (ACH Debit)",
+) -> dict:
+    pub = os.getenv("MOOV_PUBLIC_KEY")
+    sec = os.getenv("MOOV_SECRET_KEY")
+    if not pub or not sec:
+        raise RuntimeError("MOOV_PUBLIC_KEY and MOOV_SECRET_KEY must be set")
+
+    binding = get_pool_binding(pool_id)
+    fund_source_pm_id = os.getenv("MOOV_FUND_BANK_PM_ID")
+    if not fund_source_pm_id:
+        with httpx.Client(base_url=MOOV_API_BASE, auth=(pub, sec), headers={"X-Moov-Version": MOOV_VERSION}, timeout=15.0) as c:
+            pms = c.get(f"/accounts/{binding['account_id']}/payment-methods").json()
+            fund_source_pm_id = next(
+                (p["paymentMethodID"] for p in pms if p.get("paymentMethodType") == "ach-debit-fund"),
+                None,
+            )
+    if not fund_source_pm_id:
+        raise RuntimeError("No ach-debit-fund paymentMethodID found on account; set MOOV_FUND_BANK_PM_ID")
+
+    headers = {
+        "X-Moov-Version": MOOV_VERSION,
+        "X-Idempotency-Key": idempotency_key,
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "source": {"paymentMethodID": fund_source_pm_id},
+        "destination": {"paymentMethodID": binding["source_wallet_pm_id"]},
+        "amount": {"currency": "USD", "valueDecimal": f"{amount_cents / 100:.2f}"},
+        "description": description,
+    }
+
+    with httpx.Client(base_url=MOOV_API_BASE, auth=(pub, sec), headers=headers, timeout=20.0) as client:
+        resp = client.post(f"/accounts/{binding['account_id']}/transfers", json=payload)
+        if resp.status_code >= 400:
+            raise RuntimeError(f"Moov funding error {resp.status_code}: {resp.text}")
+        return resp.json()

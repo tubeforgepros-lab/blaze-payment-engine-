@@ -561,7 +561,10 @@ async def hosted_dashboard():
       <div><label>Amount (USD)</label><input id="moov-amount" type="number" step="0.01" value="5.00" /></div>
       <div><label>Description</label><input id="moov-desc" value="Blaze Pool 01 Bank Cash-Out" /></div>
     </div>
-    <button type="button" onclick="executeMoovPayout()">Execute Moov Payout</button>
+    <div style="display:flex;gap:10px;flex-wrap:wrap;">
+      <button type="button" onclick="fundMoovWallet()" style="background:#1f6feb;color:#fff;border:none;padding:8px 14px;border-radius:6px;cursor:pointer;">Fund Moov Wallet</button>
+      <button type="button" onclick="executeMoovPayout()" style="background:#238636;color:#fff;border:none;padding:8px 14px;border-radius:6px;cursor:pointer;">Execute Moov Payout</button>
+    </div>
     <pre id="moov-payout-log" style="margin-top:12px;">Ready.</pre>
   </section>
   <script>
@@ -578,6 +581,29 @@ async def hosted_dashboard():
         el.textContent = `Wallet: ${{w.name || 'Moov'}} (${{w.status}}) | Available: $${{bal}} USD`;
       }} catch (e) {{
         el.textContent = `Error: ${{e.message}}`;
+      }}
+    }}
+    
+    async function fundMoovWallet() {{
+      const log = document.getElementById('moov-payout-log');
+      const poolId = document.getElementById('moov-pool-id').value.trim() || 'pool_01';
+      const jobId = document.getElementById('moov-job-id').value.trim() || (crypto.randomUUID ? crypto.randomUUID() : 'fund_' + Date.now());
+      const amount = parseFloat(document.getElementById('moov-amount').value);
+      const description = document.getElementById('moov-desc').value.trim() || 'Blaze Pool 01 Wallet Funding';
+      const keyInput = document.querySelector('input[type="password"], input[id*="key" i]');
+      const apiKey = (keyInput && keyInput.value.trim()) || localStorage.getItem('blaze_api_key') || '';
+      log.textContent = `Initiating $${{amount.toFixed(2)}} ACH pull into Moov wallet...`;
+      try {{
+        const res = await fetch('/v1/moov/fund', {{
+          method: 'POST',
+          headers: {{ 'Content-Type': 'application/json', ...(apiKey ? {{ 'X-API-Key': apiKey }} : {{}}) }},
+          body: JSON.stringify({{ job_id: jobId, amount, pool_id: poolId, description }})
+        }});
+        const d = await res.json();
+        log.textContent = JSON.stringify({{ http_status: res.status, ...d }}, null, 2);
+        refreshMoovBalance();
+      }} catch (e) {{
+        log.textContent = `Error: ${{e.message}}`;
       }}
     }}
     async function executeMoovPayout() {{
@@ -723,6 +749,69 @@ async def create_moov_ledger_payout(req: MoovPayoutRequest, request: Request):
         raise
     except Exception as top_err:
         raise HTTPException(status_code=500, detail=f"Unhandled error: {top_err} | {traceback.format_exc().splitlines()[-2:]}")
+
+
+@app.post("/v1/moov/fund")
+async def fund_moov_ledger_wallet(req: MoovPayoutRequest, request: Request):
+    try:
+        expected_key = os.getenv("BLAZE_API_KEY")
+        if expected_key and request.headers.get("X-API-Key") != expected_key:
+            raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key")
+
+        amount_cents = int(round(req.amount * 100))
+        with get_db_connection() as _init_conn:
+            _ic = _init_conn.cursor()
+            _ic.execute("""
+                CREATE TABLE IF NOT EXISTS native_ledger (
+                    account_id TEXT PRIMARY KEY,
+                    balance REAL NOT NULL DEFAULT 0,
+                    updated_at TEXT
+                )
+            """)
+            _ic.execute("""
+                CREATE TABLE IF NOT EXISTS track_ledger (
+                    job_id TEXT PRIMARY KEY,
+                    source_pool TEXT NOT NULL,
+                    target_dda TEXT NOT NULL,
+                    amount_cents BIGINT NOT NULL,
+                    state TEXT NOT NULL,
+                    jpm_end_to_end_id TEXT,
+                    audit_hash TEXT NOT NULL,
+                    error_detail TEXT,
+                    updated_at TEXT NOT NULL,
+                    bank_tx_id TEXT,
+                    destination_acct_id TEXT
+                )
+            """)
+            _init_conn.commit()
+
+        transfer = moov_service.fund_moov_wallet(
+            amount_cents=amount_cents,
+            idempotency_key=req.job_id,
+            pool_id=req.pool_id,
+            description=req.description or "Blaze Pool 01 Wallet Funding",
+        )
+        transfer_id = transfer.get("transferID")
+        audit_hash = hashlib.sha256(f"FUND|{req.job_id}|{req.pool_id}|{amount_cents}".encode()).hexdigest()
+
+        with get_db_connection() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                q(
+                    """
+                    INSERT INTO track_ledger (job_id, source_pool, target_dda, amount_cents, state, jpm_end_to_end_id, audit_hash, bank_tx_id, updated_at)
+                    VALUES (?, ?, 'moov_wallet_in', ?, 'FUNDING_PENDING', ?, ?, ?, CURRENT_TIMESTAMP)
+                    """
+                ),
+                (req.job_id, req.pool_id, amount_cents, req.job_id, audit_hash, transfer_id),
+            )
+            conn.commit()
+
+        return {"status": "FUNDING_SUBMITTED", "job_id": req.job_id, "transfer_id": transfer_id, "moov": transfer}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Moov wallet funding failed: {e}")
 
 @app.post("/v1/webhooks/moov")
 async def moov_webhook(request: Request):
