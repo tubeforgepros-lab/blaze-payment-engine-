@@ -1,3 +1,4 @@
+import hashlib
 from fastapi.responses import HTMLResponse, RedirectResponse
 import os
 import sqlite3
@@ -549,3 +550,129 @@ async def hosted_dashboard():
   </script>
 </body>
 </html>"""
+
+
+# --- MOOV LEDGER-SOURCED PAYOUT & WEBHOOK ROUTES ---
+from pydantic import BaseModel, Field
+import moov_service
+
+class MoovPayoutRequest(BaseModel):
+    job_id: str = Field(..., min_length=1)
+    amount: float = Field(..., gt=0)
+    pool_id: str = "pool_01"
+    description: str = "Blaze Pool 01 Moov Payout"
+
+@app.get("/v1/moov/balance")
+async def moov_live_balance(pool_id: str = "pool_01"):
+    try:
+        wallet = moov_service.get_moov_wallet_balance(pool_id)
+        return {"pool_id": pool_id, "moov_wallet": wallet}
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=str(e))
+
+@app.post("/v1/moov/payout")
+async def create_moov_ledger_payout(req: MoovPayoutRequest, request: Request):
+    expected_key = os.getenv("BLAZE_API_KEY")
+    if expected_key and request.headers.get("X-API-Key") != expected_key:
+        raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key")
+
+    max_payout = float(os.getenv("MAX_SINGLE_PAYOUT_USD", "1000.00"))
+    if req.amount > max_payout:
+        raise HTTPException(status_code=400, detail=f"Exceeds MAX_SINGLE_PAYOUT_USD (${max_payout:,.2f})")
+
+    amount_cents = int(round(req.amount * 100))
+    db_path = os.getenv("BLAZE_DB_PATH", "blaze_ledgers.db")
+    conn = sqlite3.connect(db_path)
+    cur = conn.cursor()
+
+    try:
+        cur.execute("BEGIN IMMEDIATE")
+        row = cur.execute("SELECT balance FROM native_ledger WHERE account_id = ?", (req.pool_id,)).fetchone()
+        if not row or float(row[0]) < req.amount:
+            conn.rollback()
+            raise HTTPException(status_code=400, detail="Insufficient balance in native_ledger")
+
+        cur.execute(
+            "UPDATE native_ledger SET balance = balance - ?, updated_at = datetime('now') WHERE account_id = ?",
+            (req.amount, req.pool_id),
+        )
+        audit_hash = hashlib.sha256(f"{req.job_id}|{req.pool_id}|{amount_cents}".encode()).hexdigest()
+        cur.execute(
+            """
+            INSERT INTO track_ledger (job_id, source_pool, target_dda, amount_cents, state, jpm_end_to_end_id, audit_hash, updated_at)
+            VALUES (?, ?, 'moov_linked_bank', ?, 'SUBMITTED_MOOV', ?, ?, datetime('now'))
+            """,
+            (req.job_id, req.pool_id, amount_cents, req.job_id, audit_hash),
+        )
+        conn.commit()
+    except sqlite3.IntegrityError:
+        conn.rollback()
+        conn.close()
+        raise HTTPException(status_code=409, detail=f"Duplicate job_id: {req.job_id}")
+    except HTTPException:
+        conn.close()
+        raise
+
+    try:
+        transfer = moov_service.execute_moov_payout(
+            amount_cents=amount_cents,
+            idempotency_key=req.job_id,
+            pool_id=req.pool_id,
+            description=req.description,
+        )
+        transfer_id = transfer.get("transferID")
+        cur.execute(
+            "UPDATE track_ledger SET state = 'MOOV_PENDING', bank_tx_id = ?, updated_at = datetime('now') WHERE job_id = ?",
+            (transfer_id, req.job_id),
+        )
+        conn.commit()
+        conn.close()
+        return {"status": "SUBMITTED", "job_id": req.job_id, "transfer_id": transfer_id, "moov": transfer}
+    except Exception as e:
+        cur.execute(
+            "UPDATE native_ledger SET balance = balance + ?, updated_at = datetime('now') WHERE account_id = ?",
+            (req.amount, req.pool_id),
+        )
+        cur.execute(
+            "UPDATE track_ledger SET state = 'FAILED_ROLLED_BACK', error_detail = ?, updated_at = datetime('now') WHERE job_id = ?",
+            (str(e)[:250], req.job_id),
+        )
+        conn.commit()
+        conn.close()
+        raise HTTPException(status_code=502, detail=f"Moov payout failed and rolled back: {e}")
+
+@app.post("/v1/webhooks/moov")
+async def moov_webhook(request: Request):
+    payload = await request.json()
+    event_type = payload.get("type", "")
+    data = payload.get("data", {})
+    transfer_id = data.get("transferID")
+    status = data.get("status")
+
+    if event_type == "transfer.updated" and transfer_id:
+        db_path = os.getenv("BLAZE_DB_PATH", "blaze_ledgers.db")
+        conn = sqlite3.connect(db_path)
+        cur = conn.cursor()
+        row = cur.execute(
+            "SELECT job_id, source_pool, amount_cents, state FROM track_ledger WHERE bank_tx_id = ?",
+            (transfer_id,),
+        ).fetchone()
+        if row and row[3] == "MOOV_PENDING":
+            job_id, source_pool, amount_cents, _ = row
+            if status == "completed":
+                cur.execute(
+                    "UPDATE track_ledger SET state = 'COMPLETED', updated_at = datetime('now') WHERE job_id = ?",
+                    (job_id,),
+                )
+            elif status in ("failed", "reversed"):
+                cur.execute(
+                    "UPDATE native_ledger SET balance = balance + ?, updated_at = datetime('now') WHERE account_id = ?",
+                    (amount_cents / 100.0, source_pool),
+                )
+                cur.execute(
+                    "UPDATE track_ledger SET state = 'FAILED_ROLLED_BACK', error_detail = ?, updated_at = datetime('now') WHERE job_id = ?",
+                    (f"Moov webhook status: {status}", job_id),
+                )
+            conn.commit()
+        conn.close()
+    return {"received": True}
