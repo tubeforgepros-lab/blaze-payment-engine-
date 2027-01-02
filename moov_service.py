@@ -80,6 +80,45 @@ def account_status(pool_id: str = "pool_01") -> dict:
     return out
 
 
+def list_payment_methods(pool_id: str = "pool_01") -> dict:
+    """TWEAK (Bless, 2027-01-02): list the bound account's Moov payment methods
+    (id, type, bank name/last4, status) so a missing fund/payout method can be
+    diagnosed instead of guessed. No secrets: PM ids and bank last4 only.
+    Defensive: never raises."""
+    pub = os.getenv("MOOV_PUBLIC_KEY")
+    sec = os.getenv("MOOV_SECRET_KEY")
+    if not pub or not sec:
+        return {"configured": False, "error": "MOOV_PUBLIC_KEY / MOOV_SECRET_KEY not set"}
+    try:
+        binding = get_pool_binding(pool_id)
+    except Exception as exc:  # noqa: BLE001
+        return {"configured": True, "error": f"pool binding: {exc}"}
+    out: dict = {"configured": True, "account_id": binding["account_id"]}
+    try:
+        with httpx.Client(base_url=MOOV_API_BASE, auth=(pub, sec), headers={"X-Moov-Version": MOOV_VERSION}, timeout=15.0) as client:
+            resp = client.get(f"/accounts/{binding['account_id']}/payment-methods")
+            if resp.status_code >= 400:
+                out["error"] = f"HTTP {resp.status_code}: {resp.text[:200]}"
+                return out
+            methods = []
+            for p in resp.json():
+                bank = p.get("bankAccount") or {}
+                card = p.get("card") or {}
+                methods.append({
+                    "payment_method_id": p.get("paymentMethodID"),
+                    "type": p.get("paymentMethodType"),
+                    "bank_name": bank.get("bankName"),
+                    "bank_last4": bank.get("lastFourAccountNumber"),
+                    "bank_status": bank.get("status"),
+                    "card_brand": card.get("brand"),
+                    "card_last4": card.get("lastFourCardNumber"),
+                })
+            out["payment_methods"] = methods
+    except Exception as exc:  # noqa: BLE001
+        out["error"] = str(exc)[:200]
+    return out
+
+
 def execute_moov_payout(
     amount_cents: int,
     idempotency_key: str,

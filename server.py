@@ -745,6 +745,15 @@ async def moov_live_balance(pool_id: str = "pool_01"):
     except Exception as e:
         raise HTTPException(status_code=502, detail=str(e))
 
+@app.get("/v1/moov/payment-methods")
+async def moov_payment_methods(pool_id: str = "pool_01", x_api_key: str | None = Header(default=None)):
+    # TWEAK (Bless, 2027-01-02): key-gated PM listing to diagnose fund/payout
+    # binding (which payment methods exist on the bound Moov account).
+    expected_key = os.getenv("BLAZE_API_KEY")
+    if expected_key and x_api_key != expected_key:
+        raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key")
+    return moov_service.list_payment_methods(pool_id)
+
 @app.post("/v1/moov/payout")
 async def create_moov_ledger_payout(req: MoovPayoutRequest, request: Request):
     try:
