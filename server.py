@@ -548,6 +548,61 @@ async def hosted_dashboard():
 
     if (keyInput.value) {{ loadItems(); loadLedger(); }}
   </script>
+
+  <section id="moov-card" style="margin-top:24px;padding:20px;border:1px solid #2e3440;border-radius:10px;background:#161b22;color:#e6edf3;">
+    <h2 style="margin-top:0;">5. Moov Wallet &amp; Ledger-Sourced Payout</h2>
+    <div style="display:flex;gap:12px;align-items:center;margin-bottom:14px;flex-wrap:wrap;">
+      <button type="button" onclick="refreshMoovBalance()">Refresh Moov Wallet</button>
+      <span id="moov-wallet-status" style="font-family:monospace;">Click Refresh Moov Wallet...</span>
+    </div>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;margin-bottom:12px;">
+      <div><label>Pool ID</label><input id="moov-pool-id" value="pool_01" /></div>
+      <div><label>Job ID (auto UUID if blank)</label><input id="moov-job-id" placeholder="Auto UUID" /></div>
+      <div><label>Amount (USD)</label><input id="moov-amount" type="number" step="0.01" value="5.00" /></div>
+      <div><label>Description</label><input id="moov-desc" value="Blaze Pool 01 Bank Cash-Out" /></div>
+    </div>
+    <button type="button" onclick="executeMoovPayout()">Execute Moov Payout</button>
+    <pre id="moov-payout-log" style="margin-top:12px;">Ready.</pre>
+  </section>
+  <script>
+    async function refreshMoovBalance() {{
+      const poolId = document.getElementById('moov-pool-id').value.trim() || 'pool_01';
+      const el = document.getElementById('moov-wallet-status');
+      el.textContent = 'Loading...';
+      try {{
+        const res = await fetch(`/v1/moov/balance?pool_id=${{encodeURIComponent(poolId)}}`);
+        const d = await res.json();
+        if (!res.ok) throw new Error(d.detail || JSON.stringify(d));
+        const w = d.moov_wallet || {{}};
+        const bal = (w.availableBalance && w.availableBalance.valueDecimal) || '0.00';
+        el.textContent = `Wallet: ${{w.name || 'Moov'}} (${{w.status}}) | Available: $${{bal}} USD`;
+      }} catch (e) {{
+        el.textContent = `Error: ${{e.message}}`;
+      }}
+    }}
+    async function executeMoovPayout() {{
+      const log = document.getElementById('moov-payout-log');
+      const poolId = document.getElementById('moov-pool-id').value.trim() || 'pool_01';
+      const jobId = document.getElementById('moov-job-id').value.trim() || (crypto.randomUUID ? crypto.randomUUID() : 'moov_' + Date.now());
+      const amount = parseFloat(document.getElementById('moov-amount').value);
+      const description = document.getElementById('moov-desc').value.trim();
+      const keyInput = document.querySelector('input[type="password"], input[id*="key" i]');
+      const apiKey = (keyInput && keyInput.value.trim()) || localStorage.getItem('blaze_api_key') || '';
+      log.textContent = `Submitting $${{amount.toFixed(2)}} payout...`;
+      try {{
+        const res = await fetch('/v1/moov/payout', {{
+          method: 'POST',
+          headers: {{ 'Content-Type': 'application/json', ...(apiKey ? {{ 'X-API-Key': apiKey }} : {{}}) }},
+          body: JSON.stringify({{ job_id: jobId, amount, pool_id: poolId, description }})
+        }});
+        const d = await res.json();
+        log.textContent = JSON.stringify({{ http_status: res.status, ...d }}, null, 2);
+        refreshMoovBalance();
+      }} catch (e) {{
+        log.textContent = `Error: ${{e.message}}`;
+      }}
+    }}
+  </script>
 </body>
 </html>"""
 
