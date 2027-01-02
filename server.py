@@ -556,7 +556,7 @@ async def hosted_dashboard():
 import traceback
 from pydantic import BaseModel, Field
 import moov_service
-from db import get_conn, adapt_sql
+from db import get_db_connection, q
 
 class MoovPayoutRequest(BaseModel):
     job_id: str = Field(..., min_length=1)
@@ -584,24 +584,21 @@ async def create_moov_ledger_payout(req: MoovPayoutRequest, request: Request):
             raise HTTPException(status_code=400, detail=f"Exceeds MAX_SINGLE_PAYOUT_USD (${max_payout:,.2f})")
 
         amount_cents = int(round(req.amount * 100))
-        conn = get_conn()
-        cur = conn.cursor()
 
-        try:
-            cur.execute(adapt_sql("SELECT balance FROM native_ledger WHERE account_id = ?"), (req.pool_id,))
+        with get_db_connection() as conn:
+            cur = conn.cursor()
+            cur.execute(q("SELECT balance FROM native_ledger WHERE account_id = ?"), (req.pool_id,))
             row = cur.fetchone()
             if not row or float(row[0]) < req.amount:
-                conn.rollback()
-                conn.close()
                 raise HTTPException(status_code=400, detail="Insufficient balance in native_ledger")
 
             cur.execute(
-                adapt_sql("UPDATE native_ledger SET balance = balance - ?, updated_at = CURRENT_TIMESTAMP WHERE account_id = ?"),
+                q("UPDATE native_ledger SET balance = balance - ?, updated_at = CURRENT_TIMESTAMP WHERE account_id = ?"),
                 (req.amount, req.pool_id),
             )
             audit_hash = hashlib.sha256(f"{req.job_id}|{req.pool_id}|{amount_cents}".encode()).hexdigest()
             cur.execute(
-                adapt_sql(
+                q(
                     """
                     INSERT INTO track_ledger (job_id, source_pool, target_dda, amount_cents, state, jpm_end_to_end_id, audit_hash, updated_at)
                     VALUES (?, ?, 'moov_linked_bank', ?, 'SUBMITTED_MOOV', ?, ?, CURRENT_TIMESTAMP)
@@ -610,12 +607,6 @@ async def create_moov_ledger_payout(req: MoovPayoutRequest, request: Request):
                 (req.job_id, req.pool_id, amount_cents, req.job_id, audit_hash),
             )
             conn.commit()
-        except HTTPException:
-            raise
-        except Exception as db_err:
-            conn.rollback()
-            conn.close()
-            raise HTTPException(status_code=409, detail=f"Ledger reservation failed: {db_err}")
 
         try:
             transfer = moov_service.execute_moov_payout(
@@ -625,24 +616,26 @@ async def create_moov_ledger_payout(req: MoovPayoutRequest, request: Request):
                 description=req.description,
             )
             transfer_id = transfer.get("transferID")
-            cur.execute(
-                adapt_sql("UPDATE track_ledger SET state = 'MOOV_PENDING', bank_tx_id = ?, updated_at = CURRENT_TIMESTAMP WHERE job_id = ?"),
-                (transfer_id, req.job_id),
-            )
-            conn.commit()
-            conn.close()
+            with get_db_connection() as conn:
+                cur = conn.cursor()
+                cur.execute(
+                    q("UPDATE track_ledger SET state = 'MOOV_PENDING', bank_tx_id = ?, updated_at = CURRENT_TIMESTAMP WHERE job_id = ?"),
+                    (transfer_id, req.job_id),
+                )
+                conn.commit()
             return {"status": "SUBMITTED", "job_id": req.job_id, "transfer_id": transfer_id, "moov": transfer}
         except Exception as e:
-            cur.execute(
-                adapt_sql("UPDATE native_ledger SET balance = balance + ?, updated_at = CURRENT_TIMESTAMP WHERE account_id = ?"),
-                (req.amount, req.pool_id),
-            )
-            cur.execute(
-                adapt_sql("UPDATE track_ledger SET state = 'FAILED_ROLLED_BACK', error_detail = ?, updated_at = CURRENT_TIMESTAMP WHERE job_id = ?"),
-                (str(e)[:250], req.job_id),
-            )
-            conn.commit()
-            conn.close()
+            with get_db_connection() as conn:
+                cur = conn.cursor()
+                cur.execute(
+                    q("UPDATE native_ledger SET balance = balance + ?, updated_at = CURRENT_TIMESTAMP WHERE account_id = ?"),
+                    (req.amount, req.pool_id),
+                )
+                cur.execute(
+                    q("UPDATE track_ledger SET state = 'FAILED_ROLLED_BACK', error_detail = ?, updated_at = CURRENT_TIMESTAMP WHERE job_id = ?"),
+                    (str(e)[:250], req.job_id),
+                )
+                conn.commit()
             raise HTTPException(status_code=502, detail=f"Moov payout failed and rolled back: {e}")
     except HTTPException:
         raise
@@ -658,29 +651,28 @@ async def moov_webhook(request: Request):
     status = data.get("status")
 
     if event_type == "transfer.updated" and transfer_id:
-        conn = get_conn()
-        cur = conn.cursor()
-        cur.execute(
-            adapt_sql("SELECT job_id, source_pool, amount_cents, state FROM track_ledger WHERE bank_tx_id = ?"),
-            (transfer_id,),
-        )
-        row = cur.fetchone()
-        if row and row[3] == "MOOV_PENDING":
-            job_id, source_pool, amount_cents, _ = row
-            if status == "completed":
-                cur.execute(
-                    adapt_sql("UPDATE track_ledger SET state = 'COMPLETED', updated_at = CURRENT_TIMESTAMP WHERE job_id = ?"),
-                    (job_id,),
-                )
-            elif status in ("failed", "reversed"):
-                cur.execute(
-                    adapt_sql("UPDATE native_ledger SET balance = balance + ?, updated_at = CURRENT_TIMESTAMP WHERE account_id = ?"),
-                    (amount_cents / 100.0, source_pool),
-                )
-                cur.execute(
-                    adapt_sql("UPDATE track_ledger SET state = 'FAILED_ROLLED_BACK', error_detail = ?, updated_at = CURRENT_TIMESTAMP WHERE job_id = ?"),
-                    (f"Moov webhook status: {status}", job_id),
-                )
-            conn.commit()
-        conn.close()
+        with get_db_connection() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                q("SELECT job_id, source_pool, amount_cents, state FROM track_ledger WHERE bank_tx_id = ?"),
+                (transfer_id,),
+            )
+            row = cur.fetchone()
+            if row and row[3] == "MOOV_PENDING":
+                job_id, source_pool, amount_cents, _ = row
+                if status == "completed":
+                    cur.execute(
+                        q("UPDATE track_ledger SET state = 'COMPLETED', updated_at = CURRENT_TIMESTAMP WHERE job_id = ?"),
+                        (job_id,),
+                    )
+                elif status in ("failed", "reversed"):
+                    cur.execute(
+                        q("UPDATE native_ledger SET balance = balance + ?, updated_at = CURRENT_TIMESTAMP WHERE account_id = ?"),
+                        (amount_cents / 100.0, source_pool),
+                    )
+                    cur.execute(
+                        q("UPDATE track_ledger SET state = 'FAILED_ROLLED_BACK', error_detail = ?, updated_at = CURRENT_TIMESTAMP WHERE job_id = ?"),
+                        (f"Moov webhook status: {status}", job_id),
+                    )
+                conn.commit()
     return {"received": True}
