@@ -63,6 +63,25 @@ def require_api_key(x_api_key: str | None) -> None:
         raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key.")
 
 
+
+def _existing_job(job_id: str):
+    """TWEAK (Bless, 2027-01-02): recorded track_ledger row for job_id, or None.
+    Backs idempotent replays on the Moov/JIT endpoints."""
+    try:
+        with get_db_connection() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                q("SELECT state, amount_cents, bank_tx_id FROM track_ledger WHERE job_id = ?"),
+                (job_id,),
+            )
+            row = cur.fetchone()
+            if not row:
+                return None
+            return {"state": row[0], "amount_cents": row[1], "bank_tx_id": row[2]}
+    except Exception:
+        return None
+
+
 def _plaid_http_error(exc: plaid_service.PlaidServiceError) -> HTTPException:
     return HTTPException(
         status_code=exc.status, detail={"code": exc.code, "message": exc.message}
@@ -762,6 +781,20 @@ async def create_moov_ledger_payout(req: MoovPayoutRequest, request: Request):
             """)
             _ic.execute(q("INSERT INTO native_ledger (account_id, balance, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP) ON CONFLICT (account_id) DO NOTHING"), ("pool_01", 100000.0))
             _init_conn.commit()
+        # TWEAK (Bless, 2027-01-02): idempotent replay - if this job_id is already
+        # recorded, return the recorded job instead of debiting/firing again or
+        # failing with HTTP 500 on the track_ledger primary key.
+        _existing = _existing_job(req.job_id)
+        if _existing:
+            return {
+                "status": "ALREADY_RECORDED",
+                "idempotent_replay": True,
+                "job_id": req.job_id,
+                "state": _existing["state"],
+                "amount_cents": _existing["amount_cents"],
+                "transfer_id": _existing["bank_tx_id"],
+            }
+
 
         with get_db_connection() as conn:
             cur = conn.cursor()
@@ -857,6 +890,21 @@ async def fund_moov_ledger_wallet(req: MoovPayoutRequest, request: Request):
             """)
             _init_conn.commit()
 
+
+        # TWEAK (Bless, 2027-01-02): idempotent replay - if this job_id is already
+        # recorded, return the recorded job instead of debiting/firing again or
+        # failing with HTTP 500 on the track_ledger primary key.
+        _existing = _existing_job(req.job_id)
+        if _existing:
+            return {
+                "status": "ALREADY_RECORDED",
+                "idempotent_replay": True,
+                "job_id": req.job_id,
+                "state": _existing["state"],
+                "amount_cents": _existing["amount_cents"],
+                "transfer_id": _existing["bank_tx_id"],
+            }
+
         transfer = moov_service.fund_moov_wallet(
             amount_cents=amount_cents,
             idempotency_key=req.job_id,
@@ -934,6 +982,21 @@ async def native_ledger_as_source_payout(req: MoovPayoutRequest, request: Reques
             raise HTTPException(status_code=400, detail=f"Exceeds MAX_SINGLE_PAYOUT_USD (${max_payout:,.2f})")
 
         amount_cents = int(round(req.amount * 100))
+
+
+        # TWEAK (Bless, 2027-01-02): idempotent replay - if this job_id is already
+        # recorded, return the recorded job instead of debiting/firing again or
+        # failing with HTTP 500 on the track_ledger primary key.
+        _existing = _existing_job(req.job_id)
+        if _existing:
+            return {
+                "status": "ALREADY_RECORDED",
+                "idempotent_replay": True,
+                "job_id": req.job_id,
+                "state": _existing["state"],
+                "amount_cents": _existing["amount_cents"],
+                "transfer_id": _existing["bank_tx_id"],
+            }
 
         # 1. Authorize & reserve funds directly against native_ledger
         with get_db_connection() as conn:
@@ -1017,6 +1080,15 @@ async def moov_webhook(request: Request):
         expected_sig = hmac.new(wh_secret.encode("utf-8"), signed_payload, hashlib.sha512).hexdigest()
         if not hmac.compare_digest(expected_sig, sig_header):
             raise HTTPException(status_code=401, detail="Invalid Moov webhook signature")
+
+    # TWEAK (Bless, 2027-01-02): with no MOOV_WEBHOOK_SECRET configured, events
+    # below are processed UNVERIFIED (legacy behavior, kept so the JIT chain keeps
+    # working). Set MOOV_WEBHOOK_SECRET and MOOV_WEBHOOK_FAIL_CLOSED=true to
+    # reject unverified events outright.
+    if not wh_secret:
+        if os.getenv("MOOV_WEBHOOK_FAIL_CLOSED", "false").lower() == "true":
+            raise HTTPException(status_code=401, detail="MOOV_WEBHOOK_SECRET is not configured; refusing unverified webhook.")
+        print("WARNING: processing Moov webhook WITHOUT signature verification (MOOV_WEBHOOK_SECRET unset)")
 
     payload = await request.json()
     event_type = payload.get("type", "")
