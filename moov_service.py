@@ -245,28 +245,33 @@ def create_moov_payment_link(
         "X-Moov-Version": MOOV_VERSION,
         "Content-Type": "application/json",
     }
+    # Try both account contexts Moov documents for facilitators: the link
+    # under the partner account, and under the connected account with the
+    # partner named in the body (the original code named the connected
+    # account as its own partner, which Moov rejected with 403).
     last_error = None
     with httpx.Client(base_url=MOOV_API_BASE, auth=(pub, sec), headers=headers, timeout=20.0) as client:
-        for merchant_pm_id in candidates:
-            payload = {
-                "partnerAccountID": partner_id,
-                "merchantPaymentMethodID": merchant_pm_id,
-                "amount": {
-                    "currency": "USD",
-                    "value": int(amount_cents),
-                },
-                "maxUses": 1,
-                "display": {
-                    "title": title,
-                    "description": description,
-                    "callToAction": "pay",
-                },
-                "payment": {
-                    "allowedMethods": ["card-payment"],
-                },
-            }
-            resp = client.post(f"/accounts/{partner_id}/payment-links", json=payload)
-            if resp.status_code < 400:
-                return resp.json()
-            last_error = f"Moov payment-link error {resp.status_code}: {resp.text} [partner={partner_id} merchant_pm={merchant_pm_id} wallet={wallet.get('walletID')}]"
+        for path_account_id in (partner_id, binding["account_id"]):
+            for merchant_pm_id in candidates:
+                payload = {
+                    "partnerAccountID": partner_id,
+                    "merchantPaymentMethodID": merchant_pm_id,
+                    "amount": {
+                        "currency": "USD",
+                        "value": int(amount_cents),
+                    },
+                    "maxUses": 1,
+                    "display": {
+                        "title": title,
+                        "description": description,
+                        "callToAction": "pay",
+                    },
+                    "payment": {
+                        "allowedMethods": ["card-payment"],
+                    },
+                }
+                resp = client.post(f"/accounts/{path_account_id}/payment-links", json=payload)
+                if resp.status_code < 400:
+                    return resp.json()
+                last_error = f"Moov payment-link error {resp.status_code}: {resp.text} [path_account={path_account_id} partner={partner_id} merchant_pm={merchant_pm_id} wallet={wallet.get('walletID')}]"
     raise RuntimeError(last_error or "Moov payment-link failed: no wallet payment method candidates")
