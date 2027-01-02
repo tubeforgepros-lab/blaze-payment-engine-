@@ -120,6 +120,44 @@ def list_payment_methods(pool_id: str = "pool_01") -> dict:
     return out
 
 
+def list_webhooks(pool_id: str = "pool_01") -> dict:
+    """TWEAK (Bless, 2027-01-02): list webhook subscriptions registered on the
+    partner (facilitator) account so a missing/mispointed subscription can be
+    verified instead of guessed. SAFE FIELDS ONLY: url, event types, status -
+    never the shared secret."""
+    pub = os.getenv("MOOV_PUBLIC_KEY")
+    sec = os.getenv("MOOV_SECRET_KEY")
+    if not pub or not sec:
+        return {"configured": False, "error": "MOOV_PUBLIC_KEY / MOOV_SECRET_KEY not set"}
+    try:
+        wallet = get_moov_wallet_balance(pool_id)
+        partner_id = wallet.get("partnerAccountID")
+    except Exception as exc:  # noqa: BLE001
+        return {"configured": True, "error": f"wallet lookup: {exc}"}
+    if not partner_id:
+        return {"configured": True, "error": "partnerAccountID not found on wallet"}
+    out: dict = {"configured": True, "partner_account_id": partner_id}
+    try:
+        with httpx.Client(base_url=MOOV_API_BASE, auth=(pub, sec), headers={"X-Moov-Version": MOOV_VERSION}, timeout=15.0) as client:
+            resp = client.get(f"/accounts/{partner_id}/webhooks")
+            if resp.status_code >= 400:
+                out["error"] = f"HTTP {resp.status_code}: {resp.text[:200]}"
+                return out
+            hooks = []
+            for w in resp.json():
+                hooks.append({
+                    "url": w.get("url"),
+                    "event_types": w.get("eventTypes") or w.get("events"),
+                    "status": w.get("status"),
+                    "description": w.get("description"),
+                    "created_on": w.get("createdOn"),
+                })
+            out["webhooks"] = hooks
+    except Exception as exc:  # noqa: BLE001
+        out["error"] = str(exc)[:200]
+    return out
+
+
 def list_transfers(pool_id: str = "pool_01", payment_link_code: str | None = None, count: int = 10) -> dict:
     """TWEAK (Bless, 2027-01-02): list recent transfers on the bound account
     (optionally filtered by payment link code) with rail status, so a paid

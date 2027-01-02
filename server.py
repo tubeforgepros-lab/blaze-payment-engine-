@@ -754,6 +754,14 @@ async def moov_payment_methods(pool_id: str = "pool_01", x_api_key: str | None =
         raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key")
     return moov_service.list_payment_methods(pool_id)
 
+@app.get("/v1/moov/webhooks")
+async def moov_webhooks(pool_id: str = "pool_01", x_api_key: str | None = Header(default=None)):
+    # TWEAK (Bless, 2027-01-02): key-gated webhook subscription listing (safe fields only).
+    expected_key = os.getenv("BLAZE_API_KEY")
+    if expected_key and x_api_key != expected_key:
+        raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key")
+    return moov_service.list_webhooks(pool_id)
+
 @app.get("/v1/moov/transfers")
 async def moov_transfers(pool_id: str = "pool_01", payment_link_code: str | None = None, x_api_key: str | None = Header(default=None)):
     # TWEAK (Bless, 2027-01-02): key-gated transfer listing for settlement checks.
