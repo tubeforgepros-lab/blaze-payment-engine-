@@ -208,5 +208,89 @@
     refreshBalance();
 </script>
 
+
+<!-- MOOV WALLET & PAYOUT CARD -->
+<section id="moov-card" style="margin-top:24px;padding:20px;border:1px solid #2e3440;border-radius:10px;background:#161b22;color:#e6edf3;">
+  <h2 style="margin-top:0;">5. Moov Wallet &amp; Ledger-Sourced Payout</h2>
+  <div style="display:flex;gap:12px;align-items:center;margin-bottom:14px;flex-wrap:wrap;">
+    <button type="button" onclick="refreshMoovBalance()" style="padding:8px 14px;border-radius:6px;border:1px solid #30363d;background:#21262d;color:#fff;cursor:pointer;">
+      Refresh Moov Wallet
+    </button>
+    <span id="moov-wallet-status" style="font-family:monospace;color:#8b949e;">Click "Refresh Moov Wallet" to load live balance...</span>
+  </div>
+  <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px;margin-bottom:14px;">
+    <div>
+      <label style="display:block;font-size:12px;margin-bottom:4px;">Pool ID</label>
+      <input id="moov-pool-id" type="text" value="pool_01" style="width:100%;padding:8px;border-radius:6px;border:1px solid #30363d;background:#0d1117;color:#fff;" />
+    </div>
+    <div>
+      <label style="display:block;font-size:12px;margin-bottom:4px;">Job ID (Unique)</label>
+      <input id="moov-job-id" type="text" value="" placeholder="Auto-generated UUID if blank" style="width:100%;padding:8px;border-radius:6px;border:1px solid #30363d;background:#0d1117;color:#fff;" />
+    </div>
+    <div>
+      <label style="display:block;font-size:12px;margin-bottom:4px;">Amount (USD)</label>
+      <input id="moov-amount" type="number" step="0.01" min="0.01" value="5.00" style="width:100%;padding:8px;border-radius:6px;border:1px solid #30363d;background:#0d1117;color:#fff;" />
+    </div>
+    <div>
+      <label style="display:block;font-size:12px;margin-bottom:4px;">Description</label>
+      <input id="moov-desc" type="text" value="Blaze Pool 01 Bank Cash-Out" style="width:100%;padding:8px;border-radius:6px;border:1px solid #30363d;background:#0d1117;color:#fff;" />
+    </div>
+  </div>
+  <button type="button" onclick="executeMoovPayout()" style="padding:10px 18px;border-radius:6px;border:none;background:#238636;color:#fff;font-weight:600;cursor:pointer;">
+    Execute Moov Payout
+  </button>
+  <pre id="moov-payout-log" style="margin-top:12px;padding:10px;border-radius:6px;background:#0d1117;border:1px solid #30363d;font-size:12px;white-space:pre-wrap;">Ready.</pre>
+</section>
+
+<script>
+function getGatewayApiKey() {
+  const keyInput = document.querySelector('input[type="password"], input[id*="key" i], input[placeholder*="key" i]');
+  return (keyInput && keyInput.value.trim()) || localStorage.getItem('blaze_api_key') || localStorage.getItem('BLAZE_API_KEY') || '';
+}
+
+async function refreshMoovBalance() {
+  const poolId = document.getElementById('moov-pool-id').value.trim() || 'pool_01';
+  const statusEl = document.getElementById('moov-wallet-status');
+  statusEl.textContent = 'Fetching Moov wallet...';
+  try {
+    const res = await fetch(`/v1/moov/balance?pool_id=${encodeURIComponent(poolId)}`);
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || JSON.stringify(data));
+    const w = data.moov_wallet || {};
+    const bal = (w.availableBalance && w.availableBalance.valueDecimal) || '0.00';
+    statusEl.textContent = `Wallet: ${w.name || 'Moov'} (${w.status || 'unknown'}) | Available: $${bal} USD`;
+  } catch (err) {
+    statusEl.textContent = `Error: ${err.message}`;
+  }
+}
+
+async function executeMoovPayout() {
+  const logEl = document.getElementById('moov-payout-log');
+  const poolId = document.getElementById('moov-pool-id').value.trim() || 'pool_01';
+  const rawJobId = document.getElementById('moov-job-id').value.trim();
+  const jobId = rawJobId || (crypto.randomUUID ? crypto.randomUUID() : 'moov_' + Date.now());
+  const amount = parseFloat(document.getElementById('moov-amount').value);
+  const description = document.getElementById('moov-desc').value.trim() || 'Blaze Pool 01 Bank Cash-Out';
+  const apiKey = getGatewayApiKey();
+
+  logEl.textContent = `Submitting $${amount.toFixed(2)} payout (job_id: ${jobId})...`;
+  try {
+    const res = await fetch('/v1/moov/payout', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(apiKey ? { 'X-API-Key': apiKey } : {})
+      },
+      body: JSON.stringify({ job_id: jobId, amount, pool_id: poolId, description })
+    });
+    const data = await res.json();
+    logEl.textContent = JSON.stringify({ http_status: res.status, ...data }, null, 2);
+    refreshMoovBalance();
+  } catch (err) {
+    logEl.textContent = `Request error: ${err.message}`;
+  }
+}
+</script>
+
 </body>
 </html>
