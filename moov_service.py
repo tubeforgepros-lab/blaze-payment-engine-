@@ -228,48 +228,45 @@ def create_moov_payment_link(
         wallet = {}
     partner_id = wallet.get("partnerAccountID") or binding["account_id"]
     # TWEAK (Bless, 2027-01-02): the configured wallet PM was rejected by Moov
-    # ("the specified merchant payment method is invalid") - the account holds
-    # more than one moov-wallet PM. Resolve the PM that actually belongs to
-    # this wallet (match moovWallet.walletID) instead of trusting the env var.
-    merchant_pm_id = binding["source_wallet_pm_id"]
+    # ("the specified merchant payment method is invalid") and the account
+    # holds more than one moov-wallet PM, with no walletID on the PM objects
+    # to tell them apart. Try each moov-wallet PM on the account (configured
+    # one first) until Moov accepts one; a rejected create makes no link.
+    candidates = [binding["source_wallet_pm_id"]]
     try:
         with httpx.Client(base_url=MOOV_API_BASE, auth=(pub, sec), headers={"X-Moov-Version": MOOV_VERSION}, timeout=15.0) as c:
             pms = c.get(f"/accounts/{binding['account_id']}/payment-methods").json()
-            wallet_pms = [p for p in pms if p.get("paymentMethodType") == "moov-wallet"]
-            match = next(
-                (p for p in wallet_pms if (p.get("moovWallet") or {}).get("walletID") == wallet.get("walletID")),
-                None,
-            )
-            if match:
-                merchant_pm_id = match["paymentMethodID"]
-            elif len(wallet_pms) == 1:
-                merchant_pm_id = wallet_pms[0]["paymentMethodID"]
+            for p in pms:
+                if p.get("paymentMethodType") == "moov-wallet" and p.get("paymentMethodID") not in candidates:
+                    candidates.append(p["paymentMethodID"])
     except Exception:  # noqa: BLE001
         pass
     headers = {
         "X-Moov-Version": MOOV_VERSION,
         "Content-Type": "application/json",
     }
-    payload = {
-        "partnerAccountID": partner_id,
-        "merchantPaymentMethodID": merchant_pm_id,
-        "amount": {
-            "currency": "USD",
-            "value": int(amount_cents),
-        },
-        "maxUses": 1,
-        "display": {
-            "title": title,
-            "description": description,
-            "callToAction": "pay",
-        },
-        "payment": {
-            "allowedMethods": ["card-payment"],
-        },
-    }
-
+    last_error = None
     with httpx.Client(base_url=MOOV_API_BASE, auth=(pub, sec), headers=headers, timeout=20.0) as client:
-        resp = client.post(f"/accounts/{partner_id}/payment-links", json=payload)
-        if resp.status_code >= 400:
-            raise RuntimeError(f"Moov payment-link error {resp.status_code}: {resp.text} [partner={partner_id} merchant_pm={merchant_pm_id} wallet={wallet.get('walletID')}]")
-        return resp.json()
+        for merchant_pm_id in candidates:
+            payload = {
+                "partnerAccountID": partner_id,
+                "merchantPaymentMethodID": merchant_pm_id,
+                "amount": {
+                    "currency": "USD",
+                    "value": int(amount_cents),
+                },
+                "maxUses": 1,
+                "display": {
+                    "title": title,
+                    "description": description,
+                    "callToAction": "pay",
+                },
+                "payment": {
+                    "allowedMethods": ["card-payment"],
+                },
+            }
+            resp = client.post(f"/accounts/{partner_id}/payment-links", json=payload)
+            if resp.status_code < 400:
+                return resp.json()
+            last_error = f"Moov payment-link error {resp.status_code}: {resp.text} [partner={partner_id} merchant_pm={merchant_pm_id} wallet={wallet.get('walletID')}]"
+    raise RuntimeError(last_error or "Moov payment-link failed: no wallet payment method candidates")
